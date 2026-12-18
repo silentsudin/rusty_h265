@@ -38,6 +38,22 @@ const MIN_CB_LOG2: usize = 3;
 const MIN_CB_SIZE: usize = 1 << MIN_CB_LOG2;
 
 /// Everything the picture's syntax needs to know about the stream.
+/// One leaf coding unit's chosen representation, recorded during the first
+/// pass of a two-pass encode and replayed in the second (SAO syntax) pass.
+/// Replaying skips all mode search, motion search and transform/quantise
+/// work; only CABAC syntax, residual coding and reconstruction copies remain.
+#[derive(Clone)]
+enum CachedLeaf {
+    Intra {
+        luma_mode: u8,
+        luma_levels: Vec<i32>,
+        luma_recon: Vec<u16>,
+        chroma: Option<ChromaChoice>,
+    },
+    NxN(NxNBest),
+    Inter(InterEval),
+}
+
 struct Pic<'a> {
     h: &'a EncoderHeaders,
     src: &'a [Plane; 3],
@@ -97,12 +113,19 @@ struct Pic<'a> {
     /// SSIM-free SSE accumulator kept for tests/diagnostics.
     sse: u64,
     chroma: bool,
+    /// Second-pass replay of the first pass's leaf decisions, if supplied.
+    replay: Option<&'a [CachedLeaf]>,
+    replay_idx: usize,
+    /// First-pass recording of leaf decisions for the SAO second pass.
+    record: bool,
+    cache: Vec<CachedLeaf>,
 }
 
 /// Best luma trial: `(rd_cost, mode, levels, reconstructed_block, sse)`.
 type LumaBest = (f64, u8, Vec<i32>, Vec<u16>, u64);
 
 /// One chroma transform block (square) and its reconstruction.
+#[derive(Clone)]
 struct ChromaBlock {
     x: usize,
     y: usize,
@@ -113,6 +136,7 @@ struct ChromaBlock {
 
 /// Chosen chroma prediction for a CU. `comps[0]` is Cb, `comps[1]` is Cr;
 /// each holds one block for 4:2:0/4:4:4 and two (upper, lower) for 4:2:2.
+#[derive(Clone)]
 struct ChromaChoice {
     icpm: u8,
     mode: u8,
@@ -123,6 +147,7 @@ struct ChromaChoice {
 /// Chosen NxN (four 4x4 luma prediction blocks) intra coding of one 8x8 CU.
 /// The transform tree splits into four 4x4 luma TUs (DST-VII) and, for
 /// 4:2:0, one 4x4 chroma TU per component coded with the fourth luma TU.
+#[derive(Clone)]
 struct NxNBest {
     modes: [u8; 4],
     mpm: [[u8; 3]; 4],
@@ -233,6 +258,7 @@ impl SliceSpec<'_> {
 }
 
 /// Result of evaluating one inter CU candidate (merge or AMVP motion).
+#[derive(Clone)]
 struct InterEval {
     motion: MotionEnc,
     merge_idx: Option<usize>,
@@ -311,6 +337,49 @@ fn forward_dct_1d(x: &[i64], out: &mut [i64], n: usize, step: usize) {
     }
 }
 
+/// In-place Walsh-Hadamard transform of one row/power-of-two vector.
+fn fwht(v: &mut [i32]) {
+    let mut h = 1usize;
+    while h < v.len() {
+        let mut i = 0usize;
+        while i < v.len() {
+            for j in 0..h {
+                let a = v[i + j];
+                let b = v[i + j + h];
+                v[i + j] = a + b;
+                v[i + j + h] = a - b;
+            }
+            i += 2 * h;
+        }
+        h *= 2;
+    }
+}
+
+/// Sum of absolute Hadamard-transformed differences (SATD) for a 4x4 or 8x8
+/// residual. Used only to rank intra prediction modes before full RD; it
+/// accounts for residual energy compaction much better than SAD, so two full
+/// transform/quantise trials can match the quality of a much longer SAD
+/// shortlist.
+fn satd_block(res: &[i32], n: usize) -> u32 {
+    debug_assert!(n == 4 || n == 8);
+    let mut a = [0i32; 64];
+    a[..n * n].copy_from_slice(&res[..n * n]);
+    for y in 0..n {
+        fwht(&mut a[y * n..(y + 1) * n]);
+    }
+    let mut tmp = [0i32; 8];
+    for x in 0..n {
+        for y in 0..n {
+            tmp[y] = a[y * n + x];
+        }
+        fwht(&mut tmp[..n]);
+        for y in 0..n {
+            a[y * n + x] = tmp[y];
+        }
+    }
+    a[..n * n].iter().map(|&v| v.unsigned_abs()).sum()
+}
+
 fn enc_lambda(qp: i32) -> f64 {
     0.3 * ((qp as f64 - 12.0) / 3.0).exp2()
 }
@@ -325,6 +394,11 @@ const SPLIT_SCALE: f64 = 0.6;
 
 /// Full RD trials per 4x4 luma prediction block in an NxN intra CU.
 const NXN_TRIALS: usize = 8;
+
+fn nx_trials() -> usize {
+    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("RH265_ENC_NXN_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(NXN_TRIALS))
+}
 
 impl Pic<'_> {
     /// §6.4.1 z-scan order of a luma sample position (single slice, no tiles).
@@ -641,13 +715,24 @@ impl Pic<'_> {
         for &mode in modes {
             gather(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, &mut pred, n, false);
-            let mut sad = 0u32;
-            for yy in 0..n {
-                for xx in 0..n {
-                    sad += (i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx])).unsigned_abs();
+            let metric = if n == 8 {
+                let mut res = [0i32; 64];
+                for yy in 0..8 {
+                    for xx in 0..8 {
+                        res[yy * 8 + xx] = i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * 8 + xx]);
+                    }
                 }
-            }
-            ranked.push((sad, mode));
+                satd_block(&res, 8)
+            } else {
+                let mut sad = 0u32;
+                for yy in 0..n {
+                    for xx in 0..n {
+                        sad += (i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx])).unsigned_abs();
+                    }
+                }
+                sad
+            };
+            ranked.push((metric, mode));
         }
         ranked.sort_unstable();
         let lambda = enc_lambda(self.h.qp);
@@ -837,7 +922,7 @@ impl Pic<'_> {
             }
         }
         let lambda = enc_lambda(self.h.qp);
-        let trials = NXN_TRIALS;
+        let trials = nx_trials();
         let mut modes = [0u8; 4];
         let mut mpm = [[0u8; 3]; 4];
         let mut mpm_idx: [Option<u8>; 4] = [None; 4];
@@ -856,16 +941,16 @@ impl Pic<'_> {
             for mode in 0..35u8 {
                 Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
-                let mut sad = 0u32;
+                let mut res4 = [0i32; 16];
                 {
                     let sp = &self.src[0];
                     for yy in 0..4 {
                         for xx in 0..4 {
-                            sad += (i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx])).unsigned_abs();
+                            res4[yy * 4 + xx] = i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx]);
                         }
                     }
                 }
-                ranked.push((sad, mode));
+                ranked.push((satd_block(&res4, 4), mode));
             }
             ranked.sort_unstable();
             let cand = self.mpm_candidates(xp, yp);
@@ -1601,6 +1686,27 @@ impl Pic<'_> {
     /// Encode one leaf CU: try intra (and, in a P/B slice, inter candidates)
     /// and emit the cheaper one.
     fn encode_leaf(&mut self, x: usize, y: usize, log2cb: usize, depth: u8) {
+        if let Some(replay) = self.replay {
+            let leaf = &replay[self.replay_idx];
+            self.replay_idx += 1;
+            match leaf {
+                CachedLeaf::Intra {
+                    luma_mode,
+                    luma_levels,
+                    luma_recon,
+                    chroma,
+                } => {
+                    self.emit_intra(x, y, log2cb, depth, *luma_mode, luma_levels, luma_recon, chroma.clone());
+                }
+                CachedLeaf::NxN(candidate) => {
+                    self.emit_intra_nxn(x, y, log2cb, depth, candidate);
+                }
+                CachedLeaf::Inter(ev) => {
+                    self.emit_inter(x, y, log2cb, depth, ev);
+                }
+            }
+            return;
+        }
         let n = 1usize << log2cb;
         let mut refs = RefSamples::new();
         let (luma_mode, luma_levels, luma_recon, luma_sse) = self.choose_luma(x, y, n, &mut refs);
@@ -1631,14 +1737,28 @@ impl Pic<'_> {
         if self.slice_kind != SliceKind::I {
             if let Some(ev) = self.choose_inter(x, y, n) {
                 if ev.cost <= intra_cost {
+                    if self.record {
+                        self.cache.push(CachedLeaf::Inter(ev.clone()));
+                    }
                     self.emit_inter(x, y, log2cb, depth, &ev);
                     return;
                 }
             }
         }
         if let Some(candidate) = nxn {
+            if self.record {
+                self.cache.push(CachedLeaf::NxN(candidate.clone()));
+            }
             self.emit_intra_nxn(x, y, log2cb, depth, &candidate);
             return;
+        }
+        if self.record {
+            self.cache.push(CachedLeaf::Intra {
+                luma_mode,
+                luma_levels: luma_levels.clone(),
+                luma_recon: luma_recon.clone(),
+                chroma: chroma.clone(),
+            });
         }
         self.emit_intra(x, y, log2cb, depth, luma_mode, &luma_levels, &luma_recon, chroma);
     }
@@ -2312,6 +2432,8 @@ struct TileResult {
     depth4: Vec<u8>,
     field: MotionField,
     cu_count: u32,
+    /// First-pass leaf decisions, empty in the SAO replay pass.
+    cache: Vec<CachedLeaf>,
 }
 
 /// Encode one tile into its own CABAC substream. The tile is treated as a
@@ -2333,6 +2455,8 @@ fn encode_tile_payload(
     sao: Option<&[[SaoParams; 3]]>,
     tile_id: &[u32],
     slice_addr: &[i32],
+    replay: Option<&[CachedLeaf]>,
+    record: bool,
 ) -> crate::Result<TileResult> {
     let kind = spec.kind;
     let (sx, sy) = chroma_shift(h.chroma_format_idc);
@@ -2403,6 +2527,10 @@ fn encode_tile_payload(
         slice_addr,
         sse: 0,
         chroma: h.chroma_format_idc != 0,
+        replay,
+        replay_idx: 0,
+        record,
+        cache: Vec::new(),
     };
     pic.encode_slice_tile()?;
     let w16 = tw.div_ceil(16);
@@ -2437,6 +2565,7 @@ fn encode_tile_payload(
     let cu_id4 = std::mem::take(&mut pic.cu_id4);
     let depth4 = std::mem::take(&mut pic.depth4);
     let cabac = pic.cab.finish();
+    let cache = std::mem::take(&mut pic.cache);
     Ok(TileResult {
         cabac,
         recon: trecon,
@@ -2447,6 +2576,7 @@ fn encode_tile_payload(
         depth4,
         field,
         cu_count,
+        cache,
     })
 }
 
@@ -2497,7 +2627,9 @@ fn filter_cells(maps: &DecisionMaps, spec: &SliceSpec<'_>, qp: i32) -> Vec<super
 pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3], spec: SliceSpec<'_>, field: &mut MotionField) -> crate::Result<Vec<u8>> {
     if !h.loop_filter && !h.sao {
         let mut maps = None;
-        return encode_picture_pass(h, src, recon, spec, field, None, &[], &[], &mut maps);
+        let mut unused_cache = None;
+        let mut unused_tile_cache = None;
+        return encode_picture_pass(h, src, recon, spec, field, None, &[], &[], &mut maps, None, &mut unused_cache, None, &mut unused_tile_cache);
     }
     let (sps, pps) = parsed_ps(h)?;
     let tl = crate::ps::TileLayout::new(&sps, &pps)?;
@@ -2517,10 +2649,27 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         }
     }
     let mut maps: Option<DecisionMaps> = None;
+    let tiles_enabled = h.tiles > 1;
+    let mut leaf_cache: Option<Vec<CachedLeaf>> = if tiles_enabled { None } else { Some(Vec::new()) };
+    let mut tile_cache: Option<Vec<Vec<CachedLeaf>>> = if tiles_enabled { Some(Vec::new()) } else { None };
     let result = if h.sao {
         let mut raw_recon = alloc_tile_planes(h, h.coded_width, h.coded_height);
         let mut raw_field = MotionField::default();
-        encode_picture_pass(h, src, &mut raw_recon, spec, &mut raw_field, None, &tile_id, &slice_addr, &mut maps)?;
+        encode_picture_pass(
+            h,
+            src,
+            &mut raw_recon,
+            spec,
+            &mut raw_field,
+            None,
+            &tile_id,
+            &slice_addr,
+            &mut maps,
+            None,
+            &mut leaf_cache,
+            None,
+            &mut tile_cache,
+        )?;
         let cells = filter_cells(maps.as_ref().expect("maps from pass 1"), &spec, h.qp);
         let info = super::filter_enc::EncFilterInfo {
             width: h.coded_width,
@@ -2537,7 +2686,21 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         let mut scratch = Vec::new();
         super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
         let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr);
-        let nal = encode_picture_pass(h, src, recon, spec, field, Some(&chosen), &tile_id, &slice_addr, &mut maps)?;
+        let nal = encode_picture_pass(
+            h,
+            src,
+            recon,
+            spec,
+            field,
+            Some(&chosen),
+            &tile_id,
+            &slice_addr,
+            &mut maps,
+            leaf_cache.as_deref(),
+            &mut None,
+            tile_cache.as_deref(),
+            &mut None,
+        )?;
         let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
         let info = super::filter_enc::EncFilterInfo {
             width: h.coded_width,
@@ -2554,7 +2717,23 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
         Ok(nal)
     } else {
-        let nal = encode_picture_pass(h, src, recon, spec, field, None, &tile_id, &slice_addr, &mut maps)?;
+        let mut unused_cache = None;
+        let mut unused_tile_cache = None;
+        let nal = encode_picture_pass(
+            h,
+            src,
+            recon,
+            spec,
+            field,
+            None,
+            &tile_id,
+            &slice_addr,
+            &mut maps,
+            None,
+            &mut unused_cache,
+            None,
+            &mut unused_tile_cache,
+        )?;
         let cells = filter_cells(maps.as_ref().expect("maps"), &spec, h.qp);
         let info = super::filter_enc::EncFilterInfo {
             width: h.coded_width,
@@ -2575,6 +2754,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn encode_picture_pass(
     h: &EncoderHeaders,
     src: &[Plane; 3],
@@ -2585,6 +2765,10 @@ fn encode_picture_pass(
     tile_id: &[u32],
     slice_addr: &[i32],
     maps: &mut Option<DecisionMaps>,
+    replay: Option<&[CachedLeaf]>,
+    leaf_cache: &mut Option<Vec<CachedLeaf>>,
+    tile_replay: Option<&[Vec<CachedLeaf>]>,
+    tile_cache: &mut Option<Vec<Vec<CachedLeaf>>>,
 ) -> crate::Result<Vec<u8>> {
     let w = h.coded_width;
     let hgt = h.coded_height;
@@ -2667,9 +2851,11 @@ fn encode_picture_pass(
         }
         let ntiles = geoms.len();
         let threads = (h.threads.max(1) as usize).min(ntiles);
+        let record_tiles = tile_replay.is_none() && tile_cache.is_some();
         let mut tiles: Vec<TileResult> = Vec::with_capacity(ntiles);
         if threads <= 1 {
-            for &(tx0, ty0, tw, th) in &geoms {
+            for (ti, &(tx0, ty0, tw, th)) in geoms.iter().enumerate() {
+                let tr = tile_replay.and_then(|v| v.get(ti)).map(Vec::as_slice);
                 tiles.push(encode_tile_payload(
                     h,
                     src,
@@ -2684,6 +2870,8 @@ fn encode_picture_pass(
                     sao,
                     tile_id,
                     slice_addr,
+                    tr,
+                    record_tiles,
                 )?);
             }
         } else {
@@ -2701,9 +2889,26 @@ fn encode_picture_pass(
                             let mut out = Vec::with_capacity(chunk.len());
                             for &ti in chunk {
                                 let (tx0, ty0, tw, th) = geoms[ti];
+                                let tr = tile_replay.and_then(|v| v.get(ti)).map(Vec::as_slice);
                                 out.push((
                                     ti,
-                                    encode_tile_payload(h, src, spec, weights.as_ref(), collocated, no_backward_pred, tx0, ty0, tw, th, sao, tile_id, slice_addr)?,
+                                    encode_tile_payload(
+                                        h,
+                                        src,
+                                        spec,
+                                        weights.as_ref(),
+                                        collocated,
+                                        no_backward_pred,
+                                        tx0,
+                                        ty0,
+                                        tw,
+                                        th,
+                                        sao,
+                                        tile_id,
+                                        slice_addr,
+                                        tr,
+                                        record_tiles,
+                                    )?,
                                 ));
                             }
                             Ok(out)
@@ -2827,6 +3032,9 @@ fn encode_picture_pass(
             }
             out.extend_from_slice(&nal);
         }
+        if let Some(tc) = tile_cache {
+            *tc = tiles.iter_mut().map(|t| std::mem::take(&mut t.cache)).collect();
+        }
         return Ok(out);
     }
 
@@ -2875,8 +3083,15 @@ fn encode_picture_pass(
         slice_addr,
         sse: 0,
         chroma: h.chroma_format_idc != 0,
+        replay,
+        replay_idx: 0,
+        record: leaf_cache.is_some() && replay.is_none(),
+        cache: Vec::new(),
     };
     pic.encode_slice()?;
+    if let Some(out) = leaf_cache {
+        *out = std::mem::take(&mut pic.cache);
+    }
     // Export the collocated motion field from the per-4x4 motion map.
     let w16 = w.div_ceil(16);
     let h16 = hgt.div_ceil(16);
