@@ -8,6 +8,7 @@
 
 mod inter;
 mod residual;
+pub(crate) mod row_parallel;
 
 use crate::bits::BitReader;
 use crate::cabac::*;
@@ -15,7 +16,7 @@ use crate::decoder::{RefLists, RefPic};
 use crate::error::{Error, Result};
 use crate::frame::Picture;
 use crate::nal::Rbsp;
-use crate::pic::{CtbFilterParams, PicState, SaoParams, PRED_INTER, PRED_INTRA, PRED_NONE, PRED_SKIP};
+use crate::pic::{Cell, CtbFilterParams, Motion, PicState, SaoParams, PRED_INTER, PRED_INTRA, PRED_NONE, PRED_SKIP};
 use crate::ps::{Pps, ScalingList, Sps, TileLayout};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{DIAG_4X4, DIAG_8X8};
@@ -277,6 +278,26 @@ pub struct SliceInputs<'a> {
     pub ablate: Ablate,
     pub slice_addr_rs: i32,
     pub slice_idx: u16,
+}
+
+/// What one [`SliceDecoder::decode_segment`] run reports back to the
+/// within-picture scheduler: where it stopped, the slice-level context state
+/// a following segment or dependent slice continues from, and whether the
+/// picture used loop-filter bypass anywhere.
+pub(crate) struct SegmentResult {
+    /// One past the last CTB decoded by this run.
+    pub end_ts: usize,
+    /// True when `end_of_slice_segment_flag` terminated the slice inside this
+    /// run (always true, and at the slice's real end, for the last run).
+    pub hit_slice_end: bool,
+    /// `cab.ctx` after the terminating bin, for `store.ds`.
+    pub final_ctx: Contexts,
+    /// `last_cu_qp` after the terminating bin, for `store.ds_qp`.
+    pub final_last_cu_qp: i32,
+    /// Context snapshot stored by the last WPP trigger of this run.
+    pub last_trigger: Option<Contexts>,
+    /// `any_bypass` of the worker's picture state.
+    pub any_bypass: bool,
 }
 
 /// Exact division by a value that is constant for the whole picture.
@@ -591,6 +612,174 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                 self.cab.reinit_at(start);
             }
         }
+    }
+
+    /// Decodes one independently scheduled run of coding tree blocks, in tile
+    /// scan order, for the within-picture wavefront decoder (`row_parallel`).
+    ///
+    /// `start_ts..end_ts` is the run's nominal CTB range. Every run but the
+    /// last ends at a tile or WPP row boundary (an entry point); the last one
+    /// may run to the end of the slice. The context initialisation and
+    /// `end_of_subset_one_bit` handling mirror [`Self::decode`] exactly; the
+    /// only differences are that the CTU maps of each block are reset first
+    /// (the worker's state buffer is recycled without a full clear) and that
+    /// completed blocks and WPP context snapshots are reported through the
+    /// two callbacks so rows below can start before this run finishes.
+    ///
+    /// `slice_start_ts` is the first CTB of the slice segment (the only CTB
+    /// at which `segment_start` is true). `substream_idx` is the entry point
+    /// index this run starts at; `wpp_from` is the wavefront context stored
+    /// after the preceding row's second CTB, when the run starts at a WPP row.
+    #[allow(clippy::too_many_arguments)] // a segment's whole scheduling context; bundling it would only move the list
+    pub(crate) fn decode_segment(
+        mut self,
+        start_ts: usize,
+        end_ts: usize,
+        slice_start_ts: usize,
+        substream_idx: usize,
+        wpp_from: Option<Contexts>,
+        on_ctb_start: &mut dyn FnMut(usize, &mut Picture, &mut PicState) -> Result<()>,
+        on_ctb: &mut dyn FnMut(usize, &Picture, &PicState) -> Result<()>,
+        on_wpp: &mut dyn FnMut(&Contexts) -> Result<()>,
+    ) -> Result<SegmentResult> {
+        let nctb = self.tiles.ts_to_rs.len();
+        if start_ts >= nctb || end_ts > nctb || start_ts >= end_ts {
+            return Err(Error::invalid("CTU range outside the picture"));
+        }
+        let start_rs = self.tiles.ts_to_rs[start_ts] as usize;
+        let Some(&substream_start) = self.substreams.get(substream_idx) else {
+            return Err(Error::invalid("entry point beyond the NAL"));
+        };
+        // A WPP row's first CTB sees the context stored by the row above.
+        // Internal row starts (malformed streams with too few entry points)
+        // continue to update `store.wpp` exactly as the sequential loop does.
+        self.store.wpp = wpp_from;
+        self.store.ds = None;
+        self.store.ds_qp = None;
+        self.cab.reinit_at(substream_start);
+        self.qp_y = self.sh.slice_qp;
+        self.qp_y_pred = self.sh.slice_qp;
+        self.last_cu_qp = self.sh.slice_qp;
+        self.qp_prev_reset = true;
+        self.is_cu_qp_delta_coded = false;
+        self.cu_qp_delta_val = 0;
+        let wpp = self.pps.entropy_coding_sync_enabled;
+        let mut ts = start_ts;
+        let mut rs = start_rs;
+        let mut segment_start = ts == slice_start_ts;
+        let mut last_trigger: Option<Contexts> = None;
+        loop {
+            self.st.slice_addr[rs] = self.slice_addr_rs;
+            let x0 = self.ctb_div.rem(rs) << self.st.log2_ctb;
+            let y0 = self.ctb_div.div(rs) << self.st.log2_ctb;
+            // Pull the earlier-substream neighbours this CTB may read, before
+            // the WPP row-start availability test looks at them.
+            on_ctb_start(rs, self.pic, self.st)?;
+            // §9.3.1 context initialisation / synchronisation, as `decode()`.
+            if self.first_in_tile(ts) {
+                if !segment_start {
+                    self.cab.ctx = Contexts::init(self.init_type, self.sh.slice_qp);
+                }
+                self.qp_prev_reset = true;
+            } else if wpp && self.row_start(rs, ts) {
+                if !segment_start {
+                    self.cab.ctx = Contexts::init(self.init_type, self.sh.slice_qp);
+                }
+                let ctb = 1i32 << self.st.log2_ctb;
+                if self.st.available(x0 as i32, y0 as i32, x0 as i32 + ctb, y0 as i32 - ctb) {
+                    if let Some(c) = &self.store.wpp {
+                        self.cab.ctx = c.clone();
+                    }
+                }
+                self.qp_prev_reset = true;
+            }
+            segment_start = false;
+            // The recycled worker buffer has stale maps from an earlier
+            // picture: clear what this CTU will read before it is written.
+            self.reset_ctb_maps(x0, y0);
+            self.decode_ctu(rs, x0, y0)?;
+            self.st.ctb_done[rs] = true;
+            on_ctb(rs, &*self.pic, &*self.st)?;
+
+            // WPP storage after the second CTB of a row (§9.3.2.3 trigger).
+            if wpp && (self.ctb_div.rem(rs) == 1 || (rs > 1 && self.tiles.tile_id[ts] != self.tiles.tile_id[self.tiles.rs_to_ts[rs - 2] as usize])) {
+                let c = self.cab.ctx.clone();
+                self.store.wpp = Some(c.clone());
+                on_wpp(&c)?;
+                last_trigger = Some(c);
+            }
+            let end_of_slice_segment = self.cab.terminate();
+            ts += 1;
+            if end_of_slice_segment {
+                return Ok(SegmentResult {
+                    end_ts: ts,
+                    hit_slice_end: true,
+                    final_ctx: self.cab.ctx.clone(),
+                    final_last_cu_qp: self.last_cu_qp,
+                    last_trigger,
+                    any_bypass: self.st.any_bypass,
+                });
+            }
+            if ts >= end_ts {
+                if end_ts >= nctb {
+                    return Err(Error::invalid("slice segment runs past the last CTB"));
+                }
+                // The run ended at the next entry point: `end_of_subset_one_bit`
+                // (§7.3.8.1) must terminate the substream.
+                let new_tile = self.pps.tiles_enabled && self.first_in_tile(ts);
+                let next_rs = self.tiles.ts_to_rs[ts] as usize;
+                let new_row = wpp && self.row_start(next_rs, ts);
+                if !(new_tile || new_row) {
+                    return Err(Error::invalid("CTU run ends off a tile/WPP boundary"));
+                }
+                if !self.cab.terminate() {
+                    return Err(Error::invalid("end_of_subset_one_bit is 0"));
+                }
+                return Ok(SegmentResult {
+                    end_ts: ts,
+                    hit_slice_end: false,
+                    final_ctx: self.cab.ctx.clone(),
+                    final_last_cu_qp: self.last_cu_qp,
+                    last_trigger,
+                    any_bypass: self.st.any_bypass,
+                });
+            }
+            // Internal substream boundary (only reachable in the last run,
+            // when a stream's entry points cover fewer boundaries than the
+            // layout has): same terminate/reinit as the sequential loop.
+            let new_tile = self.pps.tiles_enabled && self.first_in_tile(ts);
+            let next_rs = self.tiles.ts_to_rs[ts] as usize;
+            let new_row = wpp && self.row_start(next_rs, ts);
+            if new_tile || new_row {
+                if !self.cab.terminate() {
+                    return Err(Error::invalid("end_of_subset_one_bit is 0"));
+                }
+                self.substream_idx += 1;
+                let natural = self.cab.aligned_byte_pos();
+                let start = match self.substreams.get(self.substream_idx) {
+                    Some(&s) => s,
+                    None => natural,
+                };
+                self.cab.reinit_at(start);
+            }
+            rs = next_rs;
+        }
+    }
+
+    /// Clears the per-4x4 maps of one CTU before it is decoded. Only used by
+    /// [`Self::decode_segment`], whose worker buffer is not cleared whole.
+    fn reset_ctb_maps(&mut self, x0: usize, y0: usize) {
+        let ctb = 1usize << self.st.log2_ctb;
+        let w = self.st.width.saturating_sub(x0).min(ctb);
+        let h = self.st.height.saturating_sub(y0).min(ctb);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let w4 = self.st.w4;
+        PicState::fill4(&mut self.st.cell, w4, x0, y0, w, h, Cell::default());
+        PicState::fill4(&mut self.st.motion, w4, x0, y0, w, h, Motion::default());
+        PicState::fill4(&mut self.st.bs_v, w4, x0, y0, w, h, 0u8);
+        PicState::fill4(&mut self.st.bs_h, w4, x0, y0, w, h, 0u8);
     }
 
     fn decode_ctu(&mut self, rs: usize, x0: usize, y0: usize) -> Result<()> {

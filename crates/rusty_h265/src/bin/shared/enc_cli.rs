@@ -10,10 +10,14 @@ fn usage(prog: &str) {
     eprintln!("  --width W, --height H     coded picture size in luma samples (required)");
     eprintln!("  --qp Q                    quantisation parameter 0..=51 (default 26)");
     eprintln!("  --fps N[/D]               frame rate for the SPS timing info (default 30)");
-    eprintln!("  --input-format F          yuv420p (default), yuv420p10le, yuv420p12le,");
-    eprintln!("                            yuv444p, yuv444p10le, yuv444p12le, gray, gray10le, gray12le");
-    eprintln!("  --bit-depth B             override bit depth 8/10/12 (default from format)");
-    eprintln!("  --threads N               encoder worker count (currently ignored; output is deterministic)");
+    eprintln!("  --input-format F          yuv420p (default), yuv420p10le, yuv420p12le, yuv422p,");
+    eprintln!("                            yuv422p10le, yuv422p12le, yuv444p, yuv444p10le, yuv444p12le,");
+    eprintln!("                            gray, gray10le, gray12le");
+    eprintln!("  --bit-depth B             must match the input format's bit depth (8/10/12)");
+    eprintln!("  --threads N|auto          encoder worker count (all-intra frames and B pictures; output deterministic)");
+    eprintln!("  --intra-period N          IDR interval in frames (default 1 = all-intra; >1 enables P/B inter)");
+    eprintln!("  --b-frames N              B pictures between anchors (requires --intra-period >= N+2)");
+    eprintln!("  --bitrate K               target bitrate in kbit/s (ABR feedback; default 0 = constant QP)");
     eprintln!("  --help                    this text");
 }
 
@@ -64,6 +68,10 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut fps_den: u32 = 1;
     let mut fmt = String::from("yuv420p");
     let mut bit_depth: Option<u8> = None;
+    let mut intra_period: u32 = 1;
+    let mut b_frames: u32 = 0;
+    let mut bitrate_kbps: u32 = 0;
+    let mut threads: u32 = 1;
     let mut help = false;
     let mut i = 1usize;
     // Skip the mode word / flag at position 1.
@@ -124,7 +132,48 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
                     }
                 });
             }
-            "--threads" | "-t" | "--isa" => {
+            "--threads" | "-t" => {
+                let v = take_value(&mut i, inline).unwrap_or_default();
+                if v == "auto" {
+                    threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(16) as u32;
+                } else {
+                    match v.parse::<u32>() {
+                        Ok(n) => threads = n.max(1),
+                        Err(_) => {
+                            eprintln!("--threads: expected a positive integer or auto");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            }
+            "--intra-period" | "--gop" | "--keyint" => {
+                intra_period = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) if n >= 1 => n,
+                    _ => {
+                        eprintln!("--intra-period: expected a positive integer");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--b-frames" | "--bframes" => {
+                b_frames = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--b-frames: expected a non-negative integer");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--bitrate" | "--bitrate-kbps" => {
+                bitrate_kbps = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--bitrate: expected a target bitrate in kbit/s");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--isa" => {
                 let _ = take_value(&mut i, inline);
             }
             _ if a.starts_with('-') && a != "-" => {
@@ -150,6 +199,9 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         "yuv420p" | "yuv420" | "420" => (1, 8),
         "yuv420p10le" | "yuv420p10" => (1, 10),
         "yuv420p12le" | "yuv420p12" => (1, 12),
+        "yuv422p" | "yuv422" | "422" => (2, 8),
+        "yuv422p10le" | "yuv422p10" => (2, 10),
+        "yuv422p12le" | "yuv422p12" => (2, 12),
         "yuv444p" | "yuv444" | "444" => (3, 8),
         "yuv444p10le" | "yuv444p10" => (3, 10),
         "yuv444p12le" | "yuv444p12" => (3, 12),
@@ -178,6 +230,10 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         qp,
         fps_num,
         fps_den,
+        intra_period,
+        b_frames,
+        bitrate_kbps,
+        threads,
     };
     if let Err(e) = cfg.validate() {
         eprintln!("{prog}: {e}");
@@ -196,10 +252,11 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let samples_chroma = match chroma_format_idc {
         0 => 0,
         1 => (width / 2) * (height / 2),
+        2 => (width / 2) * height,
         _ => width * height,
     };
     let frame_bytes = (samples_luma + 2 * samples_chroma) * bytes_per;
-    if frame_bytes == 0 || data.len() % frame_bytes != 0 {
+    if data.is_empty() || frame_bytes == 0 || data.len() % frame_bytes != 0 {
         eprintln!("{prog}: input is {} bytes, not a whole number of {width}x{height} {fmt} frames ({frame_bytes} bytes each)", data.len());
         std::process::exit(2);
     }
@@ -227,7 +284,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         }
     }
     println!(
-        "encoded frames={} bytes={} width={} height={} qp={} bit_depth={} chroma_format_idc={} fps={}/{} encode_ms={:.1}",
+        "encoded frames={} bytes={} width={} height={} qp={} bit_depth={} chroma_format_idc={} fps={}/{} intra_period={} b_frames={} bitrate_kbps={} threads={} encode_ms={:.1}",
         frames.len(),
         stream.len(),
         width,
@@ -237,6 +294,10 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         chroma_format_idc,
         fps_num,
         fps_den,
+        intra_period,
+        b_frames,
+        bitrate_kbps,
+        threads,
         ms
     );
 }

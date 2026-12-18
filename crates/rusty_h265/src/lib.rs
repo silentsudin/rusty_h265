@@ -73,6 +73,14 @@ pub use rusty_h265_accel as accel;
 pub use decoder::{Decoder, Stats, DEFAULT_MAX_LUMA_SAMPLES};
 pub use frame::{Frame, Picture, Plane};
 
+/// Number of slice segments decoded through the within-picture WPP/tile
+/// scheduler so far in this process. Diagnostic for tests and benchmarks;
+/// not part of the decode API.
+#[doc(hidden)]
+pub fn row_parallel_slices() -> u64 {
+    ctu::row_parallel::parallel_slice_count()
+}
+
 #[cfg(test)]
 mod silent_zero_guards {
     //! Guards against values that read as a legitimate zero while actually

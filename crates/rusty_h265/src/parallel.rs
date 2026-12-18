@@ -56,6 +56,9 @@ pub(crate) struct PictureWork {
     pub verify_sei: bool,
     pub trace: bool,
     pub ablate: Ablate,
+    /// Within-picture (WPP/tile) parallelism for this picture's slices, when
+    /// this decoder has more than one thread and idle thread capacity exists.
+    pub row: Option<crate::ctu::row_parallel::RowRuntime>,
     /// Where the finished `PicState` goes, so the main thread can recycle its
     /// per-4x4 maps on the next picture instead of reallocating and zeroing
     /// them for every frame.
@@ -90,12 +93,13 @@ pub(crate) fn run_picture(work: PictureWork) -> JobOutput {
         verify_sei,
         trace,
         ablate,
+        row,
         state_free,
     } = work;
     let mut first_err: Option<Error> = None;
     if !headers_only {
         for sw in &slices {
-            let r = decode_slice_work(&mut cur, &sw.sh, &sw.rbsp, &sw.refs, ablate, sw.slice_addr_rs, sw.slice_idx);
+            let r = decode_slice_work(&mut cur, &sw.sh, &sw.rbsp, &sw.refs, ablate, sw.slice_addr_rs, sw.slice_idx, row.as_ref());
             if let Err(e) = r {
                 cur.errored = true;
                 first_err.get_or_insert(e);
@@ -129,6 +133,10 @@ struct PoolState {
     /// Queued plus running. Bounded by `limit` so the main thread cannot run
     /// unboundedly ahead of the workers.
     outstanding: usize,
+    /// Helper threads currently granted to running pictures for within-picture
+    /// (WPP/tile) parallelism. Counted against `limit` so frame-level and
+    /// within-picture workers together never exceed the requested thread count.
+    helpers_reserved: usize,
     shutdown: bool,
 }
 
@@ -152,6 +160,7 @@ impl Pool {
             state: Mutex::new(PoolState {
                 jobs: VecDeque::new(),
                 outstanding: 0,
+                helpers_reserved: 0,
                 shutdown: false,
             }),
             work: Condvar::new(),
@@ -196,6 +205,58 @@ impl Pool {
         while st.outstanding > 0 {
             st = self.shared.freed.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+
+    /// A handle a running picture uses to borrow idle thread capacity for
+    /// within-picture (WPP/tile) row parallelism.
+    pub(crate) fn helpers(&self) -> HelperGate {
+        HelperGate { shared: Arc::clone(&self.shared) }
+    }
+}
+
+/// Grants within-picture helper threads out of the pool's thread budget.
+///
+/// Frame-level jobs already running count against the budget, and a picture's
+/// helpers are capped at its fair share (`limit / outstanding` threads total
+/// for that picture) so several concurrent pictures share idle capacity
+/// instead of the first one taking all of it. With every worker busy the grant
+/// is zero and decoding stays exactly on the existing frame-level path.
+#[derive(Clone)]
+pub(crate) struct HelperGate {
+    shared: Arc<PoolShared>,
+}
+
+/// RAII reservation of helper thread slots. Released on drop.
+pub(crate) struct HelperPermit {
+    gate: HelperGate,
+    count: usize,
+}
+
+impl HelperPermit {
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for HelperPermit {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            let mut st = self.gate.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.helpers_reserved = st.helpers_reserved.saturating_sub(self.count);
+        }
+    }
+}
+
+impl HelperGate {
+    pub(crate) fn reserve(&self, want: usize) -> HelperPermit {
+        let mut st = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fair = self.shared.limit / st.outstanding.max(1);
+        let fair_helpers = fair.saturating_sub(1);
+        let free = self.shared.limit.saturating_sub(st.outstanding + st.helpers_reserved);
+        let count = want.min(fair_helpers).min(free);
+        st.helpers_reserved += count;
+        drop(st);
+        HelperPermit { gate: self.clone(), count }
     }
 }
 

@@ -8,7 +8,39 @@ All notable changes to `rusty_h265` are documented here. The format follows
 
 ### Added
 
-- **Pure-Rust HEVC all-intra encoder.** `rusty_h265::encoder` exposes
+- **Inter (P/B), 4:2:2, rate control and multi-threaded encoding.** The
+  `rusty_h265::encoder` now supports:
+  - **4:2:2 (chroma_format_idc 2)** at 8/10/12 bits, with two stacked square
+    chroma transform blocks per CU, upper-to-lower reconstruction dependency,
+    Table 8-3 chroma mode mapping and two CBF flags per component. 4:4:4 chroma
+    prediction now uses the decoder's smoothing filter, so its reconstruction
+    matches exactly. Raw input `yuv422p`, `yuv422p10le`, `yuv422p12le` added to
+    the CLI; odd heights are accepted with a luma-unit conformance window.
+  - **P and B pictures** (`EncoderConfig::intra_period`, `b_frames`; CLI
+    `--intra-period`/`--gop`/`--keyint`, `--b-frames`): IDR followed by P
+    anchors and B pictures (GOP scheduling in coding order with future-anchor
+    lookahead; short-term RPS in each slice header; SPS/VPS buffering and
+    reorder counts match). Spatial merge candidates (five, combined
+    bi-prediction for B), AMVP with MVD/MVP syntax and skip mode; integer-pel
+    multi-scale motion search; RD-proxy comparison of intra, merge and AMVP
+    candidates. Output presentation order is reordered by the decoder.
+  - **Feedback ABR rate control** (`EncoderConfig::bitrate_kbps`, CLI
+    `--bitrate K`): cumulative-error QP controller with hysteresis, targeting
+    the configured average bitrate for all-intra, P-only and B streams.
+  - **Multi-threaded encoding** (`EncoderConfig::threads`, CLI
+    `--threads N|auto`): independent all-intra frames and B pictures between
+    already-coded anchors are encoded in parallel; output is bit-identical for
+    every thread count. P-only chains and ABR remain sequential.
+  - **Encoder reconstruction is bit-identical to decoder output** for I/P/B
+    sequences across 4:0:0/4:2:0/4:2:2/4:4:4 and 8/10/12 bits (`recon_tests`
+    in `picture.rs`). Inter residual blocks use diagonal scan and inter CUs
+    initialise CABAC contexts with the P/B init type, matching the decoder.
+  - New tests in `tests/encoder.rs`: 4:2:2 formats and odd height, P/B
+    round trips across formats/depths, coding-order/presentation-order checks,
+    bit-identical threading, streaming vs `encode_all`, ABR target tracking,
+    CLI inter/bitrate flags, and ffmpeg decode of 4:2:2 and B streams.
+    `encoder/DESIGN.md` rewritten for the extended design.
+- **Pure-Rust HEVC encoder (initial all-intra release).** `rusty_h265::encoder` exposes
   `encode_all(&EncoderConfig, &[Vec<u8>]) -> Result<Vec<u8>>`, plus the
   streaming `Encoder::{new, encode_frame, finish}` and
   `EncoderConfig::validate`/`frame_bytes_len`. Every picture is an independent
@@ -17,15 +49,35 @@ All notable changes to `rusty_h265` are documented here. The format follows
   full 35 luma / 5 chroma intra mode search), forward DCT + uniform
   reconstruction, CABAC residual coding and reconstruction through the
   decoder's own prediction, dequantisation and inverse-transform kernels.
-  Supports 4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits; 4:2:2 is rejected.
-  Sizes not divisible by 8 are edge-padded and cropped with the SPS
-  conformance window (4:2:0 requires even width/height, 4:4:4/4:0:0 accept odd
-  sizes). Deterministic; verified bit-for-bit between this decoder and ffmpeg.
+  (The initial release covered 4:0:0/4:2:0/4:4:4 all-intra; 4:2:2, inter P/B,
+  rate control and threaded encoding were added in the follow-up above.)
+  Deterministic; verified bit-for-bit between this decoder and ffmpeg.
 - **Encoder CLI.** `rusty_h265 encode <in.yuv> <out.hevc> --width W --height H
   [--qp Q] [--fps N[/D]] [--input-format F]` (also `--encode`/`-e`), and the
   `rusty_h265_enc` binary alias. Raw input formats: `yuv420p`,
   `yuv420p10le`, `yuv420p12le`, `yuv444p`, `yuv444p10le`, `yuv444p12le`,
   `gray`, `gray10le`, `gray12le`.
+- **Within-picture parallel decoding for WPP and tiles.** With
+  `Decoder::threads > 1`, the first slice segment of a WPP and/or tiled picture
+  is split into its independent CABAC substreams and decoded on helper threads
+  borrowed from the frame pool (fair-share `HelperGate`). Each worker has its
+  own picture/state buffer and publishes per-CTB bottom-row pixels and syntax/
+  motion (plus the cross-tile left column for deblocking) to the next row/tile;
+  WPP rows start after the row above finishes its second CTB. Workers are
+  merged in raster order and in-loop filters run on the global picture. Any
+  worker error/layout mismatch falls back to the sequential decoder for that
+  slice without partial output or deadlock. Output is bit-exact with sequential
+  across WPP, tiles, tiles+WPP, inter, odd-size and 10-bit fixtures at
+  2/3/4/8 threads, including streaming input and corrupted/truncated streams.
+  New `tests/wpp_parallel.rs` (with `#[doc(hidden)] row_parallel_slices()`
+  counter to prove the path is taken) and four fixtures
+  (`yuv420_x265_wpp_8b.hevc`, `yuv420_kvazaar_tiles2x2_8b.hevc`,
+  `yuv420_kvazaar_tiles2x2_wpp_8b.hevc`, `yuv420_kvazaar_tiles2x2_p_8b.hevc`).
+  Measured on 1280x720 testsrc2 clips: WPP intra 60 f 239→61 ms at 4 threads,
+  49 ms at 8; tiles 2x2/4x4 intra and tiles+WPP 60 f ~234–252→36–40 ms at 8
+  threads; WPP P-only 90 f 1.3x, mixed I/P/B 1.9x. Remaining sequential
+  within-picture cases: 4:2:2/4:4:4 and range-extension tool streams, later
+  slice segments, dependent slices, and inter slices beyond four participants.
 - **Frame-level threaded decoder.** `Decoder::with_threads(n)` / `threads`
   field, CLI `--threads N|auto`, environment `RH265_THREADS`. A fixed worker
   pool decodes pictures in parallel subject to reference dependencies; an

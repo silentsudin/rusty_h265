@@ -4,8 +4,9 @@
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE)
 
-A pure-Rust **HEVC / H.265 video codec** — a complete decoder plus an all-intra
-encoder — no C, no FFI, no build scripts, zero dependencies,
+A pure-Rust **HEVC / H.265 video codec** — a complete decoder plus an
+encoder with all-intra and inter (P/B) coding, rate control and threaded
+encoding — no C, no FFI, no build scripts, zero dependencies,
 `#![forbid(unsafe_code)]`, Apache-2.0. Written from ITU-T H.265 with the JCT-VC
 HM reference decoder (BSD-3) as the transcribable source, and gated on the
 **JCT-VC HEVC_v1 conformance suite** (147 streams, published YUV md5 + the
@@ -55,40 +56,76 @@ The `rusty_h265` binary is the conformance-harness front end:
 `rusty_h265 <in.bit> <out.yuv> [--verify-sei]` writes the cropped pictures as
 planar 4:2:0, or luma only for 4:0:0 (`u8`, or `u16` little-endian above 8
 bits), in output order. Add `--threads N` (or `--threads auto`, or
-`RH265_THREADS=N`) for frame-level parallel decoding; the library equivalent is
+`RH265_THREADS=N`) for parallel decoding; the library equivalent is
 `Decoder::with_threads(n)`. Threaded output is bit-exact with the sequential
-decoder, and independent pictures (all-intra) scale near-linearly.
+decoder. Parallelism works both **across frames** (independent pictures and B
+pictures overlap as soon as references are ready) and **within a picture**:
+streams using WPP (`entropy_coding_sync_enabled_flag`) and/or tiles are split
+into their independent CABAC substreams and decoded on helper threads, with
+boundary data published per CTB and merged in raster order before the in-loop
+filters. Damaged streams fall back to sequential per slice. On 720p generated
+`testsrc2` clips, WPP intra drops from 239 ms to 61 ms at 4 threads and 49 ms
+at 8 threads, and 2x2/4x4 tile intra or tiles+WPP from ~234–252 ms to 36–40 ms
+at 8 threads (bit-exact). Range-extension (4:2:2/4:4:4), later slice segments
+and dependent slices currently stay sequential within a picture; inter slices
+use at most four participants.
 
 ## Encoding
 
-An all-intra HEVC encoder lives in `rusty_h265::encoder`:
+A pure-Rust HEVC encoder lives in `rusty_h265::encoder`:
 
 ```rust
 use rusty_h265::encoder::{encode_all, EncoderConfig};
 
-let cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
+let mut cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
+cfg.intra_period = 30;     // 1 = all-intra (default); >1 = IDR + P/B GOPs
+cfg.b_frames = 2;          // B pictures between anchors (needs intra_period >= b+2)
+cfg.bitrate_kbps = 2500;   // 0 = constant QP; >0 = feedback ABR
+cfg.threads = 8;           // parallel all-intra frames and B pictures
 let hevc_annexb = encode_all(&cfg, &frames)?; // frames: raw planar YUV buffers
 ```
 
-Every frame is an independent IDR (Annex-B VPS/SPS/PPS + IDR_W_RADL), coded
-with 32x32 CTUs, an adaptive 8/16/32 intra quadtree, all 35 luma / 5 chroma
-modes, DCT up to 32x32 and CABAC residual coding. Supported inputs are
-4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits (4:2:2 rejected). Non-multiple-of-8
-sizes are edge-padded and cropped through the SPS conformance window; 4:2:0
-requires even width/height. `Encoder` streams frames one at a time with
-`encode_frame` / `finish`; encoding is deterministic. From the shell:
+Each picture is one slice with 32x32 CTUs, an adaptive 8/16/32 CU quadtree,
+2Nx2N prediction, DCT up to 32x32 and CABAC residual coding. Intra CUs try all
+35 luma / 5 chroma modes; in P/B slices each CU also tries merge and AMVP
+inter candidates with integer-pel motion compensation (merge list of five
+spatial candidates, combined bi-prediction for B, skip mode). Supported inputs
+are 4:0:0, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits. Non-multiple-of-8 sizes
+are edge-padded and cropped through the SPS conformance window; 4:2:0 requires
+even width/height and 4:2:2 an even width.
+
+`Encoder` streams frames with `encode_frame` / `finish`. With the default
+all-intra, single-threaded, constant-QP configuration each IDR is emitted
+immediately; inter configurations buffer frames per GOP and emit at GOP
+boundaries/finish, threaded all-intra flushes in batches of `2 * threads`, and
+ABR flushes per picture.
+Output is deterministic and bit-identical for every `threads` value. From the
+shell:
 
 ```sh
 cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 --qp 26
+cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 \
+    --qp 26 --intra-period 30 --b-frames 2 --bitrate 2500 --threads 8
 # same encoder through the main binary:
 cargo run --release --bin rusty_h265 -- encode in.yuv out.hevc --width=640 --height=360 --qp=26
 ```
 
 `--input-format` selects `yuv420p` (default), `yuv420p10le`, `yuv420p12le`,
-`yuv444p`, `yuv444p10le`, `yuv444p12le`, `gray`, `gray10le` or `gray12le`.
-Output has been validated with this crate's decoder and with ffmpeg. Inter
-(P/B) prediction, rate control and multi-threaded encoding are not implemented
-yet.
+`yuv422p`, `yuv422p10le`, `yuv422p12le`, `yuv444p`, `yuv444p10le`,
+`yuv444p12le`, `gray`, `gray10le` or `gray12le`. Output has been validated
+with this crate's decoder and with ffmpeg, including 4:2:2 and B-frame
+streams. The encoder's reconstruction is bit-identical to the decoder's
+output, verified for I/P/B sequences across formats and bit depths.
+
+Encoder limitations (deliberate first version): no SAO/deblocking (slices
+disable the loop filter), no sub-pel motion compensation, no weighted
+prediction or temporal MVP, one reference per list, no encoder-side
+within-picture parallelism, P-only chains are sequential, and rate control is
+a single-pass ABR feedback controller (not CBR/two-pass). B pictures are all
+bi-predictive. On a 1280x720 30-frame `testsrc2` clip at QP 26 the encoder
+takes ~0.29 s/frame all-intra single-threaded (**6.8x** faster on 8 threads),
+~0.56 s/frame with B pictures (1.42x on 8 threads), and P/B streams are
+22–29% smaller than all-intra at similar quality.
 
 ## Performance
 
@@ -135,11 +172,15 @@ agrees, against the 0.6 decoder on the same harness (11/11 pairs each, z = 3.32)
 
 The aarch64 path has NEON kernels for the inverse transform and deblocking, a
 NEON motion-compensation path with fused output and tap folding, tightened
-CABAC/residual parsing and frame-level decode threading. On an Apple M3 Max the
-720p 300-frame x265 clip went from ~780 ms on the baseline tree to ~553–581 ms
-single-threaded (MD5 unchanged); with `--threads 4` it decodes in ~309–319 ms.
-All-intra 720p scales near-linearly: ~495 ms on one thread, ~68 ms on eight
-(~7.2x). P-only chains are serial and show no regression.
+CABAC/residual parsing and parallel decoding across frames and inside a
+picture (WPP rows and tiles). On an Apple M3 Max the 720p 300-frame x265 clip
+went from ~780 ms on the baseline tree to ~553–581 ms single-threaded (MD5
+unchanged); with `--threads 4` it decodes in ~309–319 ms. All-intra 720p scales
+near-linearly: ~495 ms on one thread, ~68 ms on eight (~7.2x). P-only chains
+are serial and show no regression. On generated 1280x720 testsrc2 clips,
+within-picture WPP/tile scheduling takes WPP intra from 239 ms (1 thread) to
+61 ms (4 threads) / 49 ms (8 threads), and 2x2 or 4x4 tiles / tiles+WPP intra
+from ~234–252 ms to 36–40 ms on 8 threads, all bit-identical to sequential.
 
 ## A faster build for modern CPUs
 

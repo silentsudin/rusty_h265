@@ -90,6 +90,10 @@ pub struct CurrentPicture {
     pub expected_hash: Option<PictureHash>,
     /// Scaling factors when scaling lists are enabled.
     pub scaling: Option<ScalingFactors>,
+    /// Sequence-invariant tables (`MinTbAddrZs`, raster tile ids), shared with
+    /// the within-picture row workers so they can build geometry state without
+    /// rebuilding them.
+    pub tables: Arc<crate::pic::SeqTables>,
 }
 
 /// Decoder statistics (also printed by the harness binary).
@@ -236,7 +240,9 @@ pub struct Decoder {
     pending_hash: Option<PictureHash>,
     /// The sequence-invariant tables (`MinTbAddrZs`, the tile map), kept across
     /// pictures. Rebuilt only when the SPS or the tile layout actually changes.
-    seq_tables: Option<crate::pic::SeqTables>,
+    seq_tables: Option<Arc<crate::pic::SeqTables>>,
+    /// Reusable within-picture row-worker buffers (WPP/tile parallelism).
+    row_bufs: crate::ctu::row_parallel::RowBufPool,
     /// The in-loop filters' working buffers, kept for the life of the decoder.
     ///
     /// These lived on `CurrentPicture`, so every picture allocated them from
@@ -326,6 +332,7 @@ impl Decoder {
             pending_pts: None,
             pending_hash: None,
             seq_tables: None,
+            row_bufs: Arc::new(Mutex::new(Vec::new())),
             filter_scratch: FilterScratch::default(),
             state_pool: None,
             pic_parked: Vec::new(),
@@ -548,7 +555,7 @@ impl Decoder {
         cur.headers.push(sh.clone());
         let refs = cur.ref_lists.last().cloned().unwrap_or_default();
         let slice_addr_rs = cur.slice_addr_rs;
-        let r = decode_slice_work(cur, &sh, &rbsp, &refs, self.ablate, slice_addr_rs, slice_idx);
+        let r = decode_slice_work(cur, &sh, &rbsp, &refs, self.ablate, slice_addr_rs, slice_idx, None);
         if let Err(e) = r {
             cur.errored = true;
             return Err(e);
@@ -759,7 +766,7 @@ impl Decoder {
         pic.poc = poc;
         // Sequence-invariant tables: reuse unless the SPS or tiles changed.
         if !self.seq_tables.as_ref().is_some_and(|t| t.matches(&sps, &tiles)) {
-            self.seq_tables = Some(crate::pic::SeqTables::build(&sps, &tiles));
+            self.seq_tables = Some(Arc::new(crate::pic::SeqTables::build(&sps, &tiles)));
         } else if seqcheck() {
             // Diagnostic: rebuild anyway and report any field the key missed.
             let fresh = crate::pic::SeqTables::build(&sps, &tiles);
@@ -773,18 +780,18 @@ impl Decoder {
             }
         }
         // Cannot fail: both arms above leave `seq_tables` populated.
-        let tables = self.seq_tables.as_ref().expect("just built");
+        let tables = Arc::clone(self.seq_tables.as_ref().expect("just built"));
         // As in the picture pool: a pattern guard cannot borrow mutably, so
         // the reuse attempt happens first.
         let state = match self.state_pool.take() {
             Some(mut st) => {
-                if st.reuse(&sps, tables) {
+                if st.reuse(&sps, &tables) {
                     st
                 } else {
-                    PicState::with_tables(&sps, tables)
+                    PicState::with_tables(&sps, &tables)
                 }
             }
-            None => PicState::with_tables(&sps, tables),
+            None => PicState::with_tables(&sps, &tables),
         };
         let scaling = if sps.scaling_list_enabled {
             pps.scaling_list.as_ref().or(sps.scaling_list.as_ref()).map(ScalingFactors::new)
@@ -812,6 +819,7 @@ impl Decoder {
             slice_addr_rs: sh.segment_address as i32,
             expected_hash: self.pending_hash.take(),
             scaling,
+            tables,
         });
         self.first_in_sequence = false;
         Ok(())
@@ -1400,20 +1408,20 @@ impl Decoder {
         );
         pic.poc = poc;
         if !self.seq_tables.as_ref().is_some_and(|t| t.matches(&sps, &tiles)) {
-            self.seq_tables = Some(crate::pic::SeqTables::build(&sps, &tiles));
+            self.seq_tables = Some(Arc::new(crate::pic::SeqTables::build(&sps, &tiles)));
         }
-        let tables = self.seq_tables.as_ref().expect("just built");
+        let tables = Arc::clone(self.seq_tables.as_ref().expect("just built"));
         let state = {
             let popped = self.threaded.as_ref().expect("threaded").state_free.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
             match popped {
                 Some(mut st) => {
-                    if st.reuse(&sps, tables) {
+                    if st.reuse(&sps, &tables) {
                         st
                     } else {
-                        PicState::with_tables(&sps, tables)
+                        PicState::with_tables(&sps, &tables)
                     }
                 }
-                None => PicState::with_tables(&sps, tables),
+                None => PicState::with_tables(&sps, &tables),
             }
         };
         let scaling = if sps.scaling_list_enabled {
@@ -1442,6 +1450,7 @@ impl Decoder {
             slice_addr_rs: sh.segment_address as i32,
             expected_hash: self.pending_hash.take(),
             scaling,
+            tables,
         });
         self.threaded.as_mut().expect("threaded").slices.clear();
         self.first_in_sequence = false;
@@ -1462,6 +1471,15 @@ impl Decoder {
         let ord = cur.sps.ordering[cur.sps.max_sub_layers_minus1 as usize];
         let slices = std::mem::take(&mut self.threaded.as_mut().expect("threaded").slices);
         let state_free = Arc::clone(&self.threaded.as_ref().expect("threaded").state_free);
+        let row = if self.threads > 1 {
+            Some(crate::ctu::row_parallel::RowRuntime {
+                gate: self.threaded.as_ref().expect("threaded").pool.helpers(),
+                bufs: Arc::clone(&self.row_bufs),
+                threads: self.threads.max(1),
+            })
+        } else {
+            None
+        };
         let work = PictureWork {
             cur,
             slices,
@@ -1469,6 +1487,7 @@ impl Decoder {
             verify_sei: self.verify_sei,
             trace: self.trace,
             ablate: self.ablate,
+            row,
             state_free,
         };
         let old_deferred = {
@@ -1805,7 +1824,21 @@ pub(crate) fn finish_picture_work(mut cur: CurrentPicture, scratch: &mut FilterS
 /// header-state updates; the slice decoder's `R` instantiation is chosen
 /// here from the activated SPS/PPS, exactly as before.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_slice_work(cur: &mut CurrentPicture, sh: &SliceHeader, rbsp: &Rbsp, refs: &RefLists, ablate: Ablate, slice_addr_rs: i32, slice_idx: u16) -> Result<()> {
+pub(crate) fn decode_slice_work(
+    cur: &mut CurrentPicture,
+    sh: &SliceHeader,
+    rbsp: &Rbsp,
+    refs: &RefLists,
+    ablate: Ablate,
+    slice_addr_rs: i32,
+    slice_idx: u16,
+    row: Option<&crate::ctu::row_parallel::RowRuntime>,
+) -> Result<()> {
+    if let Some(runtime) = row {
+        if crate::ctu::row_parallel::try_decode_parallel(cur, sh, rbsp, refs, ablate, slice_addr_rs, slice_idx, runtime).is_some() {
+            return Ok(());
+        }
+    }
     let poc = cur.poc;
     // The slice decoder's `R` instantiation: any rule beyond version 1
     // (4:2:2 / 4:4:4, or a range-extension tool the slice decoder reads).

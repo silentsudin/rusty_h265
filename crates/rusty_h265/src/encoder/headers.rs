@@ -1,4 +1,4 @@
-//! VPS / SPS / PPS / IDR slice-header writers for the all-intra encoder.
+//! VPS / SPS / PPS and slice-header writers for the HEVC encoder (I/P/B).
 //!
 //! The syntax follows ITU-T H.265 §7.3.2.1 (VPS), §7.3.2.2 (SPS), §7.3.2.3
 //! (PPS), §7.3.3 (`profile_tier_level`), Annex E (VUI) and §7.3.6.1 (slice
@@ -66,8 +66,7 @@ fn profile_for(h: &EncoderHeaders) -> u8 {
 
 /// `general_level_idc` to signal: level 4.1 up to 1080p-sized pictures, 5.1 up
 /// to 4K, 6.2 above (2160p is 8.3 M luma samples; 6.2 is the decoder's upper
-/// bound). The encoder has no rate control, so the level is chosen for the
-/// picture size only.
+/// bound). The level is chosen for the picture size only.
 fn level_for(w: usize, h: usize) -> u8 {
     let luma = w.saturating_mul(h);
     if luma <= 2_228_224 {
@@ -79,12 +78,37 @@ fn level_for(w: usize, h: usize) -> u8 {
     }
 }
 
+/// Largest DPB picture count (`MaxDpbSize`, §A.4.2) allowed at the level
+/// [`level_for`] signals for this coded picture size.
+///
+/// For every level this encoder uses, `MaxDpbPicBuf` is 6: pictures at most a
+/// quarter of `MaxLumaPs` may fill 16 DPB slots, at most half may fill 12, and
+/// larger pictures only 6.
+pub(crate) fn max_dpb_size(w: usize, h: usize) -> u32 {
+    let luma = w.saturating_mul(h);
+    let max_luma_ps = if luma <= 2_228_224 {
+        2_228_224usize
+    } else if luma <= 8_912_896 {
+        8_912_896
+    } else {
+        35_651_584
+    };
+    let factor = if luma <= max_luma_ps / 4 {
+        4
+    } else if luma <= max_luma_ps / 2 {
+        2
+    } else {
+        1
+    };
+    (factor * 6).min(16)
+}
+
 /// `SubWidthC`, `SubHeightC` for the supported chroma formats (Table 6-1).
 fn sub_sampling(h: &EncoderHeaders) -> (usize, usize) {
-    if h.chroma_format_idc == 1 {
-        (2, 2)
-    } else {
-        (1, 1)
+    match h.chroma_format_idc {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
     }
 }
 
@@ -96,8 +120,9 @@ fn conf_win(h: &EncoderHeaders) -> [u32; 4] {
     debug_assert!(h.coded_width >= h.width && h.coded_height >= h.height);
     debug_assert_eq!(h.coded_width % 8, 0, "coded width must be a multiple of MinCbSizeY");
     debug_assert_eq!(h.coded_height % 8, 0, "coded height must be a multiple of MinCbSizeY");
-    // `EncoderConfig::validate` keeps 4:2:0 output even so this is exact; the
-    // round-down is only a safety net for a header built around validate().
+    // `EncoderConfig::validate` keeps 4:2:0/4:2:2 output width (and 4:2:0
+    // height) even so this is exact; the round-down is only a safety net for a
+    // header built around validate().
     let out_w = h.width - h.width % sw;
     let out_h = h.height - h.height % sh;
     let right = (h.coded_width - out_w) / sw;
@@ -134,7 +159,7 @@ fn write_ptl(w: &mut BitWriter, h: &EncoderHeaders) {
         w.write_bit(u32::from(cf <= 2)); // general_max_422chroma_constraint_flag
         w.write_bit(u32::from(cf <= 1)); // general_max_420chroma_constraint_flag
         w.write_bit(u32::from(cf == 0)); // general_max_monochrome_constraint_flag
-        w.write_bit(1); // general_intra_constraint_flag (all-intra stream)
+        w.write_bit(u32::from(!h.inter_coding)); // general_intra_constraint_flag (0: inter pictures allowed)
         w.write_bit(0); // general_one_picture_only_constraint_flag (multi-frame allowed)
         w.write_bit(1); // general_lower_bit_rate_constraint_flag
                         // general_reserved_zero_34bits + general_inbld_flag = 35 zero bits.
@@ -181,8 +206,8 @@ fn write_vps(h: &EncoderHeaders, w: &mut BitWriter) {
     write_ptl(w, h);
     // vps_sub_layer_ordering_info_present_flag = 0: one entry for layer 0.
     w.write_bit(0);
-    w.write_ue(1); // vps_max_dec_pic_buffering_minus1[0] (two pictures)
-    w.write_ue(0); // vps_max_num_reorder_pics[0]
+    w.write_ue(h.max_dec_pic_buffering_minus1); // vps_max_dec_pic_buffering_minus1[0]
+    w.write_ue(h.max_num_reorder_pics); // vps_max_num_reorder_pics[0]
     w.write_ue(0); // vps_max_latency_increase_plus1[0]
     w.write_bits(6, 0); // vps_max_layer_id
     w.write_ue(0); // vps_num_layer_sets_minus1
@@ -228,8 +253,8 @@ fn write_sps(h: &EncoderHeaders, w: &mut BitWriter) {
     w.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4 => 8-bit POC LSB
                    // sps_sub_layer_ordering_info_present_flag = 0: one entry for layer 0.
     w.write_bit(0);
-    w.write_ue(1); // sps_max_dec_pic_buffering_minus1[0]
-    w.write_ue(0); // sps_max_num_reorder_pics[0]
+    w.write_ue(h.max_dec_pic_buffering_minus1); // sps_max_dec_pic_buffering_minus1[0]
+    w.write_ue(h.max_num_reorder_pics); // sps_max_num_reorder_pics[0]
     w.write_ue(0); // sps_max_latency_increase_plus1[0]
     w.write_ue(0); // log2_min_luma_coding_block_size_minus3 => min CU 8
     w.write_ue(2); // log2_diff_max_min_luma_coding_block_size => max CU / CTU 32
@@ -357,6 +382,70 @@ pub(crate) fn idr_slice_header(h: &EncoderHeaders, _poc: u32) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Picture kind for slice-header syntax. I pictures are IDR; P and B are
+/// non-IDR `TRAIL_R` pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceKind {
+    I,
+    P,
+    B,
+}
+
+/// Non-IDR slice header for a P or B picture with the encoder's single
+/// reference per list: one negative short-term reference at `neg_delta`
+/// (used by current picture), and for B one positive reference at `pos_delta`.
+/// Both deltas are positive POC distances. The RPS is coded in the slice
+/// header (`num_short_term_ref_pic_sets = 0` in the SPS), L0 = [past],
+/// L1 = [future], one active reference in each list, no list modification,
+/// no weighted prediction, no temporal MVP, `max_num_merge_cand` = 5.
+pub(crate) fn inter_slice_header(h: &EncoderHeaders, kind: SliceKind, poc_lsb: u32, neg_delta: u32, pos_delta: u32) -> Vec<u8> {
+    debug_assert!(matches!(kind, SliceKind::P | SliceKind::B));
+    debug_assert!(neg_delta >= 1);
+    debug_assert!(kind == SliceKind::B || pos_delta == 0);
+    let mut w = BitWriter::new();
+    w.write_bit(1); // first_slice_segment_in_pic_flag
+    w.write_ue(0); // slice_pic_parameter_set_id
+    w.write_ue(match kind {
+        SliceKind::B => 0,
+        SliceKind::P => 1,
+        SliceKind::I => 2,
+    }); // slice_type: B=0, P=1, I=2
+    w.write_bits(8, poc_lsb & 0xff); // slice_pic_order_cnt_lsb (log2_max_poc_lsb = 8)
+    w.write_bit(0); // short_term_ref_pic_set_sps_flag = 0: RPS in the slice header
+    w.write_ue(1); // num_negative_pics
+    w.write_ue(u32::from(kind == SliceKind::B)); // num_positive_pics
+    w.write_ue(neg_delta - 1); // delta_poc_s0_minus1[0] => DeltaPocS0 = -neg_delta
+    w.write_bit(1); // used_by_curr_pic_s0_flag[0]
+    if kind == SliceKind::B {
+        w.write_ue(pos_delta - 1); // delta_poc_s1_minus1[0] => DeltaPocS1 = +pos_delta
+        w.write_bit(1); // used_by_curr_pic_s1_flag[0]
+    }
+    // long_term_ref_pics_present = 0, temporal_mvp_enabled = 0, SAO disabled:
+    // no long-term, temporal-MVP or SAO flags follow.
+    w.write_bit(0); // num_ref_idx_active_override_flag: PPS defaults (1 per list)
+    if kind == SliceKind::B {
+        w.write_bit(0); // mvd_l1_zero_flag: L1 MVD is coded
+    }
+    // cabac_init_present = 0, temporal MVP = 0, weighted prediction = 0.
+    w.write_ue(0); // five_minus_max_num_merge_cand = 0 => 5 merge candidates
+    w.write_se(h.qp - 26); // slice_qp_delta
+                           // no chroma QP offsets, no cu_chroma_qp_offset, no deblocking override? PPS
+                           // enables override, so code it and disable deblocking as on IDR slices.
+    w.write_bit(1); // deblocking_filter_override_flag
+    w.write_bit(1); // slice_deblocking_filter_disabled_flag (no beta/tc offsets)
+    w.byte_alignment();
+    w.into_bytes()
+}
+
+/// 2-byte NAL header (layer 0, `temporal_id_plus1` = 1) for a slice kind:
+/// `IDR_W_RADL` (19) for I, `TRAIL_R` (1) for P/B.
+pub(crate) fn slice_nal_header(kind: SliceKind) -> [u8; 2] {
+    match kind {
+        SliceKind::I => [(19u8 << 1) & 0x7e, 0x01],
+        SliceKind::P | SliceKind::B => [(1u8 << 1) & 0x7e, 0x01],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +466,9 @@ mod tests {
             qp,
             fps_num: 30,
             fps_den: 1,
+            inter_coding: false,
+            max_num_reorder_pics: 0,
+            max_dec_pic_buffering_minus1: 1,
         }
     }
 
@@ -720,6 +812,66 @@ mod tests {
         let nh = NalHeader::parse(&[0x26, 0x01]).unwrap();
         assert_eq!(nh.nal_type, NalType::IdrWRadl);
         assert_eq!((nh.layer_id, nh.temporal_id), (0, 0));
+    }
+
+    #[test]
+    fn inter_sps_and_pb_slice_headers_round_trip() {
+        let mk = |b: u32| EncoderHeaders {
+            inter_coding: true,
+            max_num_reorder_pics: b,
+            max_dec_pic_buffering_minus1: if b == 0 { 1 } else { b + 1 },
+            ..mk_headers(64, 48, 1, 8, 30)
+        };
+        for b in [0u32, 1, 2, 4] {
+            let h = mk(b);
+            let sps = parse_sps(&sps_rbsp(&h)).unwrap();
+            let pps = parse_pps(&pps_rbsp()).unwrap();
+            assert!(sps.ordering[0].max_dec_pic_buffering_minus1 >= 1);
+            assert_eq!(sps.ordering[0].max_num_reorder_pics, b);
+            let lookup = |id: u8| -> Option<(&Sps, &Pps)> {
+                if id == 0 {
+                    Some((&sps, &pps))
+                } else {
+                    None
+                }
+            };
+            // P picture at POC 3 referencing POC 0.
+            let bytes = inter_slice_header(&h, SliceKind::P, 3, 3, 0);
+            let nh = NalHeader::parse(&slice_nal_header(SliceKind::P)).unwrap();
+            assert_eq!(nh.nal_type, NalType::TrailR);
+            let mut r = BitReader::new(&bytes);
+            let sh = parse_slice_header(&mut r, &nh, &lookup, None).unwrap();
+            assert_eq!(sh.slice_type, SliceType::P);
+            assert_eq!(sh.poc_lsb, 3);
+            assert!(!sh.short_term_ref_pic_set_sps_flag);
+            assert_eq!(sh.st_rps.neg, vec![(-3, true)]);
+            assert_eq!(sh.st_rps.pos, vec![]);
+            assert_eq!(sh.num_ref_idx_l0_active, 1);
+            assert_eq!(sh.num_ref_idx_l1_active, 0);
+            assert_eq!(sh.max_num_merge_cand, 5);
+            assert_eq!(sh.slice_qp, h.qp);
+            assert!(sh.deblocking_filter_disabled);
+            assert_eq!(sh.data_offset, bytes.len());
+            assert_eq!(r.bit_pos(), bytes.len() * 8);
+            // B picture at POC 1 between past anchor 0 and future anchor 3.
+            let bytes = inter_slice_header(&h, SliceKind::B, 1, 1, 2);
+            let nh = NalHeader::parse(&slice_nal_header(SliceKind::B)).unwrap();
+            assert_eq!(nh.nal_type, NalType::TrailR);
+            let mut r = BitReader::new(&bytes);
+            let sh = parse_slice_header(&mut r, &nh, &lookup, None).unwrap();
+            assert_eq!(sh.slice_type, SliceType::B);
+            assert_eq!(sh.poc_lsb, 1);
+            assert_eq!(sh.st_rps.neg, vec![(-1, true)]);
+            assert_eq!(sh.st_rps.pos, vec![(2, true)]);
+            assert_eq!(sh.num_ref_idx_l0_active, 1);
+            assert_eq!(sh.num_ref_idx_l1_active, 1);
+            assert!(!sh.mvd_l1_zero);
+            assert_eq!(sh.max_num_merge_cand, 5);
+            assert_eq!(sh.slice_qp, h.qp);
+            assert!(sh.deblocking_filter_disabled);
+            assert_eq!(sh.data_offset, bytes.len());
+            assert_eq!(r.bit_pos(), bytes.len() * 8);
+        }
     }
 
     #[test]
