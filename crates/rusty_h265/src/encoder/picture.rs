@@ -144,7 +144,7 @@ struct ChromaChoice {
     sse: u64,
 }
 
-/// Chosen NxN (four 4x4 luma prediction blocks) intra coding of one 8x8 CU.
+/// Chosen `NxN` (four 4x4 luma prediction blocks) intra coding of one 8x8 CU.
 /// The transform tree splits into four 4x4 luma TUs (DST-VII) and, for
 /// 4:2:0, one 4x4 chroma TU per component coded with the fourth luma TU.
 #[derive(Clone)]
@@ -156,7 +156,6 @@ struct NxNBest {
     luma_recon: Vec<Vec<u16>>,
     chroma: Option<ChromaChoice>,
     cost: f64,
-    sse: u64,
 }
 
 /// One inter prediction block's motion: which lists are used, quarter-luma
@@ -307,7 +306,7 @@ fn round_div(num: i64, den: i64) -> i64 {
 /// re-associated by the matrix row symmetry (see `forward_quant`).
 fn forward_dct_1d(x: &[i64], out: &mut [i64], n: usize, step: usize) {
     if n == 1 {
-        out[0] = x[0] * i64::from(DCT32[0][0]);
+        out[0] = x[0].wrapping_mul(i64::from(DCT32[0][0]));
         return;
     }
     let h = n / 2;
@@ -316,8 +315,8 @@ fn forward_dct_1d(x: &[i64], out: &mut [i64], n: usize, step: usize) {
     for j in 0..h {
         let a = x[j];
         let b = x[n - 1 - j];
-        sym[j] = a + b;
-        anti[j] = a - b;
+        sym[j] = a.wrapping_add(b);
+        anti[j] = a.wrapping_sub(b);
     }
     // Even outputs: T_n[2m][j] == T_{n/2}[m][j] for j < n/2.
     let mut even = [0i64; 16];
@@ -331,7 +330,7 @@ fn forward_dct_1d(x: &[i64], out: &mut [i64], n: usize, step: usize) {
         let row = &DCT32[(2 * m + 1) * step];
         let mut sum = 0i64;
         for j in 0..h {
-            sum += i64::from(row[j]) * anti[j];
+            sum = sum.wrapping_add(i64::from(row[j]).wrapping_mul(anti[j]));
         }
         out[2 * m + 1] = sum;
     }
@@ -346,8 +345,8 @@ fn fwht(v: &mut [i32]) {
             for j in 0..h {
                 let a = v[i + j];
                 let b = v[i + j + h];
-                v[i + j] = a + b;
-                v[i + j + h] = a - b;
+                v[i + j] = a.wrapping_add(b);
+                v[i + j + h] = a.wrapping_sub(b);
             }
             i += 2 * h;
         }
@@ -377,7 +376,11 @@ fn satd_block(res: &[i32], n: usize) -> u32 {
             a[y * n + x] = tmp[y];
         }
     }
-    a[..n * n].iter().map(|&v| v.unsigned_abs()).sum()
+    let mut sum = 0u32;
+    for &v in &a[..n * n] {
+        sum = sum.wrapping_add(v.unsigned_abs());
+    }
+    sum
 }
 
 fn enc_lambda(qp: i32) -> f64 {
@@ -392,13 +395,35 @@ const QUANT_OFFSET_PERMILLE: i64 = 450;
 /// Partition-activity threshold scale for the quadtree heuristic.
 const SPLIT_SCALE: f64 = 0.6;
 
-/// Full RD trials per 4x4 luma prediction block in an NxN intra CU.
-const NXN_TRIALS: usize = 8;
+/// Luma/chroma RD trial counts for the 4x4 `NxN` search. All-intra keeps a
+/// longer shortlist (quality-sensitive); P/B leaves rarely select `NxN` and
+/// use a shorter one to keep the inter search cheap.
+const NXN_TRIALS_INTRA: usize = 8;
+const NXN_TRIALS_INTER: usize = 4;
 
-fn nx_trials() -> usize {
-    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("RH265_ENC_NXN_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(NXN_TRIALS))
-}
+/// Mean absolute quantised residual level per pixel below which an inter CU
+/// skips the intra search. Inter prediction with a small residual almost
+/// never loses to intra, and avoiding the intra NxN/mode search on those CUs
+/// was one of the largest encoder speed levers (~2x on P/B).
+const INTRA_SKIP_LEVELS_PER_PIXEL: f64 = 0.25;
+
+/// Skip AMVP motion search when the best merge candidate's mean luma SAD per
+/// pixel is at most this. Merge is then almost always good enough, and the
+/// saved search was the dominant remaining cost on P/B.
+const ME_SKIP_SAD_PER_PIXEL: f64 = 1.0;
+
+/// Pixel subsampling factor for the coarse integer-pel motion-search stages
+/// (2 = every second row and column; fine stages always use full pixels).
+const ME_COARSE_SUBSAMPLE: usize = 2;
+
+/// Multi-scale coordinate-descent motion-search steps, in quarter-luma units
+/// (32 = 8 luma pixels, 8 = 2 luma pixels, 2 = half-luma). The quarter-pel
+/// step was measured not to change any chosen motion on the benchmark clips
+/// after merge-skip pruning, so it is omitted.
+const ME_STEPS: [i32; 3] = [32, 8, 2];
+
+/// Number of full RD inter candidates evaluated after approximate ranking.
+const INTER_TOP: usize = 2;
 
 impl Pic<'_> {
     /// §6.4.1 z-scan order of a luma sample position (single slice, no tiles).
@@ -545,7 +570,7 @@ impl Pic<'_> {
                 for x in 0..4 {
                     let mut sum = 0i64;
                     for y in 0..4 {
-                        sum += i64::from(DST4[k][y]) * i64::from(res[y * 4 + x]);
+                        sum = sum.wrapping_add(i64::from(DST4[k][y]).wrapping_mul(i64::from(res[y * 4 + x])));
                     }
                     tmp[k * 4 + x] = sum;
                 }
@@ -556,10 +581,10 @@ impl Pic<'_> {
                 for l in 0..4 {
                     let mut sum = 0i64;
                     for x in 0..4 {
-                        sum += tmp[k * 4 + x] * i64::from(DST4[l][x]);
+                        sum = sum.wrapping_add(tmp[k * 4 + x].wrapping_mul(i64::from(DST4[l][x])));
                     }
-                    let denom = scale * norms[k] * norms[l];
-                    let c = round_div(sum << 20, denom);
+                    let denom = scale.wrapping_mul(norms[k]).wrapping_mul(norms[l]);
+                    let c = round_div(sum.wrapping_shl(20), denom);
                     levels[k * 4 + l] = c.clamp(-32768, 32767) as i32;
                 }
             }
@@ -603,10 +628,14 @@ impl Pic<'_> {
         for k in 0..n {
             forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n, step);
             for l in 0..n {
-                let denom = scale * norms_u[k] * norms_u[l];
-                let num = out[l] << num_shift;
-                let bias = denom * QUANT_OFFSET_PERMILLE / 1000;
-                let c = if num >= 0 { (num + bias) / denom } else { -((-num + bias) / denom) };
+                let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                let num = out[l].wrapping_shl(num_shift);
+                let bias = denom.wrapping_mul(QUANT_OFFSET_PERMILLE) / 1000;
+                let c = if num >= 0 {
+                    num.wrapping_add(bias) / denom
+                } else {
+                    -((num.wrapping_neg().wrapping_add(bias)) / denom)
+                };
                 levels[k * n + l] = c.clamp(-32768, 32767) as i32;
             }
         }
@@ -668,8 +697,8 @@ impl Pic<'_> {
                 for x in 0..N {
                     let v = pred[y * N + x];
                     recon[y * N + x] = v;
-                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]) - i32::from(v);
-                    sse += (s * s) as u64;
+                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]).wrapping_sub(i32::from(v));
+                    sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
                 }
             }
         } else {
@@ -680,10 +709,10 @@ impl Pic<'_> {
             itx::inverse_transform(&mut d[..NN], &mut itmp[..NN], N, nz_w, nz_h, bit_depth, kind);
             for y in 0..N {
                 for x in 0..N {
-                    let v = (i32::from(pred[y * N + x]) + d[y * N + x]).clamp(0, max) as u16;
+                    let v = (i32::from(pred[y * N + x]).wrapping_add(d[y * N + x])).clamp(0, max) as u16;
                     recon[y * N + x] = v;
-                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]) - i32::from(v);
-                    sse += (s * s) as u64;
+                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]).wrapping_sub(i32::from(v));
+                    sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
                 }
             }
         }
@@ -898,7 +927,7 @@ impl Pic<'_> {
         Some(best.expect("five chroma choices").1)
     }
 
-    /// Evaluate intra NxN coding for one 8x8 CU: four 4x4 luma prediction
+    /// Evaluate intra `NxN` coding for one 8x8 CU: four 4x4 luma prediction
     /// blocks with individual modes and DST-VII transforms, plus one chroma
     /// block/prediction mode for 4:2:0 (or none for 4:0:0). Returns `None` for
     /// 4:2:2/4:4:4, whose per-PU chroma syntax is not emitted yet.
@@ -922,7 +951,7 @@ impl Pic<'_> {
             }
         }
         let lambda = enc_lambda(self.h.qp);
-        let trials = nx_trials();
+        let trials = if self.slice_kind == SliceKind::I { NXN_TRIALS_INTRA } else { NXN_TRIALS_INTER };
         let mut modes = [0u8; 4];
         let mut mpm = [[0u8; 3]; 4];
         let mut mpm_idx: [Option<u8>; 4] = [None; 4];
@@ -938,7 +967,11 @@ impl Pic<'_> {
             let avail = self.ref_avail(xp, yp, 4, 4, cur_zs);
             let mut pred = [0u16; 16];
             let mut ranked: Vec<(u32, u8)> = Vec::with_capacity(35);
+            let all_modes = self.slice_kind == SliceKind::I;
             for mode in 0..35u8 {
+                if !all_modes && mode > 2 && mode % 2 != 0 {
+                    continue;
+                }
                 Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
                 let mut res4 = [0i32; 16];
@@ -954,7 +987,8 @@ impl Pic<'_> {
             }
             ranked.sort_unstable();
             let cand = self.mpm_candidates(xp, yp);
-            let mut best: Option<(f64, u8, Option<u8>, Vec<i32>, Vec<u16>, u64)> = None;
+            type Trial = (f64, u8, Option<u8>, Vec<i32>, Vec<u16>, u64);
+            let mut best: Option<Trial> = None;
             for &(_, mode) in ranked.iter().take(trials) {
                 Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
@@ -1025,7 +1059,6 @@ impl Pic<'_> {
             luma_recon,
             chroma,
             cost,
-            sse,
         })
     }
 
@@ -1106,7 +1139,7 @@ impl Pic<'_> {
                 let srow = (y + yy) * src.stride + x;
                 let rrow = (yr + yy) * rp.stride + xr;
                 for xx in 0..n {
-                    sad += u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx]));
+                    sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx])));
                 }
             }
             return sad;
@@ -1150,8 +1183,40 @@ impl Pic<'_> {
             let srow = (y + yy) * src.stride + x;
             let prow = yy * n;
             for xx in 0..n {
-                sad += u32::from(src.data[srow + xx].abs_diff(out[prow + xx]));
+                sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(out[prow + xx])));
             }
+        }
+        sad
+    }
+
+    /// Integer-pel luma SAD over a regular pixel subsample, used only for the
+    /// coarse motion-search stages. The metric scale is consistent within a
+    /// stage; the fine stages always use the full-pixel SAD.
+    fn luma_sad_single_coarse(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2], sub: usize) -> u32 {
+        let rp = if l == 0 {
+            &self.refs_l0[ref_idx as usize].planes[0]
+        } else {
+            &self.refs_l1[ref_idx as usize].planes[0]
+        };
+        let src = &self.src[0];
+        let xi = (self.gx0 + x) as i32 + (mv[0] >> 2);
+        let yi = (self.gy0 + y) as i32 + (mv[1] >> 2);
+        if mv[0] & 3 != 0 || mv[1] & 3 != 0 || xi < 0 || yi < 0 || xi as usize + n > rp.width || yi as usize + n > rp.height {
+            return self.luma_sad_single_fast(l, ref_idx, x, y, n, mv);
+        }
+        let xr = xi as usize;
+        let yr = yi as usize;
+        let mut sad = 0u32;
+        let mut yy = 0usize;
+        while yy < n {
+            let srow = (y + yy) * src.stride + x;
+            let rrow = (yr + yy) * rp.stride + xr;
+            let mut xx = 0usize;
+            while xx < n {
+                sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx])));
+                xx += sub;
+            }
+            yy += sub;
         }
         sad
     }
@@ -1566,22 +1631,34 @@ impl Pic<'_> {
                 best = (sad, mv);
             }
         }
-        // Coarse 8-luma-pixel steps, then 2-pixel steps; then half and
-        // quarter-luma refinement with the decoder's interpolation filters.
-        // Eight neighbours each, within +/-128 luma pixels.
-        for &step in &[32i32, 8, 2, 1] {
+        let sub = ME_COARSE_SUBSAMPLE;
+        let dirs: &[(i32, i32)] = &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+        for &step in &ME_STEPS {
+            // Coarse integer stages may use a subsampled SAD. From here on
+            // the centre is integer-pel, so every neighbour stays integer.
+            let coarse = sub > 1 && step >= 8;
+            let mut best_mv = if coarse { [best.1[0] & !3, best.1[1] & !3] } else { best.1 };
+            let sad_of = |this: &Self, mv: [i32; 2]| -> u32 {
+                if coarse {
+                    this.luma_sad_single_coarse(l, ref_idx, x, y, n, mv, sub)
+                } else {
+                    this.luma_sad_single(l, ref_idx, x, y, n, mv)
+                }
+            };
+            let mut cur_sad = sad_of(self, best_mv);
             let iterations = if step >= 8 { 6 } else { 4 };
             for _ in 0..iterations {
-                let cur = best;
+                let cur = best_mv;
                 let mut improved = false;
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-                    let mv = [(cur.1[0] + dx * step).clamp(-512, 512), (cur.1[1] + dy * step).clamp(-512, 512)];
-                    if mv == cur.1 {
+                for &(dx, dy) in dirs {
+                    let mv = [(cur[0] + dx * step).clamp(-512, 512), (cur[1] + dy * step).clamp(-512, 512)];
+                    if mv == cur {
                         continue;
                     }
-                    let sad = self.luma_sad_single(l, ref_idx, x, y, n, mv);
-                    if sad < best.0 {
-                        best = (sad, mv);
+                    let sad = sad_of(self, mv);
+                    if sad < cur_sad {
+                        best_mv = mv;
+                        cur_sad = sad;
                         improved = true;
                     }
                 }
@@ -1589,95 +1666,112 @@ impl Pic<'_> {
                     break;
                 }
             }
+            best.1 = best_mv;
         }
         best.1
     }
 
-    /// Choose the best inter candidate for a CU: the two best merge candidates
-    /// by luma SAD, plus explicit AMVP candidates. For P the best reference
-    /// in L0 is searched; for B every reference in L0 and L1 is searched and
-    /// uni-L0, uni-L1 and bi-predictive combinations are all evaluated, so a
-    /// B CU is not forced to be bi-predictive.
+    /// Choose the best inter candidate for a CU. Merge candidates and the
+    /// searched AMVP / bi-predictive motions are first ranked by a cheap
+    /// luma-SAD distortion estimate plus their motion-syntax bits; only the
+    /// best `INTER_TOP` candidates are fully
+    /// transform/quantise evaluated. This replaces up to eight full RD trials
+    /// per leaf and is the main inter speed lever.
     fn choose_inter(&self, x: usize, y: usize, n: usize) -> Option<InterEval> {
         if self.slice_kind == SliceKind::I {
             return None;
         }
+        let (merge_n, l0_n, l1_n, bi_n) = (2usize, 2usize, 2usize, 2usize);
+        let lambda = enc_lambda(self.h.qp);
         let merge = self.merge_candidates(x, y, n);
         let mut ranked: Vec<(u32, usize)> = merge.iter().enumerate().map(|(i, m)| (self.luma_sad_motion(x, y, n, m), i)).collect();
         ranked.sort_unstable();
+        let approx_cost = |sad: u32, bits: f64| -> f64 {
+            let nn = (n * n) as f64;
+            lambda.mul_add(bits, (sad as f64) * (sad as f64) / nn)
+        };
+        // (approx RD cost, motion, merge index, motion bits)
+        let mut approx: Vec<(f64, MotionEnc, Option<usize>, f64)> = Vec::with_capacity(6);
+        for &(sad, i) in ranked.iter().take(merge_n.min(2)) {
+            let bits = 2.0 + i as f64;
+            approx.push((approx_cost(sad, bits), merge[i], Some(i), bits));
+        }
+        let extra_ref_bits = if self.refs_l0.len() + self.refs_l1.len() > 2 { 2.0 } else { 0.0 };
+        let merge_best_sad = ranked.first().map_or(u32::MAX, |&(s, _)| s);
+        let skip_thresh = ME_SKIP_SAD_PER_PIXEL;
+        let skip_search = skip_thresh > 0.0 && (merge_best_sad as f64) <= skip_thresh * (n * n) as f64;
+        if !skip_search {
+            let mut best_l0: Vec<(u32, u8, [i32; 2])> = Vec::new();
+            for r in 0..self.refs_l0.len() {
+                let r = r as u8;
+                let mvps = self.amvp_mvps(x, y, n, 0, r as usize);
+                let starts = [[0, 0], mvps[0], mvps[1]];
+                let mv = self.search_mv(0, r, x, y, n, &starts);
+                best_l0.push((self.luma_sad_single(0, r, x, y, n, mv), r, mv));
+            }
+            best_l0.sort_unstable_by_key(|e| e.0);
+            best_l0.truncate(l0_n);
+            let mut best_l1: Vec<(u32, u8, [i32; 2])> = Vec::new();
+            if self.slice_kind == SliceKind::B {
+                for r in 0..self.refs_l1.len() {
+                    let r = r as u8;
+                    let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
+                    let starts = [[0, 0], mvps[0], mvps[1]];
+                    let mv = self.search_mv(1, r, x, y, n, &starts);
+                    best_l1.push((self.luma_sad_single(1, r, x, y, n, mv), r, mv));
+                }
+                best_l1.sort_unstable_by_key(|e| e.0);
+                best_l1.truncate(l1_n);
+            }
+            for &(sad, r, mv) in &best_l0 {
+                let bits = 12.0 + extra_ref_bits;
+                let motion = MotionEnc {
+                    flags: 1,
+                    mv: [mv, [0, 0]],
+                    ref_idx: [r, 0],
+                };
+                approx.push((approx_cost(sad, bits), motion, None, bits));
+            }
+            if self.slice_kind == SliceKind::B {
+                for &(sad, r, mv) in &best_l1 {
+                    let bits = 12.0 + extra_ref_bits;
+                    let motion = MotionEnc {
+                        flags: 2,
+                        mv: [[0, 0], mv],
+                        ref_idx: [0, r],
+                    };
+                    approx.push((approx_cost(sad, bits), motion, None, bits));
+                }
+                // Bi-predictive combinations of the best L0/L1 motions. SAD of
+                // the averaged prediction is estimated from the two uni SADs.
+                for i in 0..best_l0.len().min(bi_n) {
+                    for j in 0..best_l1.len().min(bi_n) {
+                        let (s0, r0, mv0) = best_l0[i];
+                        let (s1, r1, mv1) = best_l1[j];
+                        let bits = 12.0 + 6.0 + extra_ref_bits + if i + j > 0 { 2.0 } else { 0.0 };
+                        let motion = MotionEnc {
+                            flags: 3,
+                            mv: [mv0, mv1],
+                            ref_idx: [r0, r1],
+                        };
+                        // Average prediction usually has lower error than either
+                        // source; use the smaller uni SAD as a conservative proxy.
+                        approx.push((approx_cost(s0.min(s1), bits), motion, None, bits));
+                    }
+                }
+            }
+        }
+        approx.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let top = INTER_TOP;
         let mut best: Option<InterEval> = None;
-        for &(_, i) in ranked.iter().take(2) {
-            let ev = self.eval_inter(x, y, n, merge[i], Some(i), 2.0 + i as f64);
+        for (_, motion, merge_idx, bits) in approx.into_iter().take(top) {
+            let ev = self.eval_inter(x, y, n, motion, merge_idx, bits);
+            let is_skip = ev.skip;
             if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
                 best = Some(ev);
             }
-        }
-        let consider = |ev: InterEval, best: &mut Option<InterEval>| {
-            if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
-                *best = Some(ev);
-            }
-        };
-        let extra_ref_bits = if self.refs_l0.len() + self.refs_l1.len() > 2 { 2.0 } else { 0.0 };
-        let mut best_l0: Vec<(u32, u8, [i32; 2])> = Vec::new();
-        for r in 0..self.refs_l0.len() {
-            let r = r as u8;
-            let mvps = self.amvp_mvps(x, y, n, 0, r as usize);
-            let starts = [[0, 0], mvps[0], mvps[1]];
-            let mv = self.search_mv(0, r, x, y, n, &starts);
-            best_l0.push((self.luma_sad_single(0, r, x, y, n, mv), r, mv));
-        }
-        best_l0.sort_unstable_by_key(|e| e.0);
-        best_l0.truncate(2);
-        let mut best_l1: Vec<(u32, u8, [i32; 2])> = Vec::new();
-        if self.slice_kind == SliceKind::B {
-            for r in 0..self.refs_l1.len() {
-                let r = r as u8;
-                let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
-                let starts = [[0, 0], mvps[0], mvps[1]];
-                let mv = self.search_mv(1, r, x, y, n, &starts);
-                best_l1.push((self.luma_sad_single(1, r, x, y, n, mv), r, mv));
-            }
-            best_l1.sort_unstable_by_key(|e| e.0);
-            best_l1.truncate(2);
-        }
-        // P (or B uni-L0): explicit L0-only candidates.
-        for &(_, r, mv) in &best_l0 {
-            let motion = MotionEnc {
-                flags: 1,
-                mv: [mv, [0, 0]],
-                ref_idx: [r, 0],
-            };
-            consider(self.eval_inter(x, y, n, motion, None, 12.0 + extra_ref_bits), &mut best);
-        }
-        if self.slice_kind == SliceKind::B {
-            // Explicit L1-only candidates.
-            for &(_, r, mv) in &best_l1 {
-                let motion = MotionEnc {
-                    flags: 2,
-                    mv: [[0, 0], mv],
-                    ref_idx: [0, r],
-                };
-                consider(self.eval_inter(x, y, n, motion, None, 12.0 + extra_ref_bits), &mut best);
-            }
-            // Bi-predictive combinations of the best L0 and L1 motions.
-            let combos = if self.refs_l0.len() == 1 && self.refs_l1.len() == 1 {
-                1
-            } else {
-                let _ = (&best_l0, &best_l1);
-                2
-            };
-            for i in 0..best_l0.len().min(combos) {
-                for j in 0..best_l1.len().min(combos) {
-                    let (_, r0, mv0) = best_l0[i];
-                    let (_, r1, mv1) = best_l1[j];
-                    let motion = MotionEnc {
-                        flags: 3,
-                        mv: [mv0, mv1],
-                        ref_idx: [r0, r1],
-                    };
-                    let bits = 12.0 + 6.0 + extra_ref_bits + if i + j > 0 { 2.0 } else { 0.0 };
-                    consider(self.eval_inter(x, y, n, motion, None, bits), &mut best);
-                }
+            if is_skip {
+                break;
             }
         }
         best
@@ -1696,7 +1790,7 @@ impl Pic<'_> {
                     luma_recon,
                     chroma,
                 } => {
-                    self.emit_intra(x, y, log2cb, depth, *luma_mode, luma_levels, luma_recon, chroma.clone());
+                    self.emit_intra(x, y, log2cb, depth, *luma_mode, luma_levels, luma_recon, chroma.as_ref());
                 }
                 CachedLeaf::NxN(candidate) => {
                     self.emit_intra_nxn(x, y, log2cb, depth, candidate);
@@ -1708,6 +1802,30 @@ impl Pic<'_> {
             return;
         }
         let n = 1usize << log2cb;
+        let mut inter_eval: Option<InterEval> = None;
+        if self.slice_kind != SliceKind::I {
+            if let Some(ev) = self.choose_inter(x, y, n) {
+                let skip_intra = if ev.skip {
+                    true
+                } else {
+                    let mut abs_sum: i64 = ev.luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
+                    for comp in &ev.chroma {
+                        for blk in comp {
+                            abs_sum += blk.levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
+                        }
+                    }
+                    (abs_sum as f64) <= INTRA_SKIP_LEVELS_PER_PIXEL * (n * n) as f64
+                };
+                if skip_intra {
+                    if self.record {
+                        self.cache.push(CachedLeaf::Inter(ev.clone()));
+                    }
+                    self.emit_inter(x, y, log2cb, depth, &ev);
+                    return;
+                }
+                inter_eval = Some(ev);
+            }
+        }
         let mut refs = RefSamples::new();
         let (luma_mode, luma_levels, luma_recon, luma_sse) = self.choose_luma(x, y, n, &mut refs);
         let chroma = self.choose_chroma(x, y, n, luma_mode, &mut refs);
@@ -1734,15 +1852,13 @@ impl Pic<'_> {
                 }
             }
         }
-        if self.slice_kind != SliceKind::I {
-            if let Some(ev) = self.choose_inter(x, y, n) {
-                if ev.cost <= intra_cost {
-                    if self.record {
-                        self.cache.push(CachedLeaf::Inter(ev.clone()));
-                    }
-                    self.emit_inter(x, y, log2cb, depth, &ev);
-                    return;
+        if let Some(ev) = inter_eval {
+            if ev.cost <= intra_cost {
+                if self.record {
+                    self.cache.push(CachedLeaf::Inter(ev.clone()));
                 }
+                self.emit_inter(x, y, log2cb, depth, &ev);
+                return;
             }
         }
         if let Some(candidate) = nxn {
@@ -1760,14 +1876,14 @@ impl Pic<'_> {
                 chroma: chroma.clone(),
             });
         }
-        self.emit_intra(x, y, log2cb, depth, luma_mode, &luma_levels, &luma_recon, chroma);
+        self.emit_intra(x, y, log2cb, depth, luma_mode, &luma_levels, &luma_recon, chroma.as_ref());
     }
 
     /// Emit an intra CU: skip/pred-mode flag when the slice is inter, part
     /// mode at the minimum CU size, intra modes, chroma mode, transform tree
     /// and reconstruction commit.
     #[allow(clippy::too_many_arguments)]
-    fn emit_intra(&mut self, x: usize, y: usize, log2cb: usize, depth: u8, luma_mode: u8, luma_levels: &[i32], luma_recon: &[u16], chroma: Option<ChromaChoice>) {
+    fn emit_intra(&mut self, x: usize, y: usize, log2cb: usize, depth: u8, luma_mode: u8, luma_levels: &[i32], luma_recon: &[u16], chroma: Option<&ChromaChoice>) {
         let n = 1usize << log2cb;
         if self.slice_kind != SliceKind::I {
             let cond_l = x > 0 && self.skip4[(y >> 2) * self.w4 + ((x - 1) >> 2)];
@@ -1820,7 +1936,7 @@ impl Pic<'_> {
         }
         let chroma_sse = chroma.as_ref().map_or(0, |c| c.sse);
         self.sse += chroma_sse;
-        self.encode_transform_tree_intra(x, y, log2cb, luma_mode, luma_levels, chroma.as_ref());
+        self.encode_transform_tree_intra(x, y, log2cb, luma_mode, luma_levels, chroma);
 
         for yy in 0..n {
             for xx in 0..n {
@@ -1849,7 +1965,7 @@ impl Pic<'_> {
         crate::pic::PicState::fill4(&mut self.cu_id4, self.w4, x, y, n, n, id);
     }
 
-    /// Emit an NxN intra CU: four 4x4 luma prediction blocks with their own
+    /// Emit an `NxN` intra CU: four 4x4 luma prediction blocks with their own
     /// modes (each a DST-VII transform), one chroma prediction mode, and the
     /// forced transform split into four 4x4 luma TUs. For 4:2:0 the single
     /// 4x4 chroma TU of each component is coded with the fourth luma TU, after
@@ -2753,7 +2869,6 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn encode_picture_pass(
     h: &EncoderHeaders,

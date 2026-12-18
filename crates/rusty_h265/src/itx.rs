@@ -53,7 +53,7 @@ pub fn dequant(coeffs: &mut [i32], n: usize, nz_w: usize, nz_h: usize, qp: i32, 
                 continue;
             }
             let f = m.map_or(16, |t| t[i] as i32);
-            let v = ((c as i64 * f as i64 * scale as i64) + add) >> bd_shift;
+            let v = (c as i64).wrapping_mul(f as i64).wrapping_mul(scale as i64).wrapping_add(add).wrapping_shr(bd_shift as u32);
             coeffs[i] = v.clamp(COEFF_MIN as i64, COEFF_MAX as i64) as i32;
         }
     }

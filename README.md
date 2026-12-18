@@ -404,13 +404,16 @@ on 16 cores versus ~490 fps for one decoder on the same content.
 `rusty_h265` also contains a pure-Rust HEVC **encoder** (`rusty_h265::encoder`).
 Each picture is one slice (or, with `tiles > 1`, one independent slice segment
 per tile) with 32x32 CTUs and an adaptive 32/16/8 CU quadtree, 2Nx2N
-prediction, DCT up to 32x32, and CABAC-coded residuals. Intra pictures try all
-35 luma / 5 chroma intra modes; P/B slices add merge and AMVP candidates,
+prediction, DCT up to 32x32, 4x4 `NxN` intra partitions with DST-VII, and
+CABAC-coded residuals. Intra pictures try all 35 luma / 5 chroma intra modes
+(SATD-ranked, RD-tried; 4x4 `NxN` trials per PU); P/B slices add merge and AMVP candidates,
 quarter-luma sub-pel motion compensation, up to four references per list,
 explicit weighted prediction, temporal MVP, uni- and bi-predictive B CUs, and
 skip mode. In-loop deblocking and sample-adaptive offset (SAO) are applied to
 the reconstructed picture; SAO parameters are selected per CTU against the
-source in a first encoding pass and signalled in a second. Rate control offers
+source in a first encoding pass and signalled in a second; the first pass's
+leaf decisions and reconstruction are cached and replayed for the SAO pass, and
+SAO parameters are RD-selected with left/up merge reuse. Rate control offers
 constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a picture
 into an N x N grid of independently CABAC-coded slices encoded in parallel;
 frame-level threading additionally parallelises independent all-intra frames
@@ -421,8 +424,8 @@ requires even width and height, 4:2:2 an even width; 4:4:4/4:0:0 accept any
 size).
 
 ```bash
-# all-intra (the default), constant QP; deblocking, SAO, weighted pred and
-# temporal MVP are on by default (use --no-* to turn them off)
+# all-intra (the default), constant QP; deblocking, SAO and temporal MVP are on
+# by default (weighted prediction is off by default; --weights enables it)
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
     --width 1280 --height 720 --qp 26
 
@@ -476,7 +479,7 @@ enc.finish(&mut out)?;
 `bit_depth_luma`, `bit_depth_chroma`, `qp`, `fps_num`, `fps_den`,
 `intra_period` (IDR interval, default 1 = all-intra), `b_frames` (default 0),
 `bitrate_kbps` (default 0 = constant QP), `threads` (default 1), `refs`
-(default 1, 1..=4), `weighted_pred` (default true), `temporal_mvp` (default
+(default 1, 1..=4), `weighted_pred` (default false), `temporal_mvp` (default
 true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
 1..=4, uniform N x N grid), `two_pass` (default false) and `cbr` (default
 false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
@@ -492,22 +495,22 @@ have been validated with both this crate's decoder and ffmpeg for 4:2:0,
 4:2:2, tiled, B-frame and high-bit-depth streams.
 
 On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build, all
-new features on by default):
+new features on by default; 8-thread runs use 4x4 tiles):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 1,029,438 | 49.69 dB | 18.3 s |
-| all-intra, 8 threads (frame parallel) | 1,029,438 | 49.69 dB | 2.69 s |
-| all-intra, 4x4 tiles, 8 threads | 1,053,965 | 49.68 dB | 1.79 s |
-| P-only, GOP 30, 1 thread | 773,743 | 50.13 dB | 33.7 s |
-| P-only, GOP 30, 4x4 tiles, 8 threads | 798,606 | 50.08 dB | 5.57 s |
-| B, GOP 30, 2 B pictures, 1 thread | 805,604 | 50.08 dB | 41.5 s |
-| B, GOP 30, 2 B pictures, 4x4 tiles, 8 threads | 830,806 | 50.05 dB | 5.17 s |
+| all-intra, 1 thread | 883,614 | 50.18 dB | 5.23 s |
+| all-intra, 4x4 tiles, 8 threads | 911,966 | 50.17 dB | 0.57 s |
+| P-only, GOP 30, 1 thread | 636,706 | 50.33 dB | 2.44 s |
+| P-only, GOP 30, 4x4 tiles, 8 threads | 659,293 | 50.25 dB | 1.19 s |
+| B, GOP 30, 2 B pictures, 1 thread | 648,585 | 50.28 dB | 2.61 s |
+| B, GOP 30, 2 B pictures, 4x4 tiles, 8 threads | 689,287 | 50.12 dB | 0.96 s |
 
 All threaded outputs are byte-identical to the single-threaded streams for the
-same tile grid. The loop-filter/SAO defaults nearly double encode time versus
-the earlier filter-free build (SAO needs a second coding pass); disable them
-with `--no-loop-filter --no-sao` for the fast constant-QP path. The encoder's
+same tile grid. The SAO pass replays cached leaf decisions and reconstruction
+instead of re-running mode search, which cut its cost from roughly half the
+encode to a few percent; disable loop filters with `--no-loop-filter --no-sao`
+for the filter-free path. The encoder's
 rate control includes feedback ABR, two-pass ABR and a model-based CBR/VBV
 leaky-bucket controller; two-pass buffers the sequence for its analysis pass.
 Encoder-side tiles are uniform N x N (N = 1..=4) grids of independent slice
@@ -521,60 +524,37 @@ dependency-free encoder, not an x265 replacement.
 
 ### Compared with stock x265 4.1
 
-Same 1280x720 30-frame `testsrc2` clip, QP 26, M3 Max release build, against
-x265 4.1+1 (`/opt/local/bin/x265`, 8-bit build, preset `medium`, GOP matched:
-all-intra `--keyint 1 --bframes 0`; P `--keyint 30 --bframes 0`; B
-`--keyint 30 --bframes 2 --b-adapt 0 --no-b-pyramid`; `--no-scenecut
---no-open-gop`; 1T = `--pools 1 --frame-threads 1 --lookahead-threads 1`,
-8T = `--pools 8 --frame-threads 8`). PSNR is ffmpeg's average over Y/U/V after
-decoding both arms. Times are wall-clock; x265 is the median of 2-3 runs, ours
-is one run.
+Measured with `tools/bench/encoder-vs-x265.py` on the same 1280x720 30-frame
+`testsrc2` clip, against x265 4.1+1 (`/opt/local/bin/x265`, 8-bit, preset
+`medium`, GOP matched; 1T = one pool/frame thread, 8T = 8 pools/frame threads
+plus WPP). PSNR is ffmpeg's average over Y/U/V after decoding both arms; times
+are wall clock. Full per-QP rows and the raw JSON are under
+`target/bench/testsrc2_1t/` and `target/bench/testsrc2_8t/` (5-point QP sweeps
+22..30; BD-rate integrates log rate piecewise-linearly over the overlapping
+PSNR range).
 
-At the same nominal QP 26 - not equal quality, because x265 applies its usual
-internal offsets (average QP 23.0 for intra, 26.0 P, 27.2 B) and our quantiser
-is different:
+At QP 26 the encoders are not at equal quality (x265's internal QP offsets and
+quantiser differ), so the comparison uses a QP sweep:
 
-| mode | ours 1T | x265 1T | ours 8T (4x4 tiles) | x265 8T |
-|---|---|---|---|---|
-| all-intra | 1,029,438 B, 49.69 dB, 18.16 s | 993,564 B, 52.28 dB, 5.21 s | 1,053,965 B, 49.68 dB, 1.63 s | 993,564 B, 52.28 dB, 0.82 s |
-| P-only, GOP 30 | 773,743 B, 50.13 dB, 33.76 s | 514,809 B, 47.54 dB, 0.99 s | 798,606 B, 50.08 dB, 5.61 s | 514,809 B, 47.54 dB, 0.44 s |
-| B, GOP 30, 2 B | 805,604 B, 50.08 dB, 41.31 s | 508,130 B, 46.19 dB, 1.11 s | 830,806 B, 50.05 dB, 5.12 s | 508,130 B, 46.19 dB, 0.26 s |
+| mode | 1T BD-rate ours vs x265 | 8T (4x4 tiles) BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
+|---|---:|---:|---:|---:|
+| all-intra | **-1.22%** | +1.90% | 5.23 / 5.13 | 0.57 / 0.78 |
+| P-only GOP30 | **-0.59%** | +3.84% | 2.44 / 0.96 | 1.19 / 0.41 |
+| B(2) GOP30 | +1.71% | +9.66% | 2.61 / 1.00 | 0.96 / 0.22 |
 
-Equal-quality comparison, interpolating x265's single-thread QP sweep
-(18..32) to our PSNR:
+Negative BD-rate is better. On `testsrc2` single-threaded, all-intra and P-only
+are at or slightly better than x265 medium's rate-distortion curve, and B is
+1.7% worse; the leaf-decision replay cache brought 1T encode times down from
+18.3/33.7/41.5 s to 5.2/2.4/2.6 s. On 8 threads the 4x4 tile grid costs 3-9%
+BD-rate versus one slice, and x265 remains 1.0-4.5x faster depending on mode,
+so the "2x faster than x265 at 1T and 8T" target is **not met**.
 
-| mode | our PSNR | x265 QP at same PSNR | x265 bytes at same PSNR | size vs ours | x265 1T time | speed |
-|---|---|---|---|---|---|---|
-| all-intra | 49.69 dB | ~28.5 | 869,911 B | **15.5% smaller** | 5.16 s | **3.5x faster** |
-| P-only | 50.13 dB | ~23.2 | 642,291 B | **17.0% smaller** | 1.09 s | **31.1x faster** |
-| B, 2 B | 50.08 dB | ~21.8 | 709,473 B | **11.9% smaller** | 1.17 s | **35.2x faster** |
-
-At equal output size, x265's PSNR advantage is **+3.24 dB** (all-intra),
-**+2.53 dB** (P-only) and **+1.64 dB** (B). On 8 threads our best times use
-4x4 tiles (sizes above), while x265 uses frame threads + WPP with no tile
-compression loss: x265 is **2.0x** faster all-intra, **12.8x** faster P-only
-and **19.7x** faster B at QP 26. All-intra is our closest mode because x265's
-intra RDO is itself expensive (~5.2 s for 30 frames on one thread here; its
-`fast`/`medium`/`slow` presets all took 5.1-6.8 s); inter is where the gap is
-largest. Stock x265's default uncapped thread pool may be faster still.
-
-Rate control, same B(2) GOP and 1 thread, target 2500 kbit/s over the 1 s clip:
-
-| arm | actual bitrate | PSNR | time |
-|---|---|---|---|
-| ours single-pass ABR (`--qp 38 --bitrate 2500`) | 2,462 kbit/s (-1.5%) | 39.04 dB | 41.62 s |
-| ours two-pass ABR (`--two-pass`) | 2,497 kbit/s (-0.1%) | 39.14 dB | 83.20 s |
-| ours two-pass CBR (`--two-pass --cbr`) | 2,446 kbit/s (-2.2%) | 38.97 dB | 83.39 s |
-| x265 single-pass ABR | 2,473 kbit/s (-1.1%) | 42.14 dB | 0.89 s |
-| x265 two-pass ABR (`--pass 1/2`) | 2,475 kbit/s (-1.0%) | 42.36 dB | 1.77 s |
-
-Our two-pass controller hits the target more tightly than x265's on this
-short clip, but x265 is **+3.1-3.2 dB** at the same rate and ~47x faster. Our
-single-pass result depends on the starting `--qp` (starting at 26 overshoots
-to 2,911 kbit/s, +16.4%); the `--qp 38` row is the settled configuration used
-in the CLI example above. x265's `veryslow` B preset trades speed for
-compression further (460,768 B, 48.94 dB at QP 26, 14.84 s on 1T), so `medium`
-is not the strongest x265 setting.
+A second clip (`mandelbrot`, high-detail synthetic fractal, 1T QP 22..30) is
+much harder for this heuristic inter search: BD-rate is **+1.20% all-intra,
++24.98% P-only and +21.24% B**. A `--refs 3` probe improves P-only by ~8% on
+that clip but exposes a multi-reference B issue (bad reconstruction), so the
+default stays at one reference. Closing the inter gap on high-detail content,
+the 8T tile penalty, and the remaining speed gap are the open work.
 
 ## Architecture
 

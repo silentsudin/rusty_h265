@@ -170,36 +170,39 @@ def polyval(coef, x):
 
 
 def bd_rate(ours, ref):
-    """Bjontegaard BD-rate (%) of ours relative to ref over overlapping PSNR range."""
+    """Bjontegaard BD-rate (%) of ours relative to ref over overlapping PSNR range.
+
+    Integrates log10(rate) as a piecewise-linear function of PSNR. A global
+    cubic fit through only 5-7 QP points is unstable when the two encoders'
+    QP-to-PSNR curves have very different offsets (it extrapolated to +400% on
+    a valid P sweep); piecewise interpolation stays monotone and robust.
+    """
     def curve(points):
-        xs = [math.log10(p["kbps"]) for p in points]
-        ys = [p["psnr"] for p in points]
-        deg = 3 if len(xs) >= 4 else 1
-        c = polyfit(xs, ys, deg)
-        return c
-    co, cr = curve(ours), curve(ref)
-    if co is None or cr is None:
-        return None
-    lo = max(min(p["psnr"] for p in ours), min(p["psnr"] for p in ref))
-    hi = min(max(p["psnr"] for p in ours), max(p["psnr"] for p in ref))
+        pts = sorted((p["psnr"], math.log10(p["kbps"])) for p in points)
+        return [p for p, _ in pts], [r for _, r in pts]
+
+    def interp(xs, ys, x):
+        if x <= xs[0]:
+            return ys[0]
+        if x >= xs[-1]:
+            return ys[-1]
+        for i in range(1, len(xs)):
+            if x <= xs[i]:
+                t = (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+                return ys[i - 1] + (ys[i] - ys[i - 1]) * t
+        return ys[-1]
+
+    ox, oy = curve(ours)
+    rx, ry = curve(ref)
+    lo = max(ox[0], rx[0])
+    hi = min(ox[-1], rx[-1])
     if hi <= lo:
         return None
-    # Integrate log10(rate) as a function of PSNR by inverting the PSNR curve numerically.
-    def rate_at(c, target):
-        # bisection over log10(rate) domain spanning both curves
-        a, b = min(math.log10(p["kbps"]) for p in ours + ref) - 1.0, max(math.log10(p["kbps"]) for p in ours + ref) + 1.0
-        for _ in range(60):
-            m = 0.5 * (a + b)
-            if polyval(c, m) < target:
-                a = m
-            else:
-                b = m
-        return 0.5 * (a + b)
-    n = 200
+    n = 2000
     acc = 0.0
     for i in range(n):
         y = lo + (hi - lo) * (i + 0.5) / n
-        acc += rate_at(co, y) - rate_at(cr, y)
+        acc += interp(ox, oy, y) - interp(rx, ry, y)
     avg_log_rate_diff = acc / n
     return (10 ** avg_log_rate_diff - 1.0) * 100.0
 

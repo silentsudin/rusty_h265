@@ -21,7 +21,7 @@ fit together.
 | `bitrate_kbps` | 0 | 0 = constant QP; >0 enables rate control |
 | `threads` | 1 | 0/1 sequential; >1 parallel tiles, all-intra frames and B pictures |
 | `refs` | 1 | references per list, 1..=4 |
-| `weighted_pred` | true | explicit weighted prediction (PPS + slice tables) |
+| `weighted_pred` | false | explicit weighted prediction (PPS + slice tables); experimental |
 | `temporal_mvp` | true | temporal motion vector prediction |
 | `loop_filter` | true | in-loop deblocking enabled in slice header |
 | `sao` | true | in-loop sample-adaptive offset (two coding passes) |
@@ -137,11 +137,16 @@ CU id, motion/ref info) into the decoder `PicState` (boundary strengths on the
 buffers, builds the filter state, applies deblocking, and - when `sao` is on -
 selects per-CTB SAO parameters against the source (`select_sao`), then runs the
 same deterministic coding pass again with SAO syntax (`write_sao_ctb`) and
-applies deblock+SAO to the final reconstruction/DPB picture. The second pass
-makes identical mode decisions because decisions do not depend on CABAC state
-or filtered recon; the encoder's returned recon is the filtered picture and
-matches decoder output bit-for-bit. When only deblocking is on a single pass
-suffices. Both filters off restores the original fast path.
+applies deblock+SAO to the final reconstruction/DPB picture. The first pass
+records each leaf's decision and reconstruction in a `CachedLeaf` slice; the
+second pass replays them, skipping all mode search and transform work, so it
+costs a few percent of the encode instead of repeating the full pass. SAO
+selection is RD-gated (syntax bits priced against distortion), scores band and
+edge candidates in one pass, and tries reusing the left/up CTB parameters
+against the local choice. The encoder's returned recon is the filtered picture
+and matches decoder output bit-for-bit; slice/tile encode order is identical
+between passes. When only deblocking is on a single pass suffices. Both filters
+off restores the filter-free path.
 
 ### Rate control (`rate_control.rs`)
 
@@ -179,8 +184,10 @@ disables B-picture parallelism for determinism.
 - `cargo test -p rusty_h265 --test encoder --release`: end-to-end library/CLI
   round trips (4:2:2, P/B reordering, threading bit-identity, streaming vs
   `encode_all`, ABR target tracking, CLI inter/bitrate flags, ffmpeg decode).
-- On an M3 Max, a 1280x720 30-frame `testsrc2` clip at QP 26 with the new
-  defaults: all-intra 1 thread 18.3 s / 1,029,438 B / 49.69 dB, 8 threads
-  2.69 s, 4x4 tiles + 8 threads 1.79 s; P-only 33.7 s / 773,743 B / 50.13 dB;
-  B(2) 41.5 s / 805,604 B / 50.08 dB (tiles 4 + 8 threads 5.17 s). Disabling
-  deblock/SAO restores the earlier ~9 s single-thread all-intra speed.
+- On an M3 Max, a 1280x720 30-frame `testsrc2` clip at QP 26 with the current
+  defaults: all-intra 1 thread 5.23 s / 883,614 B / 50.18 dB, 4x4 tiles +
+  8 threads 0.57 s / 911,966 B; P-only 2.44 s / 636,706 B / 50.33 dB (8T tiles
+  1.19 s); B(2) 2.61 s / 648,585 B / 50.28 dB (8T tiles 0.96 s). See the root
+  README for the QP-sweep BD-rate comparison against stock x265 4.1 medium
+  (testsrc2 1T: -1.22% all-intra, -0.59% P, +1.71% B; 8T: +1.90/+3.84/+9.66%;
+  mandelbrot 1T inter remains +21-25% and is the main open compression gap).
