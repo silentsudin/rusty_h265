@@ -272,21 +272,24 @@ On the encoding side (see [Encoding](#encoding)):
   DCT transform up to 32x32, uniform-reconstruction quantisation, CABAC
   residual coding, SPS conformance window for non-multiple-of-8 sizes.
 - **Inter tools:** P and B pictures with short-term RPS signalling, spatial
-  merge (five candidates, combined bi-prediction for B) and AMVP (one reference
-  per list), skip mode, integer-pel motion compensation with a multi-scale
-  motion search, and a mode decision that compares intra against merge/AMVP
-  candidates. MVs are restricted to multiples of 8 quarter-luma units so luma
-  and every chroma component are integer-pel.
-- **Rate control and threading:** constant QP or feedback ABR targeting a
-  bitrate in kbit/s (weighted cumulative-error QP controller); multi-threaded
-  encoding of independent all-intra frames and of B pictures between already
-  coded anchors, bit-identical to sequential output. P-only chains are
-  sequential.
-- **Output:** Annex-B VPS/SPS/PPS plus one slice per picture — IDR_W_RADL for
-  I, TRAIL_R for P/B. Still out of scope in the encoder: SAO and deblocking
-  (slices disable the loop filter), sub-pel motion compensation, weighted
-  prediction, temporal MVP, multi-reference lists, encoder-side within-picture
-  parallelism, and two-pass/CBR rate control.
+  merge (five candidates, combined bi-prediction for B, temporal candidate
+  with TMVP), AMVP, skip mode, quarter-luma sub-pel motion compensation with
+  the decoder's exact interpolation filters, up to four references per list,
+  explicit weighted prediction, uni- and bi-predictive B candidates, and a
+  mode decision comparing intra against merge/AMVP candidates.
+- **Loop filters:** in-loop deblocking and sample-adaptive offset (SAO), using
+  the decoder's exact kernels and boundary-strength state; SAO is selected per
+  CTU against the source in a deterministic two-pass picture encode.
+- **Tiles and threading:** uniform N x N tile grids (`tiles` 1..=4), encoded
+  as independent slice segments in parallel worker threads; frame-level
+  threading also parallelises independent all-intra frames and B pictures.
+  Output is bit-identical for every thread count.
+- **Rate control:** constant QP, feedback ABR, two-pass ABR and CBR/VBV rate
+  control. P-only chains and rate-controlled encodes stay sequential.
+- **Output:** Annex-B VPS/SPS/PPS, one slice NAL per picture (or one per tile
+  when tiled) — IDR_W_RADL for I, TRAIL_R for P/B. Still out of scope in the
+  encoder: full RDO mode/partition search, transform skip/PCM, strict VBV
+  conformance and encoder-side long-term references.
 
 ## Install
 
@@ -399,29 +402,39 @@ on 16 cores versus ~490 fps for one decoder on the same content.
 ## Encoding
 
 `rusty_h265` also contains a pure-Rust HEVC **encoder** (`rusty_h265::encoder`).
-Each picture is one slice with 32x32 CTUs and an adaptive 32/16/8 CU quadtree,
-2Nx2N prediction, DCT up to 32x32, and CABAC-coded residuals. Intra pictures
-try all 35 luma / 5 chroma intra modes; in P/B slices each CU also tries
-merge and AMVP inter candidates with integer-pel motion compensation. Supported
-input formats are 4:0:0, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits.
-Dimensions that are not multiples of 8 are edge-padded and cropped back with
-the SPS conformance window (4:2:0 requires even width and height, 4:2:2 an even
-width; 4:4:4/4:0:0 accept any size).
+Each picture is one slice (or, with `tiles > 1`, one independent slice segment
+per tile) with 32x32 CTUs and an adaptive 32/16/8 CU quadtree, 2Nx2N
+prediction, DCT up to 32x32, and CABAC-coded residuals. Intra pictures try all
+35 luma / 5 chroma intra modes; P/B slices add merge and AMVP candidates,
+quarter-luma sub-pel motion compensation, up to four references per list,
+explicit weighted prediction, temporal MVP, uni- and bi-predictive B CUs, and
+skip mode. In-loop deblocking and sample-adaptive offset (SAO) are applied to
+the reconstructed picture; SAO parameters are selected per CTU against the
+source in a first encoding pass and signalled in a second. Rate control offers
+constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a picture
+into an N x N grid of independently CABAC-coded slices encoded in parallel;
+frame-level threading additionally parallelises independent all-intra frames
+and B pictures (constant-QP paths). Supported input formats are 4:0:0, 4:2:0,
+4:2:2 and 4:4:4 at 8, 10 and 12 bits. Dimensions that are not multiples of 8
+are edge-padded and cropped back with the SPS conformance window (4:2:0
+requires even width and height, 4:2:2 an even width; 4:4:4/4:0:0 accept any
+size).
 
 ```bash
-# all-intra (the default), constant QP
+# all-intra (the default), constant QP; deblocking, SAO, weighted pred and
+# temporal MVP are on by default (use --no-* to turn them off)
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
     --width 1280 --height 720 --qp 26
 
-# P/B GOP with 30-frame IDR period and two B pictures, 8 encoder threads
+# P/B GOP with 30-frame IDR period and two B pictures, 4x4 tiles + 8 threads
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
     --width 1280 --height 720 --qp 26 \
-    --intra-period 30 --b-frames 2 --threads 8
+    --intra-period 30 --b-frames 2 --tiles 4 --threads 8
 
-# feedback ABR at 2.5 Mbit/s (all-intra or with P/B)
+# feedback ABR at 2.5 Mbit/s (add --two-pass and/or --cbr as needed)
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
     --width 1280 --height 720 --qp 38 --intra-period 30 --b-frames 2 \
-    --bitrate 2500
+    --bitrate 2500 --two-pass --cbr
 
 # the same encoder through the main binary
 cargo run --release --bin rusty_h265 -- encode input.yuv output.hevc \
@@ -437,13 +450,15 @@ cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height
 ```rust
 use rusty_h265::encoder::{encode_all, Encoder, EncoderConfig};
 
-// Default: 4:2:0, 8-bit, QP 26, all-intra, sequential.
+// Default: 4:2:0, 8-bit, QP 26, all-intra, sequential, deblock+SAO on.
 let mut cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
-// Inter + rate control + threads:
+// Inter + rate control + threads + tiles:
 cfg.intra_period = 30;
 cfg.b_frames = 2;          // requires intra_period >= b_frames + 2
-cfg.bitrate_kbps = 2500;   // 0 = constant QP
-cfg.threads = 8;           // all-intra frames and B pictures run in parallel
+cfg.refs = 2;              // references per list, 1..=4
+cfg.tiles = 2;             // 2x2 tile grid, one slice NAL per tile
+cfg.bitrate_kbps = 2500;   // 0 = constant QP; >0 = RC (see two_pass/cbr)
+cfg.threads = 8;           // tiles, all-intra frames and B pictures run in parallel
 let stream = encode_all(&cfg, &frames)?;   // frames: raw planar YUV bytes
 
 // or stream one picture at a time (with inter, frames are buffered per GOP
@@ -460,41 +475,49 @@ enc.finish(&mut out)?;
 `EncoderConfig` fields: `width`, `height`, `chroma_format_idc` (0/1/2/3),
 `bit_depth_luma`, `bit_depth_chroma`, `qp`, `fps_num`, `fps_den`,
 `intra_period` (IDR interval, default 1 = all-intra), `b_frames` (default 0),
-`bitrate_kbps` (default 0 = constant QP), `threads` (default 1; values >1
-parallelise all-intra frames and B pictures). Every field is validated up
-front; `Encoder::frame_bytes_len()` returns the raw byte size of one input
-frame.
+`bitrate_kbps` (default 0 = constant QP), `threads` (default 1), `refs`
+(default 1, 1..=4), `weighted_pred` (default true), `temporal_mvp` (default
+true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
+1..=4, uniform N x N grid), `two_pass` (default false) and `cbr` (default
+false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
+the raw byte size of one input frame.
 
 The encoder reconstructs each picture through the decoder's own prediction,
-dequantisation and inverse-transform code. The encoder's reconstruction is
-bit-identical to the decoder's decoded output — checked for all-intra and
-P/B sequences across every supported format and bit depth by the `recon_tests`
-unit tests — so inter reference pictures cannot drift. Its output is
-deterministic, and streams have been validated with both this crate's decoder
-and ffmpeg (`ffmpeg -i out.hevc -f null -`) for 4:2:0, 4:2:2 and B-frame
-streams.
+dequantisation, inverse-transform and in-loop-filter code. The encoder's
+reconstruction is bit-identical to the decoder's decoded output — checked for
+all-intra and P/B sequences across every supported format, bit depth, tile
+grid and loop-filter setting by the `recon_tests` unit tests — so inter
+reference pictures cannot drift. Its output is deterministic, and streams
+have been validated with both this crate's decoder and ffmpeg for 4:2:0,
+4:2:2, tiled, B-frame and high-bit-depth streams.
 
-On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build):
+On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build, all
+new features on by default):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 985,944 | 48.56 dB | 8.8–9.0 s (~0.29–0.30 s/frame) |
-| all-intra, 8 threads | 985,944 | 48.56 dB | ~1.3 s in a quiet run (**6.8x**) |
-| P-only, GOP 30, 1 thread | 704,200 | 49.15 dB | 15.9 s |
-| B, GOP 30, 2 B pictures, 1 thread | 772,966 | 48.99 dB | 16.7 s |
-| B, GOP 30, 2 B pictures, 8 threads | 772,966 | 48.99 dB | 11.8 s (**1.42x**) |
+| all-intra, 1 thread | 1,029,438 | 49.69 dB | 18.3 s |
+| all-intra, 8 threads (frame parallel) | 1,029,438 | 49.69 dB | 2.69 s |
+| all-intra, 4x4 tiles, 8 threads | 1,053,965 | 49.68 dB | 1.79 s |
+| P-only, GOP 30, 1 thread | 773,743 | 50.13 dB | 33.7 s |
+| P-only, GOP 30, 4x4 tiles, 8 threads | 798,606 | 50.08 dB | 5.57 s |
+| B, GOP 30, 2 B pictures, 1 thread | 805,604 | 50.08 dB | 41.5 s |
+| B, GOP 30, 2 B pictures, 4x4 tiles, 8 threads | 830,806 | 50.05 dB | 5.17 s |
 
-All threaded outputs are byte-identical to the single-threaded streams. (The
-shared host was under fluctuating load during these runs; 8-thread all-intra
-was measured at 1.29–1.31 s in quiet runs and up to ~2.6 s while another job
-was running, so the quiet figure and the byte-equality are the stable facts.)
-The encoder's feedback ABR tracks reachable targets closely (within ~1–2% over
-a 45-frame 320x240 clip at 500–2500 kbit/s; targets below what the QP clamp can
-produce stay at the clamp). Inter encoding is deliberately simple: MVs are
-integer-pel only, there is no sub-pel interpolation, and every B CU is
-bi-predictive — so on very small or high-motion clips the P/B size win over
-all-intra can be modest, and inter mode search costs more time than all-intra.
-It is a first complete inter encoder, not an x265 replacement.
+All threaded outputs are byte-identical to the single-threaded streams for the
+same tile grid. The loop-filter/SAO defaults nearly double encode time versus
+the earlier filter-free build (SAO needs a second coding pass); disable them
+with `--no-loop-filter --no-sao` for the fast constant-QP path. The encoder's
+rate control includes feedback ABR, two-pass ABR and a model-based CBR/VBV
+leaky-bucket controller; two-pass buffers the sequence for its analysis pass.
+Encoder-side tiles are uniform N x N (N = 1..=4) grids of independent slice
+segments, so compression is slightly lower than the single-slice picture.
+Tiles work on arbitrary coded sizes (including partial edge CTBs) and are
+threaded within a picture; B pictures also run in parallel when rate control
+is off. The mode search remains heuristic (not full RDO): no transform skip,
+PCM or encoder-side long-term references, P-only chains are sequential, and
+B pictures are encoded in parallel only in constant-QP mode. It is a capable
+dependency-free encoder, not an x265 replacement.
 
 ## Architecture
 
@@ -536,9 +559,10 @@ CI cannot go green having verified nothing.
 - Decoder parallelism: frame-level threading and within-picture WPP/tile
   parallelism are in place. Range-extension (4:2:2/4:4:4), dependent-slice and
   later-slice-segment streams still decode within a picture sequentially.
-- Encoder: sub-pel motion compensation, RDO mode/partition search, SAO and
-  deblocking, encoder-side within-picture parallelism, and two-pass/CBR rate
-  control. Frame-level/B-picture threading is in place.
+- Encoder: full RDO mode/partition search, faster single-pass SAO, strict VBV
+  conformance, and broader tile-shape/parallelism options. Frame-level
+  threading, tile-parallel encoding, sub-pel MC, multi-reference/weighted/TMVP
+  inter, deblocking/SAO and two-pass/CBR rate control are in place.
 - Closing the remaining gap to ffmpeg. MC, intra, deblocking and SAO are
   vectorised; the largest remaining scalar stage is CABAC, which is serial by
   construction.

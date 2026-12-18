@@ -10,6 +10,7 @@
 use crate::cabac::{Contexts, RANGE_LPS, STATE_TRANS};
 
 /// Arithmetic encoder for one slice segment's CABAC payload.
+#[derive(Clone)]
 pub(crate) struct CabacEncoder {
     /// Context models, indexed like the decoder's.
     pub ctx: Contexts,
@@ -333,6 +334,37 @@ mod tests {
                 assert_eq!(dec.bypass() as u8, want, "seed={seed} bin {i}");
             }
             assert!(dec.terminate());
+        }
+    }
+
+    #[test]
+    fn terminate_bin_and_finish_roundtrip() {
+        for seed in 1..=200u64 {
+            let mut rng = Rng(seed * 0x55aa);
+            let ctx_init = Contexts::init(0, 26);
+            let mut enc = CabacEncoder::new(ctx_init.clone());
+            let mut expect = Vec::new();
+            let nb = 100 + (seed as usize % 11) * 250;
+            for i in 0..nb {
+                if i % 9 == 0 {
+                    let b = (rng.next() & 1) as u8;
+                    enc.bypass(b);
+                    expect.push((false, 0usize, b));
+                } else {
+                    let ctx = (rng.next() % 157) as usize;
+                    let b = (rng.next() & 1) as u8;
+                    enc.bin(ctx, b);
+                    expect.push((true, ctx, b));
+                }
+            }
+            enc.terminate();
+            let bytes = enc.finish();
+            let mut dec = Cabac::new(&bytes, 0, ctx_init);
+            for (i, &(is_ctx, ctx, want)) in expect.iter().enumerate() {
+                let got = if is_ctx { dec.decode(ctx) as u8 } else { dec.bypass() as u8 };
+                assert_eq!(got, want, "seed={seed} bin {i}");
+            }
+            assert!(dec.terminate(), "seed={seed}: terminate bin");
         }
     }
 }

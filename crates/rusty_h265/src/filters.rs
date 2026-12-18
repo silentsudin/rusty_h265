@@ -37,7 +37,7 @@ fn env_flag(name: &str) -> bool {
     }
 }
 
-/// Runs deblocking then SAO on the finished picture.
+/// Runs deblocking then SAO on the finished picture (decoder entry point).
 pub fn apply_in_loop_filters(cur: &mut CurrentPicture, scratch: &mut crate::decoder::FilterScratch) {
     // Bring-up switch: `RH265_NO_LF=1` skips both filters (compare against
     // `ffmpeg -skip_loop_filter all`).
@@ -60,7 +60,7 @@ pub fn apply_in_loop_filters(cur: &mut CurrentPicture, scratch: &mut crate::deco
     }
     let any_deblock = cur.state.ctb_filter.iter().any(|f| !f.deblock_disabled);
     if any_deblock {
-        deblock(&mut cur.pic.planes, &cur.state, &sps, &pps);
+        apply_deblock(&mut cur.pic.planes, &cur.state, &sps, &pps);
     }
     let any_sao = sps.sao_enabled && cur.state.ctb_filter.iter().any(|f| f.sao_luma || f.sao_chroma);
     if any_sao && !env_flag("RH265_NO_SAO") {
@@ -77,7 +77,22 @@ pub fn apply_in_loop_filters(cur: &mut CurrentPicture, scratch: &mut crate::deco
             accel::census::arm(&accel::census::RT_SAO_PIC_BYPASS);
         }
         let scratch = &mut scratch.sao;
-        sao(&mut cur.pic.planes, &cur.state, &sps, &pps, scratch, has_bypass);
+        apply_sao(&mut cur.pic.planes, &cur.state, &sps, &pps, scratch);
+    }
+}
+
+/// Runs the raw deblock + SAO pipeline on a picture's planes, with no
+/// bring-up environment switches and no capability-census routing. Shared by
+/// the encoder, which must produce the same samples the decoder will.
+pub(crate) fn apply_filters_raw(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &mut Vec<u16>) {
+    let any_deblock = st.ctb_filter.iter().any(|f| !f.deblock_disabled);
+    if any_deblock {
+        apply_deblock(planes, st, sps, pps);
+    }
+    let any_sao = sps.sao_enabled && st.ctb_filter.iter().any(|f| f.sao_luma || f.sao_chroma);
+    if any_sao {
+        let has_bypass = st.any_bypass;
+        sao_impl(planes, st, sps, pps, scratch, has_bypass, !has_bypass, false);
     }
 }
 
@@ -165,7 +180,7 @@ pub(crate) fn edge_allowed(st: &PicState, pps: &Pps, cp: usize, cq: usize, lf_ac
 /// other's register allocation -- an edit confined to the SAO ring measured
 /// +0.45% on a stream that never runs SAO. Separate symbols, separate dice.
 #[inline(never)]
-fn deblock(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps) {
+pub(crate) fn apply_deblock(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps) {
     crate::prof_scope!(crate::prof::Stage::Deblock);
     let w4 = st.w4;
     let h4 = st.h4;
@@ -339,12 +354,8 @@ pub static SAO_SPANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 ///   edge of a coding tree block can have an unusable neighbour. The interior
 ///   — which is all but `4·cs` of `cs²` samples — needs no check whatsoever.
 #[inline(never)]
-fn sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &mut Vec<u16>, has_bypass: bool) {
-    let sao_bytes = env_flag("RH265_SAOBYTES");
+fn sao_impl(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &mut Vec<u16>, has_bypass: bool, use_kernel: bool, sao_bytes: bool) {
     crate::prof_scope!(crate::prof::Stage::Sao);
-    // Hoisted once per picture: the kernels take a whole rectangle, so they are
-    // only usable when no sample in the picture opts out of filtering.
-    let use_kernel = !has_bypass && !scalar_sao();
     let ctb = 1usize << st.log2_ctb;
     for c in 0..3usize {
         // Subsampling per axis: (1, 1) 4:2:0, (1, 0) 4:2:2, (0, 0) 4:4:4.
@@ -660,6 +671,21 @@ fn sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &m
             }
         }
     }
+}
+
+/// §8.7.3 sample adaptive offset over the deblocked picture, with the
+/// decoder's bring-up switches (`RH265_SCALAR_SAO`, `RH265_SAOBYTES`) applied.
+/// `apply_in_loop_filters` and `apply_filters_raw` share the same body.
+pub(crate) fn apply_sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &mut Vec<u16>) {
+    if !sps.sao_enabled {
+        return;
+    }
+    let sao_bytes = env_flag("RH265_SAOBYTES");
+    // Hoisted once per picture: the kernels take a whole rectangle, so they are
+    // only usable when no sample in the picture opts out of filtering.
+    let has_bypass = st.any_bypass;
+    let use_kernel = !has_bypass && !scalar_sao();
+    sao_impl(planes, st, sps, pps, scratch, has_bypass, use_kernel, sao_bytes);
 }
 
 /// `edgeIdx` (Table 8-19) mapped to an offset index, `0` meaning "no offset":

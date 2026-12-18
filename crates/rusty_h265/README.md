@@ -80,52 +80,69 @@ use rusty_h265::encoder::{encode_all, EncoderConfig};
 let mut cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
 cfg.intra_period = 30;     // 1 = all-intra (default); >1 = IDR + P/B GOPs
 cfg.b_frames = 2;          // B pictures between anchors (needs intra_period >= b+2)
-cfg.bitrate_kbps = 2500;   // 0 = constant QP; >0 = feedback ABR
-cfg.threads = 8;           // parallel all-intra frames and B pictures
+cfg.refs = 2;              // references per list, 1..=4 (default 1)
+cfg.tiles = 2;             // 2x2 tile grid, one slice NAL per tile (default 1 = off)
+cfg.bitrate_kbps = 2500;   // 0 = constant QP; >0 = rate control (two_pass/cbr)
+cfg.threads = 8;           // tiles, all-intra frames and B pictures in parallel
 let hevc_annexb = encode_all(&cfg, &frames)?; // frames: raw planar YUV buffers
 ```
 
-Each picture is one slice with 32x32 CTUs, an adaptive 8/16/32 CU quadtree,
-2Nx2N prediction, DCT up to 32x32 and CABAC residual coding. Intra CUs try all
-35 luma / 5 chroma modes; in P/B slices each CU also tries merge and AMVP
-inter candidates with integer-pel motion compensation (merge list of five
-spatial candidates, combined bi-prediction for B, skip mode). Supported inputs
-are 4:0:0, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits. Non-multiple-of-8 sizes
-are edge-padded and cropped through the SPS conformance window; 4:2:0 requires
-even width/height and 4:2:2 an even width.
+Each picture is one slice (or one independent slice segment per tile with
+`tiles > 1`) with 32x32 CTUs, an adaptive 8/16/32 CU quadtree, 2Nx2N
+prediction, DCT up to 32x32 and CABAC residual coding. Intra CUs try all 35
+luma / 5 chroma modes; P/B slices add merge and AMVP candidates, quarter-luma
+sub-pel motion compensation, up to four references per list, explicit weighted
+prediction, temporal MVP, uni- and bi-predictive B CUs and skip mode. In-loop
+deblocking and sample-adaptive offset (SAO) are wired to the decoder's exact
+filter kernels; SAO parameters are selected per CTU against the source in a
+first pass and coded in a second pass. Rate control supports feedback ABR,
+two-pass ABR and CBR/VBV. Supported inputs are 4:0:0, 4:2:0, 4:2:2 and 4:4:4
+at 8, 10 and 12 bits. Non-multiple-of-8 sizes are edge-padded and cropped
+through the SPS conformance window; 4:2:0 requires even width/height and 4:2:2
+an even width.
 
-`Encoder` streams frames with `encode_frame` / `finish`. With the default
-all-intra, single-threaded, constant-QP configuration each IDR is emitted
-immediately; inter configurations buffer frames per GOP and emit at GOP
-boundaries/finish, threaded all-intra flushes in batches of `2 * threads`, and
-ABR flushes per picture.
-Output is deterministic and bit-identical for every `threads` value. From the
-shell:
+Defaults: `weighted_pred`, `temporal_mvp`, `loop_filter` and `sao` are on;
+`refs = 1`, `tiles = 1`, `threads = 1`, `intra_period = 1`, `b_frames = 0`,
+`bitrate_kbps = 0`, `two_pass = cbr = false`. `Encoder` streams frames with
+`encode_frame` / `finish`: with all-intra single-threaded constant-QP each IDR
+is emitted immediately; inter configurations buffer frames per GOP and emit at
+GOP boundaries/finish, threaded all-intra flushes in batches, and ABR flushes
+per picture. Output is deterministic and bit-identical for every `threads`
+value at a fixed tile grid. From the shell:
 
 ```sh
 cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 --qp 26
 cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 \
-    --qp 26 --intra-period 30 --b-frames 2 --bitrate 2500 --threads 8
+    --qp 26 --intra-period 30 --b-frames 2 --tiles 4 --threads 8
+cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 \
+    --qp 38 --intra-period 30 --b-frames 2 --bitrate 2500 --two-pass --cbr --threads 8
 # same encoder through the main binary:
 cargo run --release --bin rusty_h265 -- encode in.yuv out.hevc --width=640 --height=360 --qp=26
 ```
 
 `--input-format` selects `yuv420p` (default), `yuv420p10le`, `yuv420p12le`,
 `yuv422p`, `yuv422p10le`, `yuv422p12le`, `yuv444p`, `yuv444p10le`,
-`yuv444p12le`, `gray`, `gray10le` or `gray12le`. Output has been validated
-with this crate's decoder and with ffmpeg, including 4:2:2 and B-frame
-streams. The encoder's reconstruction is bit-identical to the decoder's
-output, verified for I/P/B sequences across formats and bit depths.
+`yuv444p12le`, `gray`, `gray10le` or `gray12le`; `--weights/--no-weights`,
+`--tmvp/--no-tmvp`, `--loop-filter/--no-loop-filter` and `--sao/--no-sao` toggle
+the on-by-default tools, `--refs 1..=4` selects references per list and
+`--tiles 1..=4` an N x N grid. Output has been validated with this crate's
+decoder and with ffmpeg, including 4:2:2, tiled, B-frame and 10/12-bit
+streams. The encoder's reconstruction is bit-identical to the decoder's output
+for I/P/B sequences across formats, bit depths, tile grids and filter settings.
 
-Encoder limitations (deliberate first version): no SAO/deblocking (slices
-disable the loop filter), no sub-pel motion compensation, no weighted
-prediction or temporal MVP, one reference per list, no encoder-side
-within-picture parallelism, P-only chains are sequential, and rate control is
-a single-pass ABR feedback controller (not CBR/two-pass). B pictures are all
-bi-predictive. On a 1280x720 30-frame `testsrc2` clip at QP 26 the encoder
-takes ~0.29 s/frame all-intra single-threaded (**6.8x** faster on 8 threads),
-~0.56 s/frame with B pictures (1.42x on 8 threads), and P/B streams are
-22–29% smaller than all-intra at similar quality.
+Encoder limitations: tiles are uniform N x N grids of independent slice
+segments (slightly lower compression than one slice; loop filtering across
+tile/slice boundaries is enabled); SAO runs the picture coding pass twice;
+two-pass rate control buffers the sequence; the CBR/VBV controller is
+model-based rather than strict VBV; mode/partition search is heuristic rather
+than full RDO (no transform skip, PCM or encoder-side long-term references);
+P-only chains stay sequential and B-picture threading is disabled when rate
+control is on. On the 1280x720 30-frame `testsrc2` clip at QP 26 with the new
+defaults (M3 Max): all-intra 1 thread 1,029,438 B / 49.69 dB / 18.3 s, 8
+threads 2.69 s, 4x4 tiles 8 threads 1.79 s; P-only 773,743 B / 50.13 dB /
+33.7 s; B(2) 805,604 B / 50.08 dB / 41.5 s (4x4 tiles + 8 threads 5.17 s).
+Disabling deblocking/SAO restores the earlier ~9 s single-thread all-intra
+speed.
 
 ## Performance
 

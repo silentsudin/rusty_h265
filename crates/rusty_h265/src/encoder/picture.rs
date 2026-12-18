@@ -17,15 +17,18 @@
 
 use super::cabac_enc::CabacEncoder;
 use super::headers::{self, SliceKind};
+use super::mc_enc::{self, McMotion, McWeights};
 use super::residual_enc::encode_residual_block;
 use super::EncoderHeaders;
 use crate::cabac::{
     Contexts, CTX_CBF_CHROMA, CTX_CBF_LUMA, CTX_CU_SKIP, CTX_INTER_PRED_IDC, CTX_INTRA_CHROMA_PRED_MODE, CTX_MERGE_FLAG, CTX_MERGE_IDX, CTX_MVD_GT0, CTX_MVD_GT1, CTX_MVP_FLAG, CTX_PART_MODE,
-    CTX_PRED_MODE, CTX_PREV_INTRA_LUMA_PRED, CTX_RQT_ROOT_CBF, CTX_SPLIT_CU,
+    CTX_PRED_MODE, CTX_PREV_INTRA_LUMA_PRED, CTX_REF_IDX, CTX_RQT_ROOT_CBF, CTX_SPLIT_CU,
 };
 use crate::frame::Plane;
 use crate::intra::{self, PredFilters, RefSamples};
 use crate::itx::{self, TransformKind};
+use crate::pic::{Motion, SaoParams};
+use crate::slice::{PredWeightTable, WeightEntry};
 use crate::tables::{chroma_qp, DCT32, INTRA_MODE_422, LEVEL_SCALE};
 
 const CTU_LOG2: usize = 5;
@@ -55,15 +58,41 @@ struct Pic<'a> {
     pred4: Vec<u8>,
     /// Per-4x4 motion of inter CUs.
     mv4: Vec<MotionEnc>,
-    /// Reference reconstructed pictures, when the slice is inter.
-    ref_past: Option<&'a [Plane; 3]>,
-    ref_future: Option<&'a [Plane; 3]>,
+    /// Per-4x4 luma coded-block flag (for deblocking boundary strength).
+    nz4: Vec<u8>,
+    /// Per-4x4 leaf-CU id (a CU/TU boundary exists where adjacent ids differ).
+    cu_id4: Vec<u32>,
+    next_cu_id: u32,
+    /// Global luma origin and full coded picture size (for collocated TMVP
+    /// coordinates when encoding one tile locally).
+    gx0: usize,
+    gy0: usize,
+    gw: usize,
+    gh: usize,
+    /// Active reference picture lists (reconstructed + filtered pictures).
+    refs_l0: &'a [&'a RefPic],
+    refs_l1: &'a [&'a RefPic],
+    /// Explicit weighted-prediction table for this slice, if enabled.
+    weights: Option<PredWeightTable>,
+    /// Collocated picture used for temporal MVP, if enabled.
+    collocated: Option<&'a RefPic>,
+    collocated_from_l0: bool,
+    no_backward_pred: bool,
+    /// Current picture POC (for temporal MV scaling).
+    poc: i32,
     /// QP passed to `itx::dequant` for luma / chroma (slice QP plus the
     /// bit-depth offset, exactly what the decoder derives).
     qp_dequant_y: i32,
     qp_dequant_c: i32,
     bd_y: u8,
     bd_c: u8,
+    /// Selected per-CTB SAO parameters (raster CTB index in the full picture)
+    /// during the SAO-enabled encoding pass.
+    sao: Option<&'a [[SaoParams; 3]]>,
+    /// Raster-indexed tile id of every full-picture CTB (SAO merge context).
+    tile_id: &'a [u32],
+    /// Raster-indexed slice address of every full-picture CTB.
+    slice_addr: &'a [i32],
     /// SSIM-free SSE accumulator kept for tests/diagnostics.
     sse: u64,
     chroma: bool,
@@ -90,18 +119,21 @@ struct ChromaChoice {
     sse: u64,
 }
 
-/// One inter prediction block's motion: L0 and/or L1 vectors in quarter-luma
-/// samples (always multiples of 8 here, so every component is integer-pel).
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct MotionEnc {
-    flags: u8,
-    mv: [[i32; 2]; 2],
-}
+/// One inter prediction block's motion: which lists are used, quarter-luma
+/// motion vectors (sub-pel allowed), and reference indices within the slice's
+/// active lists.
+type MotionEnc = McMotion;
 
-impl MotionEnc {
-    fn same(&self, o: &Self) -> bool {
-        self.flags == o.flags && (self.flags & 1 == 0 || self.mv[0] == o.mv[0]) && (self.flags & 2 == 0 || self.mv[1] == o.mv[1])
+fn same_motion(a: &MotionEnc, b: &MotionEnc) -> bool {
+    if a.flags != b.flags {
+        return false;
     }
+    for l in 0..2usize {
+        if a.flags & (1 << l) != 0 && (a.mv[l] != b.mv[l] || a.ref_idx[l] != b.ref_idx[l]) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A chroma prediction block produced by motion compensation.
@@ -119,13 +151,70 @@ struct PredSet {
     cr: Vec<ChromaPred>,
 }
 
+/// One decoded reference picture: its filtered reconstruction, POC, and the
+/// 16x16 collocated motion field used by temporal MVP.
+#[derive(Clone)]
+pub(crate) struct RefPic {
+    pub planes: [Plane; 3],
+    pub poc: i32,
+    /// Motion of the top-left 4x4 of each 16x16 block (section 8.5.3.2.9).
+    pub motion16: Vec<Motion>,
+    pub motion16_w: usize,
+}
+
+impl RefPic {
+    pub(crate) fn new(planes: [Plane; 3], poc: i32, field: MotionField) -> Self {
+        Self {
+            planes,
+            poc,
+            motion16: field.data,
+            motion16_w: field.w16,
+        }
+    }
+}
+
+/// Per-picture 16x16 motion field exported by the encoder for later pictures'
+/// temporal MVP candidates.
+#[derive(Clone, Default)]
+pub(crate) struct MotionField {
+    pub w16: usize,
+    pub h16: usize,
+    pub data: Vec<Motion>,
+}
+
 /// Reference and POC description for one picture to encode.
 #[derive(Clone, Copy)]
 pub(crate) struct SliceSpec<'a> {
     pub kind: SliceKind,
     pub poc: i32,
-    pub past: Option<(&'a [Plane; 3], i32)>,
-    pub future: Option<(&'a [Plane; 3], i32)>,
+    /// Active L0 list (for P: past anchors; for B: past anchors), nearest first.
+    pub l0: &'a [&'a RefPic],
+    /// Active L1 list (B only: future anchors), nearest first.
+    pub l1: &'a [&'a RefPic],
+    /// Every reference picture that must remain marked in the decoder's DPB
+    /// after this picture (active references plus any held for later jobs).
+    pub live: &'a [&'a RefPic],
+    /// Collocated picture selection for temporal MVP.
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u8,
+    /// Optional explicit weight table; when `None` and weighted prediction is
+    /// enabled, the encoder estimates one from source and references.
+    pub weights: Option<&'a PredWeightTable>,
+}
+
+impl SliceSpec<'_> {
+    pub(crate) fn intra(poc: i32) -> Self {
+        Self {
+            kind: SliceKind::I,
+            poc,
+            l0: &[],
+            l1: &[],
+            live: &[],
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            weights: None,
+        }
+    }
 }
 
 /// Result of evaluating one inter CU candidate (merge or AMVP motion).
@@ -144,6 +233,24 @@ struct InterEval {
 /// constant, only the first 12 positions are ever used with max 5 candidates).
 const MERGE_L0: [usize; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3];
 const MERGE_L1: [usize; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2];
+
+/// §8.5.3.2.7 / 8.5.3.2.8 motion-vector scaling by POC distances, matching
+/// `ctu::inter::scale_mv`.
+fn scale_mv(mv: [i32; 2], td: i32, tb: i32) -> [i32; 2] {
+    let td = td.clamp(-128, 127);
+    let tb = tb.clamp(-128, 127);
+    if td == 0 {
+        return mv;
+    }
+    let tx = (16384 + (td.abs() >> 1)) / td;
+    let dsf = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
+    let s = |v: i32| -> i32 {
+        let p = dsf * v;
+        let r = (p.abs() + 127) >> 8;
+        (if p < 0 { -r } else { r }).clamp(-32768, 32767)
+    };
+    [s(mv[0]), s(mv[1])]
+}
 
 #[inline]
 fn round_div(num: i64, den: i64) -> i64 {
@@ -526,113 +633,64 @@ impl Pic<'_> {
 
     /// Copy a rectangle of a reference plane with an integer-pel offset,
     /// clamping source coordinates to the reference picture edge.
-    fn copy_ref_rect(plane: &Plane, x: usize, y: usize, w: usize, h: usize, dx: i32, dy: i32, out: &mut [u16]) {
-        let max_x = plane.width as i32 - 1;
-        let max_y = plane.height as i32 - 1;
-        for yy in 0..h {
-            let sy = (y as i32 + dy + yy as i32).clamp(0, max_y) as usize;
-            let row = sy * plane.stride;
-            for xx in 0..w {
-                let sx = (x as i32 + dx + xx as i32).clamp(0, max_x) as usize;
-                out[yy * w + xx] = plane.data[row + sx];
-            }
-        }
+    fn mc_weights(&self) -> Option<McWeights<'_>> {
+        self.weights.as_ref().map(|t| McWeights {
+            luma_log2_denom: t.luma_log2_weight_denom,
+            chroma_log2_denom: t.chroma_log2_weight_denom,
+            l0: &t.l0,
+            l1: &t.l1,
+        })
     }
 
-    /// Motion-compensated prediction of one component block. All motion
-    /// vectors are multiples of 8 quarter-luma samples, so every component
-    /// position is integer: luma dx = mv/4, chroma dx = mv/(4 << sx) (the
-    /// same scaling the decoder's interpolation kernel applies). A bi-pred
-    /// block averages the two integer predictions with (a + b + 1) >> 1.
-    #[allow(clippy::too_many_arguments)]
-    fn mc_component(&self, c: usize, px: usize, py: usize, pw: usize, ph: usize, sx: usize, sy: usize, motion: &MotionEnc, out: &mut [u16]) {
-        let mut p0 = vec![0u16; pw * ph];
-        let mut p1 = vec![0u16; pw * ph];
-        let mut n = 0u8;
-        if motion.flags & 1 != 0 {
-            let refs = self.ref_past.expect("P/B slice has a past reference");
-            let dx = motion.mv[0][0] / (4 << sx);
-            let dy = motion.mv[0][1] / (4 << sy);
-            Self::copy_ref_rect(&refs[c], px, py, pw, ph, dx, dy, &mut p0);
-            n += 1;
-        }
-        if motion.flags & 2 != 0 {
-            let refs = self.ref_future.expect("B slice has a future reference");
-            let dx = motion.mv[1][0] / (4 << sx);
-            let dy = motion.mv[1][1] / (4 << sy);
-            Self::copy_ref_rect(&refs[c], px, py, pw, ph, dx, dy, &mut p1);
-            n += 1;
-        }
-        match n {
-            1 => {
-                if motion.flags & 1 != 0 {
-                    out.copy_from_slice(&p0);
-                } else {
-                    out.copy_from_slice(&p1);
-                }
-            }
-            2 => {
-                for i in 0..out.len() {
-                    out[i] = ((u32::from(p0[i]) + u32::from(p1[i]) + 1) >> 1) as u16;
-                }
-            }
-            _ => out.fill(0),
-        }
-    }
-
-    /// Predict all components of a CU from a motion vector.
+    /// Motion-compensated prediction of all components of one CU (luma and
+    /// the matching chroma blocks), exact with the decoder's kernels.
     fn motion_predict(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> PredSet {
-        let mut luma = vec![0u16; n * n];
-        self.mc_component(0, x, y, n, n, 0, 0, motion, &mut luma);
-        let (sx, sy, subs) = self.chroma_geo(n);
-        let nc = n >> sx;
-        let xb = x >> sx;
-        let mut cb = Vec::new();
-        let mut cr = Vec::new();
-        if self.chroma {
-            for (ci, c) in (1..3usize).enumerate() {
-                let mut blocks = Vec::with_capacity(subs);
-                for sub in 0..subs {
-                    let yc = (y >> sy) + sub * nc;
-                    let mut data = vec![0u16; nc * nc];
-                    self.mc_component(c, xb, yc, nc, nc, sx, sy, motion, &mut data);
-                    blocks.push(ChromaPred { x: xb, y: yc, n: nc, data });
-                }
-                if ci == 0 {
-                    cb = blocks;
-                } else {
-                    cr = blocks;
-                }
-            }
-        }
-        PredSet { luma, cb, cr }
+        let weights = self.mc_weights();
+        self.motion_predict_weighted(x, y, n, motion, weights.as_ref())
+    }
+
+    fn motion_predict_weighted(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, weights: Option<&McWeights<'_>>) -> PredSet {
+        let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        // Motion compensation samples the full reference picture: a tile's
+        // local (x, y) is offset by the tile origin (`gx0`, `gy0`) there.
+        let (gx, gy) = (self.gx0 + x, self.gy0 + y);
+        let blk = mc_enc::predict_block(&l0, &l1, *motion, weights, gx, gy, n, self.h.chroma_format_idc, self.bd_y, self.bd_c);
+        let (sx, sy, _) = self.chroma_geo(n);
+        let (ox, oy) = (self.gx0 >> sx, self.gy0 >> sy);
+        let cb = blk.cb.into_iter().map(|(x, y, n, data)| ChromaPred { x: x - ox, y: y - oy, n, data }).collect();
+        let cr = blk.cr.into_iter().map(|(x, y, n, data)| ChromaPred { x: x - ox, y: y - oy, n, data }).collect();
+        PredSet { luma: blk.luma, cb, cr }
     }
 
     fn luma_sad_motion(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> u32 {
-        let mut p = vec![0u16; n * n];
-        self.mc_component(0, x, y, n, n, 0, 0, motion, &mut p);
-        let src = &self.src[0];
-        let mut sad = 0u32;
-        for yy in 0..n {
-            for xx in 0..n {
-                sad += (i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(p[yy * n + xx])).unsigned_abs();
-            }
-        }
-        sad
+        let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        let wm = self.mc_weights();
+        let (gx, gy) = (self.gx0 + x, self.gy0 + y);
+        let blk = mc_enc::predict_block(&l0, &l1, *motion, wm.as_ref(), gx, gy, n, 0, self.bd_y, self.bd_c);
+        mc_enc::luma_sad(&self.src[0], x, y, n, &blk.luma)
     }
 
-    /// Luma SAD of a single-list integer motion vector (used by the search).
-    fn luma_sad_single(&self, l: usize, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
+    /// Luma SAD of a single-list motion vector (used by the search; any
+    /// quarter-luma-sample vector is evaluated with the decoder's filters).
+    fn luma_sad_single(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
         let motion = if l == 0 {
-            MotionEnc { flags: 1, mv: [mv, [0, 0]] }
+            MotionEnc {
+                flags: 1,
+                mv: [mv, [0, 0]],
+                ref_idx: [ref_idx, 0],
+            }
         } else {
-            MotionEnc { flags: 2, mv: [[0, 0], mv] }
+            MotionEnc {
+                flags: 2,
+                mv: [[0, 0], mv],
+                ref_idx: [0, ref_idx],
+            }
         };
         self.luma_sad_motion(x, y, n, &motion)
     }
 
-    /// Motion of an inter neighbour at luma position `(xn, yn)`, if it is
-    /// available to the current block by z-scan order and is inter/skip.
     fn inter_neighbor(&self, xn: i32, yn: i32, cur_zs: u32) -> Option<MotionEnc> {
         if xn < 0 || yn < 0 || xn >= self.w as i32 || yn >= self.hgt as i32 {
             return None;
@@ -645,10 +703,57 @@ impl Pic<'_> {
         (self.pred4[i] != 0).then(|| self.mv4[i])
     }
 
+    /// §8.5.3.2.9 collocated motion vector for list `lx` and `ref_idx`.
+    fn col_mv(&self, col: &RefPic, x: usize, y: usize, lx: usize, ref_idx: usize) -> Option<[i32; 2]> {
+        if col.motion16_w == 0 {
+            return None;
+        }
+        let m = col.motion16.get((y >> 4) * col.motion16_w + (x >> 4))?;
+        if m.pred_flags == 0 {
+            return None;
+        }
+        let (mv_col, ref_poc_col, lt_col) = if m.pred_flags & 1 == 0 {
+            (m.mv[1], m.ref_poc[1], m.ref_lt & 2 != 0)
+        } else if m.pred_flags & 2 == 0 {
+            (m.mv[0], m.ref_poc[0], m.ref_lt & 1 != 0)
+        } else {
+            let n = if self.no_backward_pred { lx } else { usize::from(self.collocated_from_l0) };
+            (m.mv[n], m.ref_poc[n], m.ref_lt & (1 << n) != 0)
+        };
+        if lt_col {
+            return None;
+        }
+        let target = if lx == 0 { *self.refs_l0.get(ref_idx)? } else { *self.refs_l1.get(ref_idx)? };
+        let mv = [i32::from(mv_col[0]), i32::from(mv_col[1])];
+        let col_poc_diff = col.poc - ref_poc_col;
+        let cur_poc_diff = self.poc - target.poc;
+        if col_poc_diff == cur_poc_diff || col_poc_diff == 0 {
+            Some(mv)
+        } else {
+            Some(scale_mv(mv, col_poc_diff, cur_poc_diff))
+        }
+    }
+
+    /// §8.5.3.2.8 temporal luma motion vector prediction for list `lx`.
+    fn temporal_mv(&self, x: usize, y: usize, n: usize, lx: usize, ref_idx: usize) -> Option<[i32; 2]> {
+        let col = self.collocated?;
+        let (gx, gy) = (self.gx0 + x, self.gy0 + y);
+        let (xbr, ybr) = (gx + n, gy + n);
+        let mut r = None;
+        if (gy >> 5) == (ybr >> 5) && ybr < self.gh && xbr < self.gw {
+            r = self.col_mv(col, (xbr >> 4) << 4, (ybr >> 4) << 4, lx, ref_idx);
+        }
+        if r.is_none() {
+            let xc = gx + (n >> 1);
+            let yc = gy + (n >> 1);
+            r = self.col_mv(col, (xc >> 4) << 4, (yc >> 4) << 4, lx, ref_idx);
+        }
+        r
+    }
+
     /// Merge candidate list for a 2Nx2N CU, mirroring the decoder's
-    /// `merge_motion` with temporal MVP off: A1, B1, B0, A0, B2, then for B
-    /// the combined bi-predictive pairs, then zero candidates to five.
-    /// Spatial MVs are only used when a neighbour is inter/skip and available.
+    /// `merge_motion`: A1, B1, B0, A0, B2, temporal candidate when enabled,
+    /// combined bi-predictive pairs for B, then zero candidates to five.
     fn merge_candidates(&self, x: usize, y: usize, n: usize) -> Vec<MotionEnc> {
         let cur_zs = self.zs(x, y);
         let (xi, yi) = (x as i32, y as i32);
@@ -660,28 +765,46 @@ impl Pic<'_> {
         }
         let b1 = self.inter_neighbor(xi + wi - 1, yi - 1, cur_zs);
         if let Some(m) = b1 {
-            if !a1.is_some_and(|a| a.same(&m)) {
+            if !a1.is_some_and(|a| same_motion(&a, &m)) {
                 cands.push(m);
             }
         }
         if let Some(m) = self.inter_neighbor(xi + wi, yi - 1, cur_zs) {
-            if !b1.is_some_and(|b| b.same(&m)) {
+            if !b1.is_some_and(|b| same_motion(&b, &m)) {
                 cands.push(m);
             }
         }
         if let Some(m) = self.inter_neighbor(xi - 1, yi + hi, cur_zs) {
-            if !a1.is_some_and(|a| a.same(&m)) {
+            if !a1.is_some_and(|a| same_motion(&a, &m)) {
                 cands.push(m);
             }
         }
         if cands.len() != 4 {
             if let Some(m) = self.inter_neighbor(xi - 1, yi - 1, cur_zs) {
-                if !a1.is_some_and(|a| a.same(&m)) && !b1.is_some_and(|b| b.same(&m)) {
+                if !a1.is_some_and(|a| same_motion(&a, &m)) && !b1.is_some_and(|b| same_motion(&b, &m)) {
                     cands.push(m);
                 }
             }
         }
         let max = 5usize;
+        if cands.len() < max && self.h.temporal_mvp && self.collocated.is_some() {
+            let mut t = MotionEnc::default();
+            if let Some(mv) = self.temporal_mv(x, y, n, 0, 0) {
+                t.mv[0] = mv;
+                t.ref_idx[0] = 0;
+                t.flags |= 1;
+            }
+            if self.slice_kind == SliceKind::B {
+                if let Some(mv) = self.temporal_mv(x, y, n, 1, 0) {
+                    t.mv[1] = mv;
+                    t.ref_idx[1] = 0;
+                    t.flags |= 2;
+                }
+            }
+            if t.flags != 0 {
+                cands.push(t);
+            }
+        }
         let num_orig = cands.len();
         if self.slice_kind == SliceKind::B && num_orig > 1 && num_orig < max {
             let mut comb_idx = 0usize;
@@ -689,51 +812,103 @@ impl Pic<'_> {
                 let l0c = cands[MERGE_L0[comb_idx]];
                 let l1c = cands[MERGE_L1[comb_idx]];
                 if l0c.flags & 1 != 0 && l1c.flags & 2 != 0 {
-                    // The two references are the distinct past and future
-                    // anchor pictures, so their POCs always differ.
-                    cands.push(MotionEnc { flags: 3, mv: [l0c.mv[0], l1c.mv[1]] });
+                    let p0 = self.refs_l0[l0c.ref_idx[0] as usize].poc;
+                    let p1 = self.refs_l1[l1c.ref_idx[1] as usize].poc;
+                    if p0 != p1 || l0c.mv[0] != l1c.mv[1] {
+                        cands.push(MotionEnc {
+                            flags: 3,
+                            mv: [l0c.mv[0], l1c.mv[1]],
+                            ref_idx: [l0c.ref_idx[0], l1c.ref_idx[1]],
+                        });
+                    }
                 }
                 comb_idx += 1;
             }
         }
+        let num_ref = if self.slice_kind == SliceKind::B {
+            self.refs_l0.len().min(self.refs_l1.len())
+        } else {
+            self.refs_l0.len()
+        };
+        let mut zero_idx = 0usize;
         while cands.len() < max {
-            cands.push(MotionEnc {
-                flags: if self.slice_kind == SliceKind::B { 3 } else { 1 },
-                mv: [[0, 0], [0, 0]],
-            });
+            let r = if zero_idx < num_ref { zero_idx as u8 } else { 0 };
+            if self.slice_kind == SliceKind::B {
+                cands.push(MotionEnc {
+                    flags: 3,
+                    mv: [[0, 0]; 2],
+                    ref_idx: [r, r],
+                });
+            } else {
+                cands.push(MotionEnc {
+                    flags: 1,
+                    mv: [[0, 0]; 2],
+                    ref_idx: [r, 0],
+                });
+            }
+            zero_idx += 1;
         }
         cands
     }
 
-    /// AMVP predictor list for list `lx`, mirroring the decoder's `amvp` for
-    /// our restricted motion field: every inter CU in a slice uses the same
-    /// reference per list, so a neighbour's same-list MV is always a direct
-    /// (unscaled) match. The result is always two entries, zero-filled.
-    fn amvp_mvps(&self, x: usize, y: usize, n: usize, lx: usize) -> [[i32; 2]; 2] {
+    /// AMVP predictor list for list `lx` and target reference `ref_idx`,
+    /// mirroring decoder `amvp` including reference scaling and temporal MVP.
+    fn amvp_mvps(&self, x: usize, y: usize, n: usize, lx: usize, ref_idx: usize) -> [[i32; 2]; 2] {
         let cur_zs = self.zs(x, y);
         let (xi, yi) = (x as i32, y as i32);
         let (wi, hi) = (n as i32, n as i32);
+        let ly = 1 - lx;
+        let list = |l: usize| -> &[&RefPic] {
+            if l == 0 {
+                self.refs_l0
+            } else {
+                self.refs_l1
+            }
+        };
+        let target = list(lx)[ref_idx];
         let a_pos = [(xi - 1, yi + hi), (xi - 1, yi + hi - 1)];
         let b_pos = [(xi + wi, yi - 1), (xi + wi - 1, yi - 1), (xi - 1, yi - 1)];
         let cand_a: Vec<Option<MotionEnc>> = a_pos.iter().map(|&(px, py)| self.inter_neighbor(px, py, cur_zs)).collect();
         let cand_b: Vec<Option<MotionEnc>> = b_pos.iter().map(|&(px, py)| self.inter_neighbor(px, py, cur_zs)).collect();
-        let direct = |m: &MotionEnc| -> Option<[i32; 2]> { (m.flags & (1 << lx) != 0).then_some(m.mv[lx]) };
-        let any_a = cand_a.iter().any(Option::is_some);
+        let direct = |m: &MotionEnc| -> Option<[i32; 2]> {
+            if m.flags & (1 << lx) != 0 && list(lx)[m.ref_idx[lx] as usize].poc == target.poc {
+                return Some(m.mv[lx]);
+            }
+            if m.flags & (1 << ly) != 0 && list(ly)[m.ref_idx[ly] as usize].poc == target.poc {
+                return Some(m.mv[ly]);
+            }
+            None
+        };
+        let scaled = |m: &MotionEnc| -> Option<[i32; 2]> {
+            for l in [lx, ly] {
+                if m.flags & (1 << l) != 0 {
+                    let r = list(l)[m.ref_idx[l] as usize];
+                    if r.poc == target.poc {
+                        return Some(m.mv[l]);
+                    }
+                    return Some(scale_mv(m.mv[l], self.poc - r.poc, self.poc - target.poc));
+                }
+            }
+            None
+        };
         let mut mv_a: Option<[i32; 2]> = None;
         for m in cand_a.iter().flatten() {
             if mv_a.is_none() {
                 mv_a = direct(m);
             }
         }
+        for m in cand_a.iter().flatten() {
+            if mv_a.is_none() {
+                mv_a = scaled(m);
+            }
+        }
+        let any_a = cand_a.iter().any(Option::is_some);
         let mut mv_b: Option<[i32; 2]> = None;
         for m in cand_b.iter().flatten() {
             if mv_b.is_none() {
                 mv_b = direct(m);
             }
         }
-        // Decoder: when no A candidate exists, the first B candidate becomes
-        // the first predictor and the second is the same B candidate (dedup
-        // leaves a zero for slot 1); when A exists, A and B are slots 0/1.
         if !any_a && mv_b.is_some() {
             mv_a = mv_b;
         }
@@ -741,23 +916,28 @@ impl Pic<'_> {
             mv_b = None;
             for m in cand_b.iter().flatten() {
                 if mv_b.is_none() {
-                    mv_b = direct(m);
+                    mv_b = scaled(m);
                 }
             }
         }
-        let mut out: Vec<[i32; 2]> = Vec::with_capacity(2);
+        let mut list_mvp: Vec<[i32; 2]> = Vec::with_capacity(3);
         if let Some(a) = mv_a {
-            out.push(a);
+            list_mvp.push(a);
         }
         if let Some(b) = mv_b {
             if mv_a != Some(b) {
-                out.push(b);
+                list_mvp.push(b);
             }
         }
-        while out.len() < 2 {
-            out.push([0, 0]);
+        if list_mvp.len() < 2 && self.h.temporal_mvp && self.collocated.is_some() {
+            if let Some(t) = self.temporal_mv(x, y, n, lx, ref_idx) {
+                list_mvp.push(t);
+            }
         }
-        [out[0], out[1]]
+        while list_mvp.len() < 2 {
+            list_mvp.push([0, 0]);
+        }
+        [list_mvp[0], list_mvp[1]]
     }
 
     /// Evaluate one inter CU candidate: motion-compensated prediction,
@@ -891,19 +1071,20 @@ impl Pic<'_> {
     /// Multi-scale coordinate-descent integer motion search on luma SAD for
     /// one reference list. MVs are in quarter-luma units and multiples of 8
     /// (2 luma samples), so every component prediction is integer-pel.
-    fn search_mv(&self, l: usize, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
-        let mut best = (self.luma_sad_single(l, x, y, n, starts[0]), starts[0]);
+    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
+        let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
         for &mv in starts.iter().skip(1) {
-            let sad = self.luma_sad_single(l, x, y, n, mv);
+            let sad = self.luma_sad_single(l, ref_idx, x, y, n, mv);
             if sad < best.0 {
                 best = (sad, mv);
             }
         }
-        // Coarse 8-luma-pixel steps, then 2-pixel steps; 8 neighbours each,
-        // up to 6 improving iterations per scale, within +/-128 luma pixels.
-        for step_luma in [8i32, 2i32] {
-            let step = step_luma * 4;
-            for _ in 0..6 {
+        // Coarse 8-luma-pixel steps, then 2-pixel steps; then half and
+        // quarter-luma refinement with the decoder's interpolation filters.
+        // Eight neighbours each, within +/-128 luma pixels.
+        for &step in &[32i32, 8, 2, 1] {
+            let iterations = if step >= 8 { 6 } else { 4 };
+            for _ in 0..iterations {
                 let cur = best;
                 let mut improved = false;
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
@@ -911,7 +1092,7 @@ impl Pic<'_> {
                     if mv == cur.1 {
                         continue;
                     }
-                    let sad = self.luma_sad_single(l, x, y, n, mv);
+                    let sad = self.luma_sad_single(l, ref_idx, x, y, n, mv);
                     if sad < best.0 {
                         best = (sad, mv);
                         improved = true;
@@ -925,9 +1106,11 @@ impl Pic<'_> {
         best.1
     }
 
-    /// Choose the best inter candidate for a CU: best two merge candidates by
-    /// luma SAD, plus one AMVP motion found by integer search (P: one list;
-    /// B: independent L0/L1 searches combined bi-predictively).
+    /// Choose the best inter candidate for a CU: the two best merge candidates
+    /// by luma SAD, plus explicit AMVP candidates. For P the best reference
+    /// in L0 is searched; for B every reference in L0 and L1 is searched and
+    /// uni-L0, uni-L1 and bi-predictive combinations are all evaluated, so a
+    /// B CU is not forced to be bi-predictive.
     fn choose_inter(&self, x: usize, y: usize, n: usize) -> Option<InterEval> {
         if self.slice_kind == SliceKind::I {
             return None;
@@ -942,23 +1125,73 @@ impl Pic<'_> {
                 best = Some(ev);
             }
         }
-        let motion = if self.slice_kind == SliceKind::P {
-            let mvps = self.amvp_mvps(x, y, n, 0);
-            let starts = [[0, 0], mvps[0], mvps[1]];
-            let mv = self.search_mv(0, x, y, n, &starts);
-            MotionEnc { flags: 1, mv: [mv, [0, 0]] }
-        } else {
-            let mvps0 = self.amvp_mvps(x, y, n, 0);
-            let mvps1 = self.amvp_mvps(x, y, n, 1);
-            let s0 = [[0, 0], mvps0[0], mvps0[1]];
-            let s1 = [[0, 0], mvps1[0], mvps1[1]];
-            let mv0 = self.search_mv(0, x, y, n, &s0);
-            let mv1 = self.search_mv(1, x, y, n, &s1);
-            MotionEnc { flags: 3, mv: [mv0, mv1] }
+        let consider = |ev: InterEval, best: &mut Option<InterEval>| {
+            if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
+                *best = Some(ev);
+            }
         };
-        let ev = self.eval_inter(x, y, n, motion, None, 12.0);
-        if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
-            best = Some(ev);
+        let extra_ref_bits = if self.refs_l0.len() + self.refs_l1.len() > 2 { 2.0 } else { 0.0 };
+        let mut best_l0: Vec<(u32, u8, [i32; 2])> = Vec::new();
+        for r in 0..self.refs_l0.len() {
+            let r = r as u8;
+            let mvps = self.amvp_mvps(x, y, n, 0, r as usize);
+            let starts = [[0, 0], mvps[0], mvps[1]];
+            let mv = self.search_mv(0, r, x, y, n, &starts);
+            best_l0.push((self.luma_sad_single(0, r, x, y, n, mv), r, mv));
+        }
+        best_l0.sort_unstable_by_key(|e| e.0);
+        best_l0.truncate(2);
+        let mut best_l1: Vec<(u32, u8, [i32; 2])> = Vec::new();
+        if self.slice_kind == SliceKind::B {
+            for r in 0..self.refs_l1.len() {
+                let r = r as u8;
+                let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
+                let starts = [[0, 0], mvps[0], mvps[1]];
+                let mv = self.search_mv(1, r, x, y, n, &starts);
+                best_l1.push((self.luma_sad_single(1, r, x, y, n, mv), r, mv));
+            }
+            best_l1.sort_unstable_by_key(|e| e.0);
+            best_l1.truncate(2);
+        }
+        // P (or B uni-L0): explicit L0-only candidates.
+        for &(_, r, mv) in &best_l0 {
+            let motion = MotionEnc {
+                flags: 1,
+                mv: [mv, [0, 0]],
+                ref_idx: [r, 0],
+            };
+            consider(self.eval_inter(x, y, n, motion, None, 12.0 + extra_ref_bits), &mut best);
+        }
+        if self.slice_kind == SliceKind::B {
+            // Explicit L1-only candidates.
+            for &(_, r, mv) in &best_l1 {
+                let motion = MotionEnc {
+                    flags: 2,
+                    mv: [[0, 0], mv],
+                    ref_idx: [0, r],
+                };
+                consider(self.eval_inter(x, y, n, motion, None, 12.0 + extra_ref_bits), &mut best);
+            }
+            // Bi-predictive combinations of the best L0 and L1 motions.
+            let combos = if self.refs_l0.len() == 1 && self.refs_l1.len() == 1 {
+                1
+            } else {
+                let _ = (&best_l0, &best_l1);
+                2
+            };
+            for i in 0..best_l0.len().min(combos) {
+                for j in 0..best_l1.len().min(combos) {
+                    let (_, r0, mv0) = best_l0[i];
+                    let (_, r1, mv1) = best_l1[j];
+                    let motion = MotionEnc {
+                        flags: 3,
+                        mv: [mv0, mv1],
+                        ref_idx: [r0, r1],
+                    };
+                    let bits = 12.0 + 6.0 + extra_ref_bits + if i + j > 0 { 2.0 } else { 0.0 };
+                    consider(self.eval_inter(x, y, n, motion, None, bits), &mut best);
+                }
+            }
         }
         best
     }
@@ -1071,6 +1304,11 @@ impl Pic<'_> {
         crate::pic::PicState::fill4(&mut self.mode4, self.w4, x, y, n, n, luma_mode);
         crate::pic::PicState::fill4(&mut self.pred4, self.w4, x, y, n, n, 0u8);
         crate::pic::PicState::fill4(&mut self.skip4, self.w4, x, y, n, n, false);
+        let nz = u8::from(luma_levels.iter().any(|&l| l != 0));
+        crate::pic::PicState::fill4(&mut self.nz4, self.w4, x, y, n, n, nz);
+        let id = self.next_cu_id;
+        self.next_cu_id += 1;
+        crate::pic::PicState::fill4(&mut self.cu_id4, self.w4, x, y, n, n, id);
     }
 
     /// Transform-tree syntax for one intra CU (one TU per CU, depth 0) and
@@ -1189,14 +1427,40 @@ impl Pic<'_> {
                 None => {
                     self.cab.bin(CTX_MERGE_FLAG, 0);
                     if kind == SliceKind::B {
-                        // pred_idc = BI: first context bin 1.
-                        self.cab.bin(CTX_INTER_PRED_IDC + depth as usize, 1);
+                        // inter_pred_idc: 0=L0, 1=L1, 2=BI. For 2Nx2N
+                        // (w+h != 12): BI is bin 1 in CTX_INTER_PRED_IDC+depth;
+                        // otherwise a second bin (0=L0, 1=L1) in ctx+4.
+                        if ev.motion.flags == 3 {
+                            self.cab.bin(CTX_INTER_PRED_IDC + depth as usize, 1);
+                        } else {
+                            self.cab.bin(CTX_INTER_PRED_IDC + depth as usize, 0);
+                            self.cab.bin(CTX_INTER_PRED_IDC + 4, u8::from(ev.motion.flags == 2));
+                        }
                     }
                     for l in 0..2usize {
                         if ev.motion.flags & (1 << l) == 0 {
                             continue;
                         }
-                        let mvps = self.amvp_mvps(x, y, n, l);
+                        let active = if l == 0 { self.refs_l0.len() } else { self.refs_l1.len() };
+                        let r = ev.motion.ref_idx[l] as usize;
+                        // ref_idx_lX: truncated unary, first two bins context-coded.
+                        if active > 1 {
+                            let cmax = active - 1;
+                            let mut i = 0usize;
+                            while i < cmax {
+                                let bin = u8::from(r > i);
+                                if i < 2 {
+                                    self.cab.bin(CTX_REF_IDX + i, bin);
+                                } else {
+                                    self.cab.bypass(bin);
+                                }
+                                if bin == 0 {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                        let mvps = self.amvp_mvps(x, y, n, l, r);
                         let target = ev.motion.mv[l];
                         let mut best_flag = 0u32;
                         let mut best_mvd = [target[0] - mvps[0][0], target[1] - mvps[0][1]];
@@ -1246,6 +1510,11 @@ impl Pic<'_> {
         crate::pic::PicState::fill4(&mut self.mode4, self.w4, x, y, n, n, 1u8);
         crate::pic::PicState::fill4(&mut self.pred4, self.w4, x, y, n, n, 1u8);
         crate::pic::PicState::fill4(&mut self.mv4, self.w4, x, y, n, n, ev.motion);
+        let nz = u8::from(ev.luma_levels.iter().any(|&l| l != 0));
+        crate::pic::PicState::fill4(&mut self.nz4, self.w4, x, y, n, n, nz);
+        let id = self.next_cu_id;
+        self.next_cu_id += 1;
+        crate::pic::PicState::fill4(&mut self.cu_id4, self.w4, x, y, n, n, id);
         let is_skip = use_skip;
         // PRED_SKIP only for actual skip; PRED_INTER otherwise. The skip
         // context reads this map, so both inter kinds must be distinguished.
@@ -1376,11 +1645,64 @@ impl Pic<'_> {
         }
     }
 
+    /// Encode one tile's CTBs (local raster within the tile) with its own
+    /// CABAC stream. The tile is a complete slice segment, so the last CTB
+    /// ends it with a terminate(1) bin.
+    fn encode_slice_tile(&mut self) -> crate::Result<()> {
+        let ctb_w = self.w.div_ceil(CTU_SIZE);
+        let ctb_h = self.hgt.div_ceil(CTU_SIZE);
+        let total = ctb_w * ctb_h;
+        for rs in 0..total {
+            self.write_ctb_sao(rs);
+            let x0 = (rs % ctb_w) * CTU_SIZE;
+            let y0 = (rs / ctb_w) * CTU_SIZE;
+            self.encode_quadtree(x0, y0, CTU_LOG2, 0)?;
+            if rs + 1 < total {
+                self.cab.terminate_zero();
+            } else {
+                self.cab.terminate();
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the per-CTU SAO syntax before a CTU's CABAC data.
+    fn write_ctb_sao(&mut self, rs: usize) {
+        let Some(sao) = self.sao else {
+            return;
+        };
+        let local_cw = self.w.div_ceil(CTU_SIZE);
+        let global_cw = self.gw.div_ceil(CTU_SIZE);
+        let global_ch = self.gh.div_ceil(CTU_SIZE);
+        let grs = (self.gy0 / CTU_SIZE + rs / local_cw) * global_cw + self.gx0 / CTU_SIZE + rs % local_cw;
+        let default = [SaoParams::default(); 3];
+        let left = if grs % global_cw > 0 { sao[grs - 1] } else { default };
+        let up = if grs >= global_cw { sao[grs - global_cw] } else { default };
+        super::filter_enc::write_sao_ctb(
+            &mut self.cab,
+            grs,
+            global_cw,
+            global_ch,
+            &left,
+            &up,
+            &sao[grs],
+            self.h.sao,
+            self.h.sao && self.chroma,
+            self.chroma,
+            self.bd_y,
+            self.bd_c,
+            self.tile_id,
+            self.slice_addr,
+            self.slice_addr[grs],
+        );
+    }
+
     fn encode_slice(&mut self) -> crate::Result<()> {
         let ctb_w = self.w.div_ceil(CTU_SIZE);
         let ctb_h = self.hgt.div_ceil(CTU_SIZE);
         let total = ctb_w * ctb_h;
         for rs in 0..total {
+            self.write_ctb_sao(rs);
             let x0 = (rs % ctb_w) * CTU_SIZE;
             let y0 = (rs / ctb_w) * CTU_SIZE;
             self.encode_quadtree(x0, y0, CTU_LOG2, 0)?;
@@ -1397,23 +1719,332 @@ impl Pic<'_> {
 /// Encode one IDR picture and return its complete NAL unit (2-byte NAL header
 /// + emulation-prevention-escaped payload, no Annex-B start code).
 pub(crate) fn encode_idr_picture(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3]) -> crate::Result<Vec<u8>> {
-    encode_picture(
-        h,
-        src,
-        recon,
-        SliceSpec {
-            kind: SliceKind::I,
-            poc: 0,
-            past: None,
-            future: None,
-        },
-    )
+    encode_picture(h, src, recon, SliceSpec::intra(0))
 }
 
-/// Encode one picture (I, P or B) and return its complete NAL unit. `spec`
-/// supplies the slice kind, GOP-local POC and up to one past / future
-/// reconstructed reference picture with its POC.
+/// Encode one picture (I, P or B) and return its complete NAL unit, without
+/// exposing the motion field. `spec` supplies the slice kind, GOP-local POC,
+/// active reference lists and live-reference set.
 pub(crate) fn encode_picture(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3], spec: SliceSpec<'_>) -> crate::Result<Vec<u8>> {
+    let mut field = MotionField::default();
+    encode_picture_tracked(h, src, recon, spec, &mut field)
+}
+
+fn chroma_shift(chroma_format_idc: u8) -> (usize, usize) {
+    match chroma_format_idc {
+        1 => (1, 1),
+        2 => (1, 0),
+        _ => (0, 0),
+    }
+}
+
+fn alloc_tile_planes(h: &EncoderHeaders, w: usize, hgt: usize) -> [Plane; 3] {
+    let (sx, sy) = chroma_shift(h.chroma_format_idc);
+    if h.chroma_format_idc == 0 {
+        [Plane::new(w, hgt), Plane::new(0, 0), Plane::new(0, 0)]
+    } else {
+        let cw = w >> sx;
+        let ch = hgt >> sy;
+        [Plane::new(w, hgt), Plane::new(cw, ch), Plane::new(cw, ch)]
+    }
+}
+
+/// Per-4×4 coding decisions of one encoded picture, kept so the loop-filter
+/// pass can rebuild the decoder's filter state after the CABAC pass.
+struct DecisionMaps {
+    pred4: Vec<u8>,
+    mv4: Vec<MotionEnc>,
+    nz4: Vec<u8>,
+    cu_id4: Vec<u32>,
+    depth4: Vec<u8>,
+    cu_count: u32,
+}
+
+/// Output of one tile worker: its CABAC substream, local reconstruction and
+/// per-4x4 syntax maps (to merge into the global picture/filter state).
+struct TileResult {
+    cabac: Vec<u8>,
+    recon: [Plane; 3],
+    pred4: Vec<u8>,
+    mv4: Vec<MotionEnc>,
+    nz4: Vec<u8>,
+    cu_id4: Vec<u32>,
+    depth4: Vec<u8>,
+    field: MotionField,
+    cu_count: u32,
+}
+
+/// Encode one tile into its own CABAC substream. The tile is treated as a
+/// local picture for prediction/availability purposes (tile boundaries make
+/// neighbours unavailable exactly as the decoder's tile rules do); temporal
+/// MVP coordinates are kept global via `gx0/gy0/gw/gh`.
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_payload(
+    h: &EncoderHeaders,
+    src_full: &[Plane; 3],
+    spec: &SliceSpec<'_>,
+    weights: Option<&PredWeightTable>,
+    collocated: Option<&RefPic>,
+    no_backward_pred: bool,
+    tx0: usize,
+    ty0: usize,
+    tw: usize,
+    th: usize,
+    sao: Option<&[[SaoParams; 3]]>,
+    tile_id: &[u32],
+    slice_addr: &[i32],
+) -> crate::Result<TileResult> {
+    let kind = spec.kind;
+    let (sx, sy) = chroma_shift(h.chroma_format_idc);
+    let mut tsrc = alloc_tile_planes(h, tw, th);
+    for (c, plane) in tsrc.iter_mut().enumerate() {
+        if c > 0 && h.chroma_format_idc == 0 {
+            continue;
+        }
+        let (px, py) = (if c == 0 { tx0 } else { tx0 >> sx }, if c == 0 { ty0 } else { ty0 >> sy });
+        let (lw, lh) = (plane.width, plane.height);
+        for y in 0..lh {
+            let src_row = (py + y) * src_full[c].stride + px;
+            plane.data[y * plane.stride..y * plane.stride + lw].copy_from_slice(&src_full[c].data[src_row..src_row + lw]);
+        }
+    }
+    let mut trecon = alloc_tile_planes(h, tw, th);
+    let w4 = tw / 4;
+    let h4 = th / 4;
+    let qp_y = h.qp + 6 * (i32::from(h.bit_depth_luma) - 8);
+    let qp_c = if h.chroma_format_idc == 0 {
+        0
+    } else {
+        let qpi = h.qp.clamp(0, 57);
+        chroma_qp(qpi, h.chroma_format_idc) + 6 * (i32::from(h.bit_depth_chroma) - 8)
+    };
+    let mut pic = Pic {
+        h,
+        src: &tsrc,
+        recon: &mut trecon,
+        cab: CabacEncoder::new(Contexts::init(
+            match kind {
+                SliceKind::I => 0,
+                SliceKind::P => 1,
+                SliceKind::B => 2,
+            },
+            h.qp,
+        )),
+        w: tw,
+        hgt: th,
+        w4,
+        ctb_w: tw.div_ceil(CTU_SIZE),
+        depth4: vec![0u8; w4 * h4],
+        mode4: vec![1u8; w4 * h4],
+        skip4: vec![false; w4 * h4],
+        slice_kind: kind,
+        pred4: vec![0u8; w4 * h4],
+        mv4: vec![MotionEnc::default(); w4 * h4],
+        nz4: vec![0u8; w4 * h4],
+        cu_id4: vec![0u32; w4 * h4],
+        next_cu_id: 1,
+        gx0: tx0,
+        gy0: ty0,
+        gw: h.coded_width,
+        gh: h.coded_height,
+        refs_l0: spec.l0,
+        refs_l1: spec.l1,
+        weights: weights.cloned(),
+        collocated,
+        collocated_from_l0: spec.collocated_from_l0,
+        no_backward_pred,
+        poc: spec.poc,
+        qp_dequant_y: qp_y,
+        qp_dequant_c: qp_c,
+        bd_y: h.bit_depth_luma,
+        bd_c: h.bit_depth_chroma,
+        sao,
+        tile_id,
+        slice_addr,
+        sse: 0,
+        chroma: h.chroma_format_idc != 0,
+    };
+    pic.encode_slice_tile()?;
+    let w16 = tw.div_ceil(16);
+    let h16 = th.div_ceil(16);
+    let mut mdata = Vec::with_capacity(w16 * h16);
+    for by in 0..h16 {
+        for bx in 0..w16 {
+            let i = (by * 4) * w4 + bx * 4;
+            let mut m = Motion::default();
+            if pic.pred4[i] != 0 {
+                let e = pic.mv4[i];
+                m.pred_flags = e.flags;
+                for l in 0..2usize {
+                    if e.flags & (1 << l) != 0 {
+                        let r = if l == 0 { spec.l0[e.ref_idx[l] as usize] } else { spec.l1[e.ref_idx[l] as usize] };
+                        m.mv[l] = [e.mv[l][0] as i16, e.mv[l][1] as i16];
+                        m.ref_idx[l] = e.ref_idx[l] as i8;
+                        m.ref_poc[l] = r.poc;
+                    } else {
+                        m.ref_idx[l] = -1;
+                    }
+                }
+            }
+            mdata.push(m);
+        }
+    }
+    let field = MotionField { w16, h16, data: mdata };
+    let cu_count = pic.next_cu_id;
+    let pred4 = std::mem::take(&mut pic.pred4);
+    let mv4 = std::mem::take(&mut pic.mv4);
+    let nz4 = std::mem::take(&mut pic.nz4);
+    let cu_id4 = std::mem::take(&mut pic.cu_id4);
+    let depth4 = std::mem::take(&mut pic.depth4);
+    let cabac = pic.cab.finish();
+    Ok(TileResult {
+        cabac,
+        recon: trecon,
+        pred4,
+        mv4,
+        nz4,
+        cu_id4,
+        depth4,
+        field,
+        cu_count,
+    })
+}
+
+/// Like [`encode_picture`], also filling `field` with the 16x16 collocated
+/// motion map later pictures use for temporal MVP.
+/// Parse the SPS/PPS this header description writes, for the loop-filter
+/// wrapper's `PicState` construction and SAO selection.
+fn parsed_ps(h: &EncoderHeaders) -> crate::Result<(crate::ps::Sps, crate::ps::Pps)> {
+    let sps_nal = headers::sps_nal(h);
+    let sps = crate::ps::parse_sps(&crate::nal::unescape(&sps_nal[2..]).data)?;
+    let pps_nal = headers::pps_nal(h);
+    let pps = crate::ps::parse_pps(&crate::nal::unescape(&pps_nal[2..]).data)?;
+    Ok((sps, pps))
+}
+
+/// Rebuild the loop-filter input cells from a pass's decision maps.
+fn filter_cells(maps: &DecisionMaps, spec: &SliceSpec<'_>, qp: i32) -> Vec<super::filter_enc::FilterCell> {
+    let mut cells = vec![super::filter_enc::FilterCell::default(); maps.pred4.len()];
+    for (i, cell) in cells.iter_mut().enumerate() {
+        let e = maps.mv4[i];
+        cell.pred_mode = u8::from(maps.pred4[i] != 0);
+        cell.nz = maps.nz4[i];
+        cell.qp_y = qp as i8;
+        cell.cu_id = maps.cu_id4[i];
+        cell.pred_flags = e.flags;
+        for l in 0..2usize {
+            cell.mv[l] = [e.mv[l][0].clamp(-32768, 32767) as i16, e.mv[l][1].clamp(-32768, 32767) as i16];
+            if e.flags & (1 << l) != 0 {
+                cell.ref_idx[l] = e.ref_idx[l] as i8;
+                let r = if l == 0 { spec.l0.get(e.ref_idx[l] as usize) } else { spec.l1.get(e.ref_idx[l] as usize) };
+                if let Some(r) = r {
+                    cell.ref_poc[l] = r.poc;
+                }
+            } else {
+                cell.ref_idx[l] = -1;
+            }
+        }
+    }
+    cells
+}
+
+/// Encode one picture: deblocking and SAO selection/application are wired here
+/// around the pure coding pass. With SAO enabled the picture is coded twice -
+/// the first pass supplies the unfiltered reconstruction that SAO parameters
+/// are selected from against the source; the second pass carries the selected
+/// SAO syntax and writes the final NAL. Decisions are deterministic and
+/// independent of CABAC state, so both passes pick identical coding modes.
+pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3], spec: SliceSpec<'_>, field: &mut MotionField) -> crate::Result<Vec<u8>> {
+    if !h.loop_filter && !h.sao {
+        let mut maps = None;
+        return encode_picture_pass(h, src, recon, spec, field, None, &[], &[], &mut maps);
+    }
+    let (sps, pps) = parsed_ps(h)?;
+    let tl = crate::ps::TileLayout::new(&sps, &pps)?;
+    let ctb_w = sps.pic_width_in_ctbs as usize;
+    let ctb_h = sps.pic_height_in_ctbs as usize;
+    let nctb = ctb_w * ctb_h;
+    let tile_id: Vec<u32> = (0..nctb).map(|rs| tl.tile_id[tl.rs_to_ts[rs] as usize]).collect();
+    let mut slice_addr = vec![0i32; nctb];
+    for tr in 0..tl.row_bd.len() - 1 {
+        for tc in 0..tl.col_bd.len() - 1 {
+            let start = tl.row_bd[tr] * ctb_w as u32 + tl.col_bd[tc];
+            for y in tl.row_bd[tr]..tl.row_bd[tr + 1] {
+                for x in tl.col_bd[tc]..tl.col_bd[tc + 1] {
+                    slice_addr[(y as usize) * ctb_w + x as usize] = start as i32;
+                }
+            }
+        }
+    }
+    let mut maps: Option<DecisionMaps> = None;
+    if h.sao {
+        let mut raw_recon = alloc_tile_planes(h, h.coded_width, h.coded_height);
+        let mut raw_field = MotionField::default();
+        encode_picture_pass(h, src, &mut raw_recon, spec, &mut raw_field, None, &tile_id, &slice_addr, &mut maps)?;
+        let cells = filter_cells(maps.as_ref().expect("maps from pass 1"), &spec, h.qp);
+        let info = super::filter_enc::EncFilterInfo {
+            width: h.coded_width,
+            height: h.coded_height,
+            cells: &cells,
+            qp: h.qp,
+            deblock: h.loop_filter,
+            sao_luma: false,
+            sao_chroma: false,
+            sao: &[],
+        };
+        let st = super::filter_enc::build_state(&sps, &pps, &info);
+        let mut deblocked = raw_recon.clone();
+        let mut scratch = Vec::new();
+        super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
+        let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps);
+        let nal = encode_picture_pass(h, src, recon, spec, field, Some(&chosen), &tile_id, &slice_addr, &mut maps)?;
+        let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
+        let info = super::filter_enc::EncFilterInfo {
+            width: h.coded_width,
+            height: h.coded_height,
+            cells: &cells,
+            qp: h.qp,
+            deblock: h.loop_filter,
+            sao_luma: true,
+            sao_chroma: h.chroma_format_idc != 0,
+            sao: &chosen,
+        };
+        let st = super::filter_enc::build_state(&sps, &pps, &info);
+        let mut scratch = Vec::new();
+        super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
+        Ok(nal)
+    } else {
+        let nal = encode_picture_pass(h, src, recon, spec, field, None, &tile_id, &slice_addr, &mut maps)?;
+        let cells = filter_cells(maps.as_ref().expect("maps"), &spec, h.qp);
+        let info = super::filter_enc::EncFilterInfo {
+            width: h.coded_width,
+            height: h.coded_height,
+            cells: &cells,
+            qp: h.qp,
+            deblock: true,
+            sao_luma: false,
+            sao_chroma: false,
+            sao: &[],
+        };
+        let st = super::filter_enc::build_state(&sps, &pps, &info);
+        let mut scratch = Vec::new();
+        super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
+        Ok(nal)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_picture_pass(
+    h: &EncoderHeaders,
+    src: &[Plane; 3],
+    recon: &mut [Plane; 3],
+    spec: SliceSpec<'_>,
+    field: &mut MotionField,
+    sao: Option<&[[SaoParams; 3]]>,
+    tile_id: &[u32],
+    slice_addr: &[i32],
+    maps: &mut Option<DecisionMaps>,
+) -> crate::Result<Vec<u8>> {
     let w = h.coded_width;
     let hgt = h.coded_height;
     if w == 0 || hgt == 0 || w % MIN_CB_SIZE != 0 || hgt % MIN_CB_SIZE != 0 {
@@ -1428,16 +2059,236 @@ pub(crate) fn encode_picture(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [
         let qpi = h.qp.clamp(0, 57);
         chroma_qp(qpi, h.chroma_format_idc) + 6 * (i32::from(h.bit_depth_chroma) - 8)
     };
-    let (past_planes, past_poc) = match spec.past {
-        Some((p, poc)) => (Some(p), poc),
-        None => (None, 0),
-    };
-    let (future_planes, future_poc) = match spec.future {
-        Some((p, poc)) => (Some(p), poc),
-        None => (None, 0),
-    };
     let kind = spec.kind;
     let poc = spec.poc;
+    let collocated_ref_idx = usize::from(spec.collocated_ref_idx);
+    let collocated = if h.temporal_mvp && kind != SliceKind::I {
+        let list = if kind == SliceKind::B && !spec.collocated_from_l0 { spec.l1 } else { spec.l0 };
+        list.get(collocated_ref_idx).copied()
+    } else {
+        None
+    };
+    let no_backward_pred = spec.l0.iter().chain(spec.l1.iter()).all(|r| r.poc <= poc);
+    // Reference POCs, in the order the default HEVC ref lists use.
+    let used_l0: Vec<i32> = spec.l0.iter().map(|r| r.poc).collect();
+    let used_l1: Vec<i32> = spec.l1.iter().map(|r| r.poc).collect();
+    let mut live_pocs: Vec<i32> = spec.live.iter().map(|r| r.poc).collect();
+    for p in used_l0.iter().chain(used_l1.iter()) {
+        if !live_pocs.contains(p) {
+            live_pocs.push(*p);
+        }
+    }
+    live_pocs.sort_unstable();
+    live_pocs.dedup();
+    let mut neg_pocs: Vec<i32> = live_pocs.iter().copied().filter(|&p| p < poc).collect();
+    neg_pocs.sort_unstable_by(|a, b| b.cmp(a));
+    let pos_pocs: Vec<i32> = live_pocs.iter().copied().filter(|&p| p > poc).collect();
+    let mut rps_neg: Vec<(u32, bool)> = Vec::with_capacity(neg_pocs.len());
+    let mut prev = poc;
+    for p in neg_pocs {
+        rps_neg.push(((prev - p) as u32, used_l0.contains(&p)));
+        prev = p;
+    }
+    let mut rps_pos: Vec<(u32, bool)> = Vec::with_capacity(pos_pocs.len());
+    let mut prev = poc;
+    for p in pos_pocs {
+        rps_pos.push(((p - prev) as u32, used_l1.contains(&p)));
+        prev = p;
+    }
+    // Explicit weighted-prediction table: caller override or estimated from
+    // source/reference sample statistics (linear fit per list entry/component).
+    let weights: Option<PredWeightTable> = if h.weighted_pred && kind != SliceKind::I {
+        Some(spec.weights.cloned().unwrap_or_else(|| estimate_weights(h, src, spec.l0, spec.l1)))
+    } else {
+        None
+    };
+    if h.tiles > 1 {
+        // Tile-parallel encoding: every tile is an independent CABAC
+        // substream and an independent prediction region. Tiles are encoded
+        // on worker threads when `threads > 1`; the bitstream depends only on
+        // the tile grid, never on the worker count.
+        let n = h.tiles as usize;
+        let ctb_w = w.div_ceil(CTU_SIZE);
+        let ctb_h = hgt.div_ceil(CTU_SIZE);
+        let col_bd: Vec<usize> = (0..=n).map(|i| i * ctb_w / n).collect();
+        let row_bd: Vec<usize> = (0..=n).map(|i| i * ctb_h / n).collect();
+        let mut geoms: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(n * n);
+        for tr in 0..n {
+            for tc in 0..n {
+                let tx0 = col_bd[tc] * CTU_SIZE;
+                let ty0 = row_bd[tr] * CTU_SIZE;
+                // Last tile columns/rows may end inside a CTB: use the actual
+                // coded picture extent, not the CTB-rounded boundary.
+                let tw = ((col_bd[tc + 1] * CTU_SIZE).min(w)) - tx0;
+                let th = ((row_bd[tr + 1] * CTU_SIZE).min(hgt)) - ty0;
+                geoms.push((tx0, ty0, tw, th));
+            }
+        }
+        let ntiles = geoms.len();
+        let threads = (h.threads.max(1) as usize).min(ntiles);
+        let mut tiles: Vec<TileResult> = Vec::with_capacity(ntiles);
+        if threads <= 1 {
+            for &(tx0, ty0, tw, th) in &geoms {
+                tiles.push(encode_tile_payload(
+                    h,
+                    src,
+                    &spec,
+                    weights.as_ref(),
+                    collocated,
+                    no_backward_pred,
+                    tx0,
+                    ty0,
+                    tw,
+                    th,
+                    sao,
+                    tile_id,
+                    slice_addr,
+                )?);
+            }
+        } else {
+            let chunk = ntiles.div_ceil(threads);
+            let chunks: Vec<Vec<usize>> = (0..ntiles).collect::<Vec<_>>().chunks(chunk).map(<[usize]>::to_vec).collect();
+            let results: Vec<crate::Result<Vec<(usize, TileResult)>>> = std::thread::scope(|scope| {
+                #[allow(clippy::needless_collect)]
+                let handles: Vec<_> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        let spec = &spec;
+                        let weights = &weights;
+                        let geoms = &geoms;
+                        scope.spawn(move || -> crate::Result<Vec<(usize, TileResult)>> {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &ti in chunk {
+                                let (tx0, ty0, tw, th) = geoms[ti];
+                                out.push((
+                                    ti,
+                                    encode_tile_payload(h, src, spec, weights.as_ref(), collocated, no_backward_pred, tx0, ty0, tw, th, sao, tile_id, slice_addr)?,
+                                ));
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(crate::Error::invalid("encoder worker panicked"))))
+                    .collect()
+            });
+            for r in results {
+                let mut v = r?;
+                v.sort_unstable_by_key(|(i, _)| *i);
+                for (_, t) in v {
+                    tiles.push(t);
+                }
+            }
+        }
+        // Merge tile reconstructions into the full picture.
+        let (sx, sy) = chroma_shift(h.chroma_format_idc);
+        for (ti, t) in tiles.iter().enumerate() {
+            let (tx0, ty0, _, _) = geoms[ti];
+            for c in 0..3usize {
+                if c > 0 && h.chroma_format_idc == 0 {
+                    continue;
+                }
+                let (px, py) = (if c == 0 { tx0 } else { tx0 >> sx }, if c == 0 { ty0 } else { ty0 >> sy });
+                let (lw, lh) = (t.recon[c].width, t.recon[c].height);
+                for y in 0..lh {
+                    let dst_row = (py + y) * recon[c].stride + px;
+                    recon[c].data[dst_row..dst_row + lw].copy_from_slice(&t.recon[c].data[y * t.recon[c].stride..y * t.recon[c].stride + lw]);
+                }
+            }
+        }
+        // Merge the 16x16 motion field (tile boundaries sit on 32-luma grid).
+        let w16 = w.div_ceil(16);
+        let h16 = hgt.div_ceil(16);
+        let mut gf = MotionField {
+            w16,
+            h16,
+            data: vec![Motion::default(); w16 * h16],
+        };
+        for (ti, t) in tiles.iter().enumerate() {
+            let (tx0, ty0, _, _) = geoms[ti];
+            let fw = t.field.w16;
+            let fh = t.field.h16;
+            for yy in 0..fh {
+                for xx in 0..fw {
+                    gf.data[((ty0 / 16) + yy) * w16 + (tx0 / 16) + xx] = t.field.data[yy * fw + xx];
+                }
+            }
+        }
+        *field = gf;
+        {
+            let w4g = w / 4;
+            let h4g = hgt / 4;
+            let mut m = DecisionMaps {
+                pred4: vec![0u8; w4g * h4g],
+                mv4: vec![MotionEnc::default(); w4g * h4g],
+                nz4: vec![0u8; w4g * h4g],
+                cu_id4: vec![0u32; w4g * h4g],
+                depth4: vec![0u8; w4g * h4g],
+                cu_count: 0,
+            };
+            let mut cu_off = 0u32;
+            for (ti, t) in tiles.iter().enumerate() {
+                let (tx0, ty0, tw, th) = geoms[ti];
+                let (tw4, th4) = (tw / 4, th / 4);
+                for yy in 0..th4 {
+                    for xx in 0..tw4 {
+                        let si = yy * tw4 + xx;
+                        let di = ((ty0 / 4) + yy) * w4g + (tx0 / 4) + xx;
+                        m.pred4[di] = t.pred4[si];
+                        m.mv4[di] = t.mv4[si];
+                        m.nz4[di] = t.nz4[si];
+                        m.cu_id4[di] = t.cu_id4[si] + cu_off;
+                        m.depth4[di] = t.depth4[si];
+                    }
+                }
+                cu_off += t.cu_count;
+            }
+            m.cu_count = cu_off;
+            *maps = Some(m);
+        }
+        // One independent slice segment per tile: first the first-slice and
+        // address syntax in the slice header, then the tile's complete CABAC
+        // substream ending in terminate(1). This keeps tile boundaries
+        // NAL-aligned for every decoder (no end_of_subset bit-alignment
+        // dependence) while still using the PPS tile grid.
+        let mut out = Vec::new();
+        for (ti, t) in tiles.iter().enumerate() {
+            let (tx0, ty0, _, _) = geoms[ti];
+            let rs = ((ty0 / CTU_SIZE) * ctb_w + tx0 / CTU_SIZE) as u32;
+            let params = headers::SliceHeaderParams {
+                kind,
+                poc,
+                first_slice: ti == 0,
+                slice_segment_address: rs,
+                pic_size_in_ctbs: (ctb_w * ctb_h) as u32,
+                rps_neg: &rps_neg,
+                rps_pos: &rps_pos,
+                active_l0: spec.l0.len() as u8,
+                active_l1: spec.l1.len() as u8,
+                weights: if kind != SliceKind::I { weights.as_ref() } else { None },
+                collocated_from_l0: spec.collocated_from_l0,
+                collocated_ref_idx: spec.collocated_ref_idx,
+                sao_luma: h.sao,
+                sao_chroma: h.sao && h.chroma_format_idc != 0,
+                entry_point_offsets: &[],
+            };
+            let hdr = headers::slice_header(h, &params);
+            let mut payload = Vec::with_capacity(hdr.len() + t.cabac.len());
+            payload.extend_from_slice(&hdr);
+            payload.extend_from_slice(&t.cabac);
+            let mut nal = Vec::with_capacity(2 + payload.len() + payload.len() / 64);
+            nal.extend_from_slice(&headers::slice_nal_header(kind));
+            crate::nal::escape_into(&payload, &mut nal);
+            if ti > 0 {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+            }
+            out.extend_from_slice(&nal);
+        }
+        return Ok(out);
+    }
+
     let mut pic = Pic {
         h,
         src,
@@ -1460,28 +2311,84 @@ pub(crate) fn encode_picture(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [
         slice_kind: kind,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
-        ref_past: past_planes,
-        ref_future: future_planes,
+        nz4: vec![0u8; w4 * h4],
+        cu_id4: vec![0u32; w4 * h4],
+        next_cu_id: 1,
+        gx0: 0,
+        gy0: 0,
+        gw: w,
+        gh: hgt,
+        refs_l0: spec.l0,
+        refs_l1: spec.l1,
+        weights,
+        collocated,
+        collocated_from_l0: spec.collocated_from_l0,
+        no_backward_pred,
+        poc,
         qp_dequant_y: qp_y,
         qp_dequant_c: qp_c,
         bd_y: h.bit_depth_luma,
         bd_c: h.bit_depth_chroma,
+        sao,
+        tile_id,
+        slice_addr,
         sse: 0,
         chroma: h.chroma_format_idc != 0,
     };
     pic.encode_slice()?;
+    // Export the collocated motion field from the per-4x4 motion map.
+    let w16 = w.div_ceil(16);
+    let h16 = hgt.div_ceil(16);
+    let mut mdata = Vec::with_capacity(w16 * h16);
+    for by in 0..h16 {
+        for bx in 0..w16 {
+            let i = (by * 4) * w4 + bx * 4;
+            let mut m = Motion::default();
+            if pic.pred4[i] != 0 {
+                let e = pic.mv4[i];
+                m.pred_flags = e.flags;
+                for l in 0..2usize {
+                    if e.flags & (1 << l) != 0 {
+                        let r = if l == 0 { spec.l0[e.ref_idx[l] as usize] } else { spec.l1[e.ref_idx[l] as usize] };
+                        m.mv[l] = [e.mv[l][0] as i16, e.mv[l][1] as i16];
+                        m.ref_idx[l] = e.ref_idx[l] as i8;
+                        m.ref_poc[l] = r.poc;
+                    } else {
+                        m.ref_idx[l] = -1;
+                    }
+                }
+            }
+            mdata.push(m);
+        }
+    }
+    *field = MotionField { w16, h16, data: mdata };
+    *maps = Some(DecisionMaps {
+        pred4: pic.pred4.clone(),
+        mv4: pic.mv4.clone(),
+        nz4: pic.nz4.clone(),
+        cu_id4: pic.cu_id4.clone(),
+        depth4: pic.depth4.clone(),
+        cu_count: pic.next_cu_id,
+    });
     let cab_bytes = pic.cab.finish();
-    let hdr = match kind {
-        SliceKind::I => headers::idr_slice_header(h, 0),
-        SliceKind::P => {
-            debug_assert!(past_planes.is_some());
-            headers::inter_slice_header(h, kind, (poc & 0xff) as u32, (poc - past_poc).max(1) as u32, 0)
-        }
-        SliceKind::B => {
-            debug_assert!(past_planes.is_some() && future_planes.is_some());
-            headers::inter_slice_header(h, kind, (poc & 0xff) as u32, (poc - past_poc).max(1) as u32, (future_poc - poc).max(1) as u32)
-        }
+    let params = headers::SliceHeaderParams {
+        kind,
+        poc,
+        first_slice: true,
+        slice_segment_address: 0,
+        pic_size_in_ctbs: 0,
+        rps_neg: &rps_neg,
+        rps_pos: &rps_pos,
+        active_l0: spec.l0.len() as u8,
+        active_l1: spec.l1.len() as u8,
+        weights: if kind != SliceKind::I { pic.weights.as_ref() } else { None },
+        collocated_from_l0: spec.collocated_from_l0,
+        collocated_ref_idx: spec.collocated_ref_idx,
+        sao_luma: h.sao,
+        sao_chroma: h.sao && h.chroma_format_idc != 0,
+        entry_point_offsets: &[],
     };
+    let hdr = headers::slice_header(h, &params);
     let mut payload = Vec::with_capacity(hdr.len() + cab_bytes.len());
     payload.extend_from_slice(&hdr);
     payload.extend_from_slice(&cab_bytes);
@@ -1489,6 +2396,76 @@ pub(crate) fn encode_picture(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [
     nal.extend_from_slice(&headers::slice_nal_header(kind));
     crate::nal::escape_into(&payload, &mut nal);
     Ok(nal)
+}
+
+/// Fit one component's `source ≈ w * reference + offset` by least squares on
+/// a subsampled grid. The offset is returned in 8-bit units (the syntax unit
+/// with `high_precision_offsets_enabled_flag = 0`); the weight is an integer
+/// in the Q6 fixed-point format used by the weighted-prediction table.
+#[allow(clippy::suspicious_operation_groupings, clippy::suboptimal_flops)]
+fn fit_weight(src: &Plane, reff: &Plane, bit_depth: u8, denom: u32, chroma: bool) -> (i32, i32) {
+    let wdt = src.width.min(reff.width);
+    let hgt = src.height.min(reff.height);
+    let step = if wdt * hgt > 65536 { 2 } else { 1 };
+    let (mut n, mut sr, mut ss, mut srr, mut srs) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    let mut y = 0usize;
+    while y < hgt {
+        let mut x = 0usize;
+        while x < wdt {
+            let r = f64::from(reff.data[y * reff.stride + x]);
+            let sv = f64::from(src.data[y * src.stride + x]);
+            n += 1.0;
+            sr += r;
+            ss += sv;
+            srr += r * r;
+            srs += r * sv;
+            x += step;
+        }
+        y += step;
+    }
+    let _ = chroma;
+    let (base, max_w) = (1i32 << denom, 191i32);
+    if n < 8.0 {
+        return (base, 0);
+    }
+    let mean_r = sr / n;
+    let mean_s = ss / n;
+    let var = srr / n - mean_r * mean_r;
+    let cov = srs / n - mean_r * mean_s;
+    let scale = if var > 1e-6 { (cov / var).clamp(0.15, 2.9) } else { 1.0 };
+    let wi = (scale * f64::from(1u32 << denom)).round().clamp(0.0, f64::from(max_w)) as i32;
+    let bias = mean_s - scale * mean_r;
+    let offset_unit = f64::from(1u32 << (bit_depth - 8));
+    let off8 = (bias / offset_unit).round().clamp(-128.0, 127.0) as i32;
+    (wi, off8 << (bit_depth - 8))
+}
+
+/// Estimate explicit weights for every active reference entry in both lists.
+fn estimate_weights(h: &EncoderHeaders, src: &[Plane; 3], l0: &[&RefPic], l1: &[&RefPic]) -> PredWeightTable {
+    const DENOM: u32 = 6;
+    let fit_entry = |r: &RefPic| -> WeightEntry {
+        let (lw, lo) = fit_weight(&src[0], &r.planes[0], h.bit_depth_luma, DENOM, false);
+        let mut e = WeightEntry {
+            luma_weight: lw,
+            luma_offset: lo,
+            chroma_weight: [1 << DENOM; 2],
+            chroma_offset: [0; 2],
+        };
+        if h.chroma_format_idc != 0 {
+            for c in 1..3usize {
+                let (cw, co) = fit_weight(&src[c], &r.planes[c], h.bit_depth_chroma, DENOM, true);
+                e.chroma_weight[c - 1] = cw;
+                e.chroma_offset[c - 1] = co;
+            }
+        }
+        e
+    };
+    PredWeightTable {
+        luma_log2_weight_denom: DENOM,
+        chroma_log2_weight_denom: DENOM,
+        l0: l0.iter().map(|r| fit_entry(r)).collect(),
+        l1: l1.iter().map(|r| fit_entry(r)).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1512,6 +2489,13 @@ mod recon_tests {
             inter_coding: false,
             max_num_reorder_pics: 0,
             max_dec_pic_buffering_minus1: 1,
+            sao: false,
+            temporal_mvp: false,
+            weighted_pred: false,
+            loop_filter: false,
+            tiles: 1,
+            refs: 1,
+            threads: 1,
         }
     }
 
@@ -1536,7 +2520,17 @@ mod recon_tests {
     }
 
     fn check(fmt: u8, bd: u8, w: usize, h: usize) {
-        let h = hdr(w, h, fmt, bd, 26);
+        check_filters(fmt, bd, w, h, false, false, 1);
+    }
+
+    fn check_filters(fmt: u8, bd: u8, w: usize, h: usize, loop_filter: bool, sao: bool, tiles: u32) {
+        eprintln!("CHECK_FILTERS fmt={fmt} bd={bd} {w}x{h} lf={loop_filter} sao={sao} tiles={tiles}");
+        let h = EncoderHeaders {
+            sao,
+            loop_filter,
+            tiles,
+            ..hdr(w, h, fmt, bd, 26)
+        };
         let cw = h.coded_width;
         let ch = h.coded_height;
         let src = pattern(cw, ch, fmt, bd, 1);
@@ -1582,12 +2576,25 @@ mod recon_tests {
         }
     }
 
-    fn check_inter(fmt: u8, bd: u8, bframes: u32) {
+    fn check_inter(fmt: u8, bd: u8, bframes: u32, refs: u32, tmvp: bool, weights: bool) {
+        check_inter_tiles(64, 48, fmt, bd, bframes, refs, tmvp, weights, 1, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_inter_tiles(w: usize, h0: usize, fmt: u8, bd: u8, bframes: u32, refs: u32, tmvp: bool, weights: bool, tiles: u32, threads: u32) {
+        let dpb_extra = if bframes == 0 { refs } else { refs * 2 + bframes - 1 };
         let h = EncoderHeaders {
             inter_coding: true,
             max_num_reorder_pics: bframes,
-            max_dec_pic_buffering_minus1: if bframes == 0 { 1 } else { bframes + 1 },
-            ..hdr(64, 48, fmt, bd, 26)
+            max_dec_pic_buffering_minus1: dpb_extra,
+            temporal_mvp: tmvp,
+            weighted_pred: weights,
+            loop_filter: true,
+            sao: true,
+            refs,
+            tiles,
+            threads,
+            ..hdr(w, h0, fmt, bd, 26)
         };
         let (cw, ch) = (h.coded_width, h.coded_height);
         let (ccw, cch) = match fmt {
@@ -1596,7 +2603,7 @@ mod recon_tests {
             2 => (cw / 2, ch),
             _ => (cw, ch),
         };
-        let len = 7usize;
+        let len = 9usize;
         let mut srcs: Vec<[Plane; 3]> = Vec::new();
         for f in 0..len {
             let mut ps = pattern(cw, ch, fmt, bd, f + 1);
@@ -1612,57 +2619,46 @@ mod recon_tests {
             }
             srcs.push(ps);
         }
-        let mut jobs: Vec<(usize, SliceKind, Option<usize>, Option<usize>)> = vec![(0, SliceKind::I, None, None)];
-        if bframes == 0 {
-            for i in 1..len {
-                jobs.push((i, SliceKind::P, Some(i - 1), None));
-            }
-        } else {
-            let stride = bframes as usize + 1;
-            let mut anchor = 0usize;
-            while anchor + stride < len {
-                let next = anchor + stride;
-                jobs.push((next, SliceKind::P, Some(anchor), None));
-                for k in 1..stride {
-                    jobs.push((anchor + k, SliceKind::B, Some(anchor), Some(next)));
-                }
-                anchor = next;
-            }
-            let mut prev = anchor;
-            for i in anchor + 1..len {
-                jobs.push((i, SliceKind::P, Some(prev), None));
-                prev = i;
-            }
-        }
-        let mut dpb: Vec<(i32, [Plane; 3])> = Vec::new();
+        let jobs = crate::encoder::plan_gop(len, bframes as usize, refs);
+        let mut dpb: Vec<RefPic> = Vec::new();
         let mut recon_by_poc: Vec<Option<[Plane; 3]>> = vec![None; len];
         let mut stream = Vec::new();
         for p in [headers::vps_nal(&h), headers::sps_nal(&h), headers::pps_nal(&h)] {
             stream.extend_from_slice(&[0, 0, 0, 1]);
             stream.extend_from_slice(&p);
         }
-        for &(display, kind, past, future) in &jobs {
+        for (pos, job) in jobs.iter().enumerate() {
             let mut recon = [Plane::new(cw, ch), Plane::new(ccw, cch), Plane::new(ccw, cch)];
-            let p = past.map(|i| (&dpb.iter().find(|(q, _)| *q == i as i32).unwrap().1, i as i32));
-            let f = future.map(|i| (&dpb.iter().find(|(q, _)| *q == i as i32).unwrap().1, i as i32));
-            let nal = encode_picture(
+            let l0: Vec<&RefPic> = job.l0.iter().map(|d| dpb.iter().find(|r| r.poc == *d as i32).expect("L0 in DPB")).collect();
+            let l1: Vec<&RefPic> = job.l1.iter().map(|d| dpb.iter().find(|r| r.poc == *d as i32).expect("L1 in DPB")).collect();
+            let live_disp = crate::encoder::live_displays(&jobs, pos);
+            let live: Vec<&RefPic> = live_disp.iter().filter_map(|d| dpb.iter().find(|r| r.poc == *d as i32)).collect();
+            let mut field = MotionField::default();
+            let nal = encode_picture_tracked(
                 &h,
-                &srcs[display],
+                &srcs[job.display],
                 &mut recon,
                 SliceSpec {
-                    kind,
-                    poc: display as i32,
-                    past: p,
-                    future: f,
+                    kind: job.kind,
+                    poc: job.display as i32,
+                    l0: &l0,
+                    l1: &l1,
+                    live: &live,
+                    collocated_from_l0: true,
+                    collocated_ref_idx: 0,
+                    weights: None,
                 },
+                &mut field,
             )
             .expect("encode inter");
             stream.extend_from_slice(&[0, 0, 0, 1]);
             stream.extend_from_slice(&nal);
-            if jobs.iter().any(|j| j.2 == Some(display) || j.3 == Some(display)) {
-                dpb.push((display as i32, recon.clone()));
+            let after = crate::encoder::live_displays(&jobs, pos + 1);
+            if after.contains(&job.display) {
+                dpb.push(RefPic::new(recon.clone(), job.display as i32, field));
             }
-            recon_by_poc[display] = Some(recon);
+            dpb.retain(|r| after.contains(&(r.poc as usize)));
+            recon_by_poc[job.display] = Some(recon);
         }
         let mut dec = crate::Decoder::new();
         dec.verify_sei = false;
@@ -1681,22 +2677,109 @@ mod recon_tests {
                     for x in 0..pw {
                         let a = recon[c].data[y * recon[c].stride + x];
                         let b = frame.picture.planes[c].data[y * frame.picture.planes[c].stride + x];
-                        assert_eq!(a, b, "inter recon mismatch fmt={fmt} bd={bd} b={bframes} poc={poc} c={c} ({x},{y})");
+                        assert_eq!(
+                            a, b,
+                            "inter recon mismatch fmt={fmt} bd={bd} b={bframes} refs={refs} tmvp={tmvp} wp={weights} poc={poc} c={c} ({x},{y})"
+                        );
                     }
                 }
             }
             got += 1;
         }
-        assert_eq!(got, len, "all pictures decoded fmt={fmt} bd={bd} b={bframes}");
+        assert_eq!(got, len, "all pictures decoded fmt={fmt} bd={bd} b={bframes} refs={refs}");
+    }
+
+    #[test]
+    fn encoder_intra_tiles_recon_matches_decoder() {
+        for (w, hgt, tiles, threads) in [(64usize, 64usize, 2u32, 1u32), (128, 96, 2, 2), (128, 128, 4, 4), (100, 70, 2, 2)] {
+            let h = EncoderHeaders {
+                tiles,
+                threads,
+                loop_filter: true,
+                sao: true,
+                ..hdr(w, hgt, 1, 8, 26)
+            };
+            let (cw, ch) = (h.coded_width, h.coded_height);
+            let mut stream = Vec::new();
+            for p in [headers::vps_nal(&h), headers::sps_nal(&h), headers::pps_nal(&h)] {
+                stream.extend_from_slice(&[0, 0, 0, 1]);
+                stream.extend_from_slice(&p);
+            }
+            let mut recons = Vec::new();
+            for f in 0..3usize {
+                let src = pattern(cw, ch, 1, 8, f + 1);
+                let mut recon = [Plane::new(cw, ch), Plane::new(cw / 2, ch / 2), Plane::new(cw / 2, ch / 2)];
+                let nal = encode_idr_picture(&h, &src, &mut recon).expect("encode tiled idr");
+                stream.extend_from_slice(&[0, 0, 0, 1]);
+                stream.extend_from_slice(&nal);
+                recons.push(recon);
+            }
+            let mut dec = crate::Decoder::new();
+            dec.verify_sei = false;
+            dec.push_annexb(&stream, None).unwrap();
+            dec.flush();
+            let mut idx = 0usize;
+            while let Ok(fr) = dec.next_frame() {
+                let recon = &recons[idx];
+                let pic = &fr.picture;
+                let mut per_tile = vec![0usize; 16];
+                let mut first = None;
+                for c in 0..3 {
+                    for y in 0..pic.planes[c].height {
+                        for x in 0..pic.planes[c].width {
+                            let a = recon[c].data[y * recon[c].stride + x];
+                            let b = pic.planes[c].data[y * pic.planes[c].stride + x];
+                            if a != b {
+                                if first.is_none() {
+                                    first = Some((c, x, y, a, b));
+                                }
+                                if c == 0 {
+                                    let t = (x / 32).min(3) + 4 * (y / 32).min(3);
+                                    per_tile[t] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = first {
+                    eprintln!("MISMATCH w={w} h={hgt} tiles={tiles} f={idx} first={f:?} per_tile={per_tile:?}");
+                    panic!("tile mismatch");
+                }
+                idx += 1;
+            }
+            assert_eq!(idx, 3);
+        }
     }
 
     #[test]
     fn encoder_inter_recon_matches_decoder() {
-        check_inter(1, 8, 0);
-        check_inter(1, 8, 2);
-        check_inter(2, 10, 0);
-        check_inter(3, 8, 2);
-        check_inter(0, 8, 1);
+        check_inter(1, 8, 0, 1, false, false);
+        check_inter(1, 8, 2, 1, false, false);
+        check_inter(2, 10, 0, 2, true, true);
+        check_inter(3, 8, 2, 2, true, true);
+        check_inter(0, 8, 1, 1, false, false);
+        check_inter(1, 8, 2, 2, true, true);
+        check_inter(1, 8, 0, 2, true, true);
+        check_inter_tiles(64, 64, 1, 8, 0, 2, true, true, 2, 2);
+        check_inter_tiles(64, 64, 1, 8, 2, 2, true, true, 2, 2);
+        check_inter_tiles(128, 96, 1, 8, 2, 2, true, true, 2, 4);
+        check_inter_tiles(128, 128, 1, 8, 2, 2, true, true, 4, 4);
+        check_inter_tiles(128, 96, 1, 10, 1, 1, false, false, 2, 2);
+        check_inter_tiles(100, 70, 1, 8, 1, 2, true, true, 2, 2);
+    }
+
+    #[test]
+    fn encoder_loop_filters_recon_matches_decoder() {
+        check_filters(1, 8, 64, 64, true, false, 1);
+        check_filters(1, 8, 64, 64, true, true, 1);
+        check_filters(1, 8, 64, 64, false, true, 1);
+        check_filters(2, 10, 64, 64, true, true, 1);
+        check_filters(3, 8, 48, 32, true, true, 1);
+        check_filters(0, 8, 48, 32, true, false, 1);
+        check_filters(1, 12, 64, 64, true, true, 2);
+        check_filters(1, 8, 128, 96, true, true, 2);
+        check_filters(1, 8, 128, 128, true, true, 4);
+        check_filters(1, 8, 100, 70, true, true, 2);
     }
 
     #[test]

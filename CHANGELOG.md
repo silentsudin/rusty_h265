@@ -8,6 +8,39 @@ All notable changes to `rusty_h265` are documented here. The format follows
 
 ### Added
 
+- **Encoder extensions: sub-pel/multi-ref/weighted/TMVP inter, in-loop
+  deblocking + SAO, tiled within-picture encoding and two-pass/CBR rate
+  control.** The pure-Rust encoder (`rusty_h265::encoder`) now supports:
+  - **Sub-pel motion compensation** with the decoder's exact luma/chroma
+    interpolation filters (`encoder/mc_enc.rs`); motion vectors are no longer
+    restricted to integer positions.
+  - **Multiple references per list (`refs` 1..=4), explicit weighted
+    prediction (`weighted_pred`) and temporal MVP (`temporal_mvp`)**;
+    **uni-predictive B CUs** in addition to merge/AMVP bi-prediction.
+  - **In-loop deblocking and SAO (`loop_filter`, `sao`)** using the decoder's
+    filter kernels and exact boundary-strength state (`encoder/filter_enc.rs`).
+    SAO parameters are selected per CTU against the source in a first coding
+    pass and written into the CABAC stream of a second, deterministic pass.
+    Loop filtering across tile/slice boundaries is signalled through the PPS
+    and slice headers. Encoder reconstruction remains bit-identical to decoder
+    output for I/P/B, every format/bit depth, tile grids and filter settings.
+  - **Encoded tiles (`tiles` 1..=4)**: an N x N uniform grid, one independent
+    slice segment (NAL) per tile with `slice_segment_address`; tiles are
+    encoded in parallel worker threads and work on non-multiple-of-32 coded
+    sizes including partial edge CTBs. Intra/MV prediction treats tile
+    boundaries as unavailable while inter MC samples the full reference
+    picture (global tile-origin offsets).
+  - **Two-pass ABR and CBR/VBV rate control (`two_pass`, `cbr`)** alongside
+    feedback ABR (`rate_control.rs`); CLI flags `--refs`, `--[no-]weights`,
+    `--[no-]tmvp`, `--[no-]loop-filter`, `--[no-]sao`, `--tiles`,
+    `--two-pass`, `--cbr`.
+  - **Defaults now enable** `weighted_pred`, `temporal_mvp`, `loop_filter` and
+    `sao` (CLI matches its documented defaults); `refs=1`, `tiles=1`.
+  - Tests: `mc_enc`, `rate_control` and `filter_enc` unit suites; recon tests
+    extended for P/B with weighted/TMVP/multi-ref, tiles + partial CTB sizes,
+    and deblock/SAO across formats and bit depths (all bit-exact vs the
+    decoder); CLI round trips for filters, tiles and two-pass/CBR. Streams
+    validated against this crate's decoder and ffmpeg.
 - **Inter (P/B), 4:2:2, rate control and multi-threaded encoding.** The
   `rusty_h265::encoder` now supports:
   - **4:2:2 (chroma_format_idc 2)** at 8/10/12 bits, with two stacked square

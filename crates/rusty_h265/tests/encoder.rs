@@ -61,6 +61,14 @@ fn cfg(w: usize, h: usize, chroma: u8, bit_depth: u8, qp: i32) -> EncoderConfig 
         b_frames: 0,
         bitrate_kbps: 0,
         threads: 1,
+        refs: 1,
+        weighted_pred: false,
+        temporal_mvp: false,
+        loop_filter: false,
+        sao: false,
+        tiles: 1,
+        two_pass: false,
+        cbr: false,
     }
 }
 
@@ -526,7 +534,13 @@ fn cli_inter_options_and_bitrate() {
     let stdout = String::from_utf8_lossy(&s.stdout);
     assert!(stdout.contains("frames=8") && stdout.contains("intra_period=8") && stdout.contains("b_frames=2"), "stats: {stdout}");
     let cli_bytes = std::fs::read(&out_path).unwrap();
-    let lib_bytes = encode_all(&cfg_inter(w, h, 1, 8, 26, 8, 2), &frames).unwrap();
+    // The CLI enables the on-by-default tools unless --no-* is passed.
+    let mut lib_cfg = cfg_inter(w, h, 1, 8, 26, 8, 2);
+    lib_cfg.weighted_pred = true;
+    lib_cfg.temporal_mvp = true;
+    lib_cfg.loop_filter = true;
+    lib_cfg.sao = true;
+    let lib_bytes = encode_all(&lib_cfg, &frames).unwrap();
     assert_eq!(cli_bytes, lib_bytes, "CLI inter stream must match encode_all");
     let d = decode_stream(&cli_bytes);
     assert_eq!(d.errors, 0);

@@ -14,10 +14,18 @@ fn usage(prog: &str) {
     eprintln!("                            yuv422p10le, yuv422p12le, yuv444p, yuv444p10le, yuv444p12le,");
     eprintln!("                            gray, gray10le, gray12le");
     eprintln!("  --bit-depth B             must match the input format's bit depth (8/10/12)");
-    eprintln!("  --threads N|auto          encoder worker count (all-intra frames and B pictures; output deterministic)");
+    eprintln!("  --threads N|auto          encoder worker count (tiles, all-intra frames and B pictures; output deterministic)");
     eprintln!("  --intra-period N          IDR interval in frames (default 1 = all-intra; >1 enables P/B inter)");
     eprintln!("  --b-frames N              B pictures between anchors (requires --intra-period >= N+2)");
     eprintln!("  --bitrate K               target bitrate in kbit/s (ABR feedback; default 0 = constant QP)");
+    eprintln!("  --refs N                  references per list, 1..=4 (default 1)");
+    eprintln!("  --[no-]weights            explicit weighted prediction (default on)");
+    eprintln!("  --[no-]tmvp               temporal motion vector prediction (default on)");
+    eprintln!("  --[no-]loop-filter        encoder deblocking filter (default on)");
+    eprintln!("  --[no-]sao                encoder sample-adaptive offset (default on)");
+    eprintln!("  --tiles N                 N x N tile grid, N=1 off (default 1); with --threads N tiles encode in parallel");
+    eprintln!("  --two-pass                two-pass rate-control analysis (requires --bitrate)");
+    eprintln!("  --cbr                     CBR/VBV rate control (requires --bitrate)");
     eprintln!("  --help                    this text");
 }
 
@@ -72,6 +80,14 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut b_frames: u32 = 0;
     let mut bitrate_kbps: u32 = 0;
     let mut threads: u32 = 1;
+    let mut refs: u32 = 1;
+    let mut weighted_pred = true;
+    let mut temporal_mvp = true;
+    let mut loop_filter = true;
+    let mut sao = true;
+    let mut tiles: u32 = 1;
+    let mut two_pass = false;
+    let mut cbr = false;
     let mut help = false;
     let mut i = 1usize;
     // Skip the mode word / flag at position 1.
@@ -173,6 +189,34 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
                     }
                 };
             }
+            "--refs" => {
+                refs = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--refs: expected an integer 1..=4");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--weights" => weighted_pred = true,
+            "--no-weights" => weighted_pred = false,
+            "--tmvp" => temporal_mvp = true,
+            "--no-tmvp" => temporal_mvp = false,
+            "--loop-filter" => loop_filter = true,
+            "--no-loop-filter" => loop_filter = false,
+            "--sao" => sao = true,
+            "--no-sao" => sao = false,
+            "--tiles" => {
+                tiles = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--tiles: expected an integer 1..=4");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--two-pass" => two_pass = true,
+            "--cbr" => cbr = true,
             "--isa" => {
                 let _ = take_value(&mut i, inline);
             }
@@ -234,6 +278,14 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         b_frames,
         bitrate_kbps,
         threads,
+        refs,
+        weighted_pred,
+        temporal_mvp,
+        loop_filter,
+        sao,
+        tiles,
+        two_pass,
+        cbr,
     };
     if let Err(e) = cfg.validate() {
         eprintln!("{prog}: {e}");

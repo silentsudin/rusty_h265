@@ -14,12 +14,20 @@ fit together.
 | `width`, `height` | — | cropped output size in luma samples |
 | `chroma_format_idc` | 1 | 0=4:0:0, 1=4:2:0, 2=4:2:2, 3=4:4:4 |
 | `bit_depth_luma`, `bit_depth_chroma` | 8 | 8, 10 or 12; must be equal |
-| `qp` | 26 | constant QP 0..=51, or the starting QP when ABR is enabled |
+| `qp` | 26 | constant QP 0..=51, or the starting QP when rate control is enabled |
 | `fps_num`, `fps_den` | 30/1 | VUI timing and rate-control frame duration |
 | `intra_period` | 1 | GOP length / IDR interval; 1 = all-intra |
 | `b_frames` | 0 | B pictures per anchor (requires `intra_period >= b_frames + 2`) |
-| `bitrate_kbps` | 0 | 0 = constant QP; >0 enables feedback ABR |
-| `threads` | 1 | 0/1 sequential; >1 parallel all-intra frames and B pictures |
+| `bitrate_kbps` | 0 | 0 = constant QP; >0 enables rate control |
+| `threads` | 1 | 0/1 sequential; >1 parallel tiles, all-intra frames and B pictures |
+| `refs` | 1 | references per list, 1..=4 |
+| `weighted_pred` | true | explicit weighted prediction (PPS + slice tables) |
+| `temporal_mvp` | true | temporal motion vector prediction |
+| `loop_filter` | true | in-loop deblocking enabled in slice header |
+| `sao` | true | in-loop sample-adaptive offset (two coding passes) |
+| `tiles` | 1 | 1 = off; N=2..=4 = uniform N x N tile grid (one slice per tile) |
+| `two_pass` | false | two-pass rate-control analysis (needs `bitrate_kbps > 0`) |
+| `cbr` | false | CBR/VBV leaky-bucket rate control (needs `bitrate_kbps > 0`) |
 
 `EncoderConfig::headers()` produces `EncoderHeaders`, the same shared config
 plus `coded_width/coded_height` (rounded up to multiples of 8), `inter_coding`,
@@ -34,171 +42,145 @@ dimensions must be even; for 4:2:2 the units are 2x1 so only width must be
 even; 4:4:4/4:0:0 accept any size).
 
 Parameter sets are written once at the start of a stream: VPS, SPS (timing
-VUI, buffering/reorder values from the config, `inter_coding` reflected in the
-constraint flags), PPS (single slice, tiles/WPP off, deblocking override
-enabled, deblocking disabled on every slice, AMP/PCM/transform-skip/weighted
-pred/temporal MVP/long-term refs off). Each picture is one slice and one NAL:
-IDR_W_RADL (type 19) for I, TRAIL_R (type 1) for P/B. `slice_qp_delta =
-frame_qp - 26`.
+VUI, buffering/reorder values, `sao` and `temporal_mvp` flags), PPS (weighted
+prediction, tile grid, deblocking control enabled and overridable,
+`loop_filter_across_tiles_enabled = 1`, `loop_filter_across_slices_enabled =
+1`). Slice headers carry the RPS, reference-list counts, weighted-prediction
+table, TMVP collocation, deblocking override, loop-filter-across-slices flag
+and SAO flags. Each picture is one slice (one NAL); with `tiles > 1` each tile
+is an independent slice segment NAL with `first_slice_segment_in_pic_flag` /
+`slice_segment_address` and `num_entry_point_offsets = 0`. NAL types are
+IDR_W_RADL (19) for I and TRAIL_R (1) for P/B; `slice_qp_delta = frame_qp - 26`.
 
-## GOP scheduling (`mod.rs`)
+## GOP scheduling and streaming (`mod.rs`)
 
 `plan_gop(len, b_frames)` returns pictures in coding order with their
-reference display positions:
+reference display positions: all-intra `I, I, ...`; `b_frames == 0` an I/P
+chain; `b_frames > 0` anchors with B runs and a trailing P chain. Local POC is
+the display offset inside the GOP. P/B slice headers code an in-slice
+short-term RPS; L0/L1 are the active past/future references and `refs`
+pictures per list are kept live through the RPS. `live_displays` lists every
+already-coded picture a later job in the chunk references so it stays marked
+in the DPB; the DPB is pruned after each job/run.
 
-- all-intra: I, I, I, ...
-- `b_frames == 0`: I0, P1 (ref 0), P2 (ref 1), ...
-- `b_frames > 0`, anchor stride `s = b_frames + 1`: I0, P_s (ref 0),
-  B_1..B_(s-1) (each refs past anchor 0 and future anchor s), P_2s (ref s),
-  the next B run, ... Any tail after the last anchor is coded as a P chain.
+`Encoder` buffers frames into GOP chunks of `intra_period`. All-intra output
+flushes in batches for threading (per picture under rate control); `finish`
+flushes the remainder. The single-threaded constant-QP all-intra path still
+emits each IDR immediately. `validate()` rejects impossible `b_frames`,
+`refs`, `tiles` grids (N x N must fit the CTB grid), DPB sizes beyond the
+level's `MaxDpbSize`, and unsupported formats/depths.
 
-Local POC equals the display offset inside the GOP. P/B slice headers code an
-in-slice short-term RPS: P has one negative delta to its reference; B has one
-negative delta to the past anchor and one positive delta to the future anchor.
-L0 is the past picture, L1 the future picture, one active reference per list.
-The SPS reorder/buffering fields match `b_frames`.
+## Picture syntax and coding (`picture.rs`, `mc_enc.rs`)
 
-The `Encoder` buffers frames into GOP chunks of `intra_period`; buffered
-all-intra output flushes every `max(2, 2*threads)` pictures (per picture under
-ABR) and `finish` flushes the remainder, so memory is bounded for long
-streams. The default configuration (`intra_period=1`, `b_frames=0`,
-`bitrate_kbps=0`, `threads<=1`) keeps the original immediate path:
-`encode_frame` encodes and appends each IDR at once. The DPB is pruned after
-every job/run to only the reconstructed pictures a later job in the chunk
-still references (at most the two anchors of a B run and the previous anchor).
-`validate()` checks that `b_frames + 2` (the signalled DPB size) fits both the
-16-picture hard limit and the level's `MaxDpbSize` for the coded size, so
-invalid B counts are rejected before encoding rather than writing an SPS the
-decoder's range checks reject.
+Shared types: `Plane` from `crate::frame`; intra prediction from `crate::intra`;
+`itx::dequant` / `inverse_transform`; `cabac::Contexts::init(init_type, qp)`
+with 0/1/2 for I/P/B; residual syntax from `residual_enc`.
 
-## Picture syntax and coding (`picture.rs`)
-
-Shared types: `Plane` from `crate::frame`; `RefSamples` and `pred`/
-`predict_filtered` from `crate::intra`; `itx::dequant` and
-`itx::inverse_transform`; `cabac::Contexts::init(init_type, qp_slice)` with
-`init_type` 0/1/2 for I/P/B; residual syntax from `residual_enc`.
-
-Fixed tools: CTU 32, min CU 8, max CU 32, 2Nx2N partitions only, one TU per CU
-(depth 0, `max_transform_hierarchy_depth_intra/inter = 0`), DCT, no SAO/PCM/
-transform-skip/weighted prediction/temporal MVP/long-term refs. Quadtree split
-is an activity/edge heuristic (`want_split`) for full nodes; nodes crossing the
-coded edge split by inference. Syntax follows the decoder's
+Fixed tools: CTU 32, min CU 8, max CU 32, 2Nx2N partitions, one TU per CU,
+DCT up to 32x32. Quadtree split is an activity/edge heuristic; nodes crossing
+the coded edge split by inference. Syntax follows the decoder's
 `coding_quadtree`/`coding_unit` paths, including `split_cu_flag` and
-`CTX_CU_SKIP` neighbour contexts derived from per-4x4 `depth4`/`skip4` maps.
+`CTX_CU_SKIP` neighbour contexts from per-4x4 maps.
 
 ### Intra
 
-- 35 luma modes: SAD preselection then full residual RDO on the best four.
-- Chroma tries the five signalled choices (DM, planar, DC, horizontal,
-  vertical mapped with mode 34 when equal to luma). 4:2:2 maps the derived mode
-  through `tables::INTRA_MODE_422` before prediction and residual scan.
-- 4:2:2 chroma is two stacked square blocks per CU (upper at `y`, lower at
-  `y + n/2`); the lower block predicts from the reconstructed upper one. The
-  trial stages the upper reconstruction and restores it between candidates.
-- Chroma prediction uses `intra::predict_filtered`: `PredFilters::CHROMA` for
-  4:2:0/4:2:2 and `{smooth:true, strong:false, edge:false}` for 4:4:4 (the
-  decoder's range-extension chroma filter set).
-- Reconstruction always goes through the decoder's dequant/inverse-transform
-  and clips to the bit depth, so the encoder's DPB matches a decoder's output
-  exactly (checked by the `recon_tests` unit tests in `picture.rs`).
+- 35 luma modes (SAD preselection, residual RDO on the best four); five
+  chroma choices (DM, planar, DC, H, V with 4:2:2 mode mapping and filtered
+  chroma prediction for 4:4:4).
+- 4:2:2 chroma is two stacked square blocks per CU; reconstruction and
+  quantisation mirror the decoder's upper/lower dependency.
+- Reconstruction goes through the decoder's dequant/inverse-transform code and
+  clips to bit depth.
 
 ### Inter (P/B)
 
-- Motion vectors are quarter-luma units restricted to multiples of 8 (2 luma
-  samples), so luma and every chroma component are integer-pel; motion
-  compensation is a clamped integer-pixel copy (bi = `(a+b+1)>>1`). This keeps
-  the encoder's reconstruction identical to the decoder's without an
-  interpolation filter.
-- Per-4x4 maps store inter motion, intra mode, depth and skip flag. Spatial
-  merge candidates mirror the decoder's A1, B1, B0, A0, B2 order, pruning,
-  combined bi-prediction pairs for B, then zero candidates to five. AMVP
-  predictors mirror the decoder's A0/A1 and B0/B1/B2 search and its no-A
-  fallback rule; every inter CU in a slice uses the same reference per list,
-  so no MV scaling is needed. MVD uses the decoder's `mvd_coding` contexts and
-  EG1 bypass suffix; `merged_idx` uses one context bin plus truncated unary
-  bypass suffix.
-- Every CU is first tried as intra, then up to two merge candidates (ranked by
-  luma SAD) and one AMVP motion found by a coarse-to-fine integer search
-  (8-luma-pixel then 2-pixel coordinate descent, ±128 luma pixels; P searches
-  L0, B searches L0 and L1 independently and codes bi-predictive). The RD proxy
-  is `sse + lambda * (4 + sum|levels| + motion_bits)`, with the same lambda as
-  intra. All-zero residual uses merge skip (when the motion came from merge) or
-  `rqt_root_cbf = 0` (AMVP). A chroma-only residual (luma levels all zero,
-  chroma nonzero) is supported: `cbf_luma` is coded as 0 and the luma residual
-  is omitted.
-- Inter transform tree: chroma CBF flags at depth 0 (one per component, or two
-  per component for 4:2:2 upper/lower), `cbf_luma` coded only when chroma is
-  nonzero, otherwise inferred 1 (and the all-zero case already returned as
-  skip / `rqt_root_cbf = 0`). Inter residual blocks always use diagonal scan
-  (scanIdx 0), matching the decoder's `if cu_intra && ...` scan selection; the
-  luma residual mode is the decoder's default cell intra mode 1 and chroma scan
-  uses 0. The decoder's CABAC context init uses `init_type` 1 for P and 2 for B;
-  the encoder initialises its `Contexts` identically.
+- Quarter-luma motion vectors with the decoder's exact 8-tap luma / 4-tap
+  chroma interpolation (`mc_enc::predict_block`), clamped reference sampling
+  covering the full picture. For tiles the source/residual coordinates are
+  tile-local while MC samples the reference at global `gx0 + x`, `gy0 + y`.
+- Up to four references per list; up to two merge candidates (luma SAD
+  ranked), AMVP candidates from the decoder's neighbour rules, per-list MV
+  search starting from AMVP predictors, and uni-L0 / uni-L1 / bi-predictive B
+  evaluation. Merge list mirrors the decoder (A1, B1, B0, A0, B2, temporal,
+  combined bipred, zeros to five).
+- Explicit weighted prediction: per-slice table estimated by least squares
+  against source/reference (luma and chroma weights/offsets, P and B), written
+  via `write_pred_weight_table`, applied by `mc_enc` with the decoder's
+  formulas.
+- Temporal MVP uses the collocated picture's exported 16x16 motion field
+  (`RefPic::motion16`), colocated MV scaling and the decoder's no-backward-pred
+  rule.
+- All-zero residual uses merge skip or `rqt_root_cbf = 0`; a chroma-only
+  residual is supported. Inter residual blocks use diagonal scan, inter CABAC
+  init types 1/2.
 
-## Residual coding (`residual_enc.rs`, `cabac_enc.rs`, `bitwriter.rs`, `headers.rs`)
+### Tiles
 
-`BitWriter` is MSB-first with `ue`/`se`/fixed bits, byte alignment and trailing
-bits. `headers.rs` writes VPS/SPS/PPS and slice headers and escapes RBSPs with
-`crate::nal::escape_into`; unit tests parse them back with the decoder's own
-parameter-set and slice-header parsers.
+`tiles = N` builds an N x N uniform grid over the CTB grid (`col_bd`/`row_bd`);
+the last row/column uses the actual coded extent so partial edge CTBs work.
+Each tile is encoded by `encode_tile_payload` as a local picture (tile origin
+`gx0/gy0`, tile size `tw/th`, global reference picture `gw/gh`) with its own
+CABAC stream. Tiles run sequentially or on a scoped worker pool; results are
+sorted by tile index so bytes are independent of thread count. Tile-local
+reconstructions and per-4x4 maps are merged into the global picture; the merged
+CU ids are made unique across tiles so filter edge rules see real CU
+boundaries. Slice headers for each tile use its CTB raster address; no entry
+points are needed because each tile is its own page-aligned NAL boundary.
 
-`CabacEncoder` implements the HEVC arithmetic encoder (9-bit range, 32-bit
-`low`, deferred carry byte stuffing) over the decoder's `RANGE_LPS`,
-`STATE_TRANS` and `Contexts`, with `bin`, `bypass`, `bypass_bits`,
-`terminate_zero`, `terminate` and `finish`. Unit tests decode random bin
-sequences with `crate::cabac::Cabac`.
+### Loop filters (`filter_enc.rs`)
 
-`residual_enc::encode_residual_block(sink, levels, log2, c_idx, mode, fmt)`
-mirrors the decoder's main-profile residual syntax: last significant prefix/
-suffix, scan selection (`scan_index`; 8x8 chroma only mode-scanned in 4:4:4),
-csbf, significance contexts, greater1/greater2, sign bypass and Rice-coded
-`coeff_abs_level_remaining` with the same state updates. Inter callers pass
-mode 0 so scanIdx is diagonal; intra callers pass the predictor mode.
+The encoder reuses the decoder's exact deblock/SAO kernels (`filters.rs`):
+`build_state` turns merged per-4x4 decisions (`FilterCell`: pred mode, nz, QP,
+CU id, motion/ref info) into the decoder `PicState` (boundary strengths on the
+8x8 grid, tile/slice rules, per-CTB filter params). With `loop_filter` and/or
+`sao` enabled, `encode_picture_tracked` runs the coding pass into temporary
+buffers, builds the filter state, applies deblocking, and - when `sao` is on -
+selects per-CTB SAO parameters against the source (`select_sao`), then runs the
+same deterministic coding pass again with SAO syntax (`write_sao_ctb`) and
+applies deblock+SAO to the final reconstruction/DPB picture. The second pass
+makes identical mode decisions because decisions do not depend on CABAC state
+or filtered recon; the encoder's returned recon is the filtered picture and
+matches decoder output bit-for-bit. When only deblocking is on a single pass
+suffices. Both filters off restores the original fast path.
 
-## Rate control (`mod.rs`)
+### Rate control (`rate_control.rs`)
 
-`bitrate_kbps > 0` selects feedback ABR. Each picture starts at the current
-float QP; the feedback signal is the actual coded size (start code + NAL) of
-the picture, not an estimate. `RateControl::update` adds the picture's bits to
-a running total against a constant per-frame target
-(`bitrate_kbps * 1000 / (fps_num/fps_den)` bits). The QP step combines a 0.30
-weighted instantaneous log ratio and a 0.90 weighted cumulative log ratio,
-clamped to ±3 QP per picture and to 0..=51. While the cumulative average is
-more than ~3% over target the step is forced non-negative (and vice versa
-under target) to prevent cheap skip pictures from oscillating the loop. The
-target is approximate by design: an unreachable target (below what QP 51
-produces, or much lower than the initial QP's first pictures) stops at the QP
-clamp. ABR is sequential; `threads` parallelism is disabled while
-`bitrate_kbps > 0` so feedback stays deterministic.
+`bitrate_kbps > 0` selects a `RateControl` with modes `Abr`, `TwoPassAbr`,
+`Cbr`, `TwoPassCbr` (`RcMode`). Feedback ABR uses actual coded picture sizes
+(start code + NAL bytes) against `bitrate * 1000 / fps` with a hybrid
+instantaneous/cumulative-error QP step, per-picture clamp and hysteresis.
+Two-pass runs a first analysis pass over the sequence and derives target QPs /
+frame weights for the second pass (`two_pass`). CBR mode adds a leaky-bucket /
+VBV-style controller (`cbr`) around the feedback loop so short-term bitrate
+stays near the target; it is a model-based encoder-side controller, not a
+strict decoder-conformance VBV guarantee. Rate control runs sequentially and
+disables B-picture parallelism for determinism.
 
-## Threading (`mod.rs`)
+### Threading (`mod.rs`)
 
-Constant-QP all-intra frames are independent and encoded in parallel
-contiguous chunks (one `std::thread::scope`, all workers spawned before any
-join); NAL bytes are concatenated in input order, so the result is identical
-for every worker count. In an inter chunk anchors (IDR/P) run sequentially
-because each depends on the previous anchor; a run of B pictures between two
-already-coded anchors is split into at most `threads` contiguous chunks and
-encoded in parallel, then appended in coding order. P-only chains stay
-sequential, and ABR disables parallel encoding so feedback is deterministic. With `threads > 1` or ABR, `encode_frame`
-buffers frames (all of them for all-intra) and `finish` flushes; the default
-single-threaded constant-QP all-intra config keeps the immediate streaming
-path. Output is bit-identical for every thread count.
+- Tiles within a picture run on a scoped worker pool (`threads`).
+- Constant-QP all-intra frames are grouped into at most `threads` contiguous
+  chunks and encoded in parallel; output order is restored.
+- B pictures between already-coded anchors are split into contiguous chunks
+  and encoded in parallel when rate control is off; anchors/P chains stay
+  sequential.
+- Output bytes are deterministic for every worker count at a fixed tile grid;
+  with `threads > 1` or rate control `Encoder` buffers per GOP and flushes in
+  `finish`/chunks.
 
-## Tests and performance
+## Tests
 
 - `cargo test -p rusty_h265 --lib encoder --release`: bitwriter, CABAC engine,
-  residual round trips, header round trips through the decoder parsers, and
-  `picture::recon_tests` checking encoder reconstruction equals the decoded
-  picture for I/P/B sequences across 4:0:0/4:2:0/4:2:2/4:4:4 and 8/10/12-bit.
-- `cargo test -p rusty_h265 --test encoder --release`: end-to-end library and
-  CLI round trips (4:2:2, P/B with reordering and output order, threaded
-  bit-identity, streaming vs `encode_all`, ABR target tracking), plus ffmpeg
-  decode checks of 4:2:0, 4:2:2 and B-frame streams.
-- On an M3 Max, a 1280x720 30-frame `testsrc2` clip at QP 26 encodes all-intra
-  in ~8.8–9.0 s single-threaded (~0.29 s/frame), ~1.3 s with 8 threads in a
-  quiet run (6.8x; shared host load can inflate this); P-only (GOP 30) takes
-  ~15.9 s and 29% fewer bytes; B (GOP 30, 2 B) takes ~16.7 s single-threaded,
-  ~11.8 s on 8 threads (B pictures parallel) and 22% fewer bytes than
-  all-intra, at similar PSNR (~48.6 all-intra, ~49.1 P, ~49.0 B dB on that
-  synthetic clip).
+  residual round trips, header round trips through decoder parsers,
+  `mc_enc` interpolation, `rate_control` (ABR/two-pass/CBR), `filter_enc` SAO
+  selection/syntax, and `picture::recon_tests` checking encoder reconstruction
+  equals decoded output for I/P/B across formats/depths, tiles (including odd
+  sizes) and deblock/SAO settings.
+- `cargo test -p rusty_h265 --test encoder --release`: end-to-end library/CLI
+  round trips (4:2:2, P/B reordering, threading bit-identity, streaming vs
+  `encode_all`, ABR target tracking, CLI inter/bitrate flags, ffmpeg decode).
+- On an M3 Max, a 1280x720 30-frame `testsrc2` clip at QP 26 with the new
+  defaults: all-intra 1 thread 18.3 s / 1,029,438 B / 49.69 dB, 8 threads
+  2.69 s, 4x4 tiles + 8 threads 1.79 s; P-only 33.7 s / 773,743 B / 50.13 dB;
+  B(2) 41.5 s / 805,604 B / 50.08 dB (tiles 4 + 8 threads 5.17 s). Disabling
+  deblock/SAO restores the earlier ~9 s single-thread all-intra speed.

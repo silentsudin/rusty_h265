@@ -264,11 +264,11 @@ fn write_sps(h: &EncoderHeaders, w: &mut BitWriter) {
     w.write_ue(0); // max_transform_hierarchy_depth_intra
     w.write_bit(0); // scaling_list_enabled_flag
     w.write_bit(0); // amp_enabled_flag
-    w.write_bit(0); // sample_adaptive_offset_enabled_flag
+    w.write_bit(u32::from(h.sao)); // sample_adaptive_offset_enabled_flag
     w.write_bit(0); // pcm_enabled_flag
     w.write_ue(0); // num_short_term_ref_pic_sets
     w.write_bit(0); // long_term_ref_pics_present_flag
-    w.write_bit(0); // sps_temporal_mvp_enabled_flag
+    w.write_bit(u32::from(h.temporal_mvp)); // sps_temporal_mvp_enabled_flag
     w.write_bit(1); // strong_intra_smoothing_enabled_flag
     w.write_bit(1); // vui_parameters_present_flag
     write_vui(w, h);
@@ -283,9 +283,10 @@ fn sps_rbsp(h: &EncoderHeaders) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// PPS RBSP (§7.3.2.3): all optional tools off; deblocking control present and
-/// overridable, with the PPS default enabled so the slice can disable it.
-fn write_pps(w: &mut BitWriter) {
+/// PPS RBSP (§7.3.2.3): weighted prediction, tiles and deblocking flags as
+/// configured; everything else is off. Deblocking control is present and
+/// overridable, with the PPS default enabled so each slice chooses.
+fn write_pps(h: &EncoderHeaders, w: &mut BitWriter) {
     w.write_ue(0); // pps_pic_parameter_set_id
     w.write_ue(0); // pps_seq_parameter_set_id
     w.write_bit(0); // dependent_slice_segments_enabled_flag
@@ -293,8 +294,8 @@ fn write_pps(w: &mut BitWriter) {
     w.write_bits(3, 0); // num_extra_slice_header_bits
     w.write_bit(0); // sign_data_hiding_enabled_flag
     w.write_bit(0); // cabac_init_present_flag
-    w.write_ue(0); // num_ref_idx_l0_default_active_minus1
-    w.write_ue(0); // num_ref_idx_l1_default_active_minus1
+    w.write_ue(h.refs.saturating_sub(1).min(14)); // num_ref_idx_l0_default_active_minus1
+    w.write_ue(h.refs.saturating_sub(1).min(14)); // num_ref_idx_l1_default_active_minus1
     w.write_se(0); // init_qp_minus26: pps.init_qp = 26
     w.write_bit(0); // constrained_intra_pred_flag
     w.write_bit(0); // transform_skip_enabled_flag
@@ -302,15 +303,22 @@ fn write_pps(w: &mut BitWriter) {
     w.write_se(0); // pps_cb_qp_offset
     w.write_se(0); // pps_cr_qp_offset
     w.write_bit(0); // pps_slice_chroma_qp_offsets_present_flag
-    w.write_bit(0); // weighted_pred_flag
-    w.write_bit(0); // weighted_bipred_flag
+    w.write_bit(u32::from(h.weighted_pred)); // weighted_pred_flag
+    w.write_bit(u32::from(h.weighted_pred)); // weighted_bipred_flag
     w.write_bit(0); // transquant_bypass_enabled_flag
-    w.write_bit(0); // tiles_enabled_flag
+    let tiles = h.tiles > 1;
+    w.write_bit(u32::from(tiles)); // tiles_enabled_flag
     w.write_bit(0); // entropy_coding_sync_enabled_flag
-    w.write_bit(0); // pps_loop_filter_across_slices_enabled_flag
+    if tiles {
+        w.write_ue(h.tiles - 1); // num_tile_columns_minus1
+        w.write_ue(h.tiles - 1); // num_tile_rows_minus1
+        w.write_bit(1); // uniform_spacing_flag
+        w.write_bit(1); // loop_filter_across_tiles_enabled_flag
+    }
+    w.write_bit(1); // pps_loop_filter_across_slices_enabled_flag
     w.write_bit(1); // deblocking_filter_control_present_flag
     w.write_bit(1); // deblocking_filter_override_enabled_flag
-    w.write_bit(0); // pps_deblocking_filter_disabled_flag (slice overrides to 1)
+    w.write_bit(0); // pps_deblocking_filter_disabled_flag
     w.write_se(0); // pps_beta_offset_div2
     w.write_se(0); // pps_tc_offset_div2
     w.write_bit(0); // pps_scaling_list_data_present_flag
@@ -322,9 +330,9 @@ fn write_pps(w: &mut BitWriter) {
 }
 
 /// PPS RBSP bytes (before the NAL header and escaping).
-fn pps_rbsp() -> Vec<u8> {
+fn pps_rbsp(h: &EncoderHeaders) -> Vec<u8> {
     let mut w = BitWriter::new();
-    write_pps(&mut w);
+    write_pps(h, &mut w);
     w.into_bytes()
 }
 
@@ -342,44 +350,8 @@ pub(crate) fn sps_nal(h: &EncoderHeaders) -> Vec<u8> {
 
 /// PPS NAL unit for the encoder settings: 2-byte header (type 34, layer 0,
 /// temporal id 0) + escaped payload; no start code.
-pub(crate) fn pps_nal(_h: &EncoderHeaders) -> Vec<u8> {
-    nal_unit(34, &pps_rbsp())
-}
-
-/// IDR slice-segment header RBSP bytes, already `byte_alignment()`-ed so the
-/// CABAC payload starts at the next byte boundary. `picture.rs` appends the
-/// CABAC bytes after these and escapes the concatenation.
-///
-/// `poc` is accepted for the shared signature but not coded: an IDR picture
-/// has no `slice_pic_order_cnt_lsb` syntax (its POC is 0 by definition).
-///
-/// The slice is `IDR_W_RADL` (NAL type 19), first slice segment, `pps_id = 0`,
-/// `slice_type = I`, `no_output_of_prior_pics_flag = 0`. `slice_qp_delta =
-/// h.qp - 26` because the PPS codes `init_qp_minus26 = 0` (so `SliceQpY =
-/// 26 + delta = h.qp`). The PPS's deblocking override is used to signal
-/// `slice_deblocking_filter_disabled_flag = 1`; no loop-filter-across-slices
-/// flag follows because the PPS disables it.
-pub(crate) fn idr_slice_header(h: &EncoderHeaders, _poc: u32) -> Vec<u8> {
-    debug_assert!((0..=51).contains(&h.qp), "EncoderHeaders::qp must be in 0..=51");
-    let mut w = BitWriter::new();
-    w.write_bit(1); // first_slice_segment_in_pic_flag
-    w.write_bit(0); // no_output_of_prior_pics_flag (IRAP; keep prior output)
-    w.write_ue(0); // slice_pic_parameter_set_id
-                   // first_slice_segment_in_pic_flag = 1: no dependent_slice_segment_flag or
-                   // slice_segment_address.
-    w.write_ue(2); // slice_type = I
-                   // no pic_output_flag (PPS output_flag_present = 0), no colour_plane_id
-                   // (separate_colour_plane_flag = 0), no POC/RPS/long-term/temporal-MVP
-                   // syntax on an IDR picture, no SAO flags (SPS SAO disabled), and no
-                   // reference-list/merge/weight syntax on an I slice.
-    w.write_se(h.qp - 26); // slice_qp_delta
-                           // no slice chroma QP offsets (PPS), no cu_chroma_qp_offset (PPS ext off).
-    w.write_bit(1); // deblocking_filter_override_flag
-    w.write_bit(1); // slice_deblocking_filter_disabled_flag (no beta/tc offsets)
-                    // no loop_filter_across_slices_enabled_flag (PPS disables it), no entry
-                    // points (tiles/WPP off), no slice_segment_header_extension.
-    w.byte_alignment();
-    w.into_bytes()
+pub(crate) fn pps_nal(h: &EncoderHeaders) -> Vec<u8> {
+    nal_unit(34, &pps_rbsp(h))
 }
 
 /// Picture kind for slice-header syntax. I pictures are IDR; P and B are
@@ -391,50 +363,300 @@ pub(crate) enum SliceKind {
     B,
 }
 
-/// Non-IDR slice header for a P or B picture with the encoder's single
-/// reference per list: one negative short-term reference at `neg_delta`
-/// (used by current picture), and for B one positive reference at `pos_delta`.
-/// Both deltas are positive POC distances. The RPS is coded in the slice
-/// header (`num_short_term_ref_pic_sets = 0` in the SPS), L0 = [past],
-/// L1 = [future], one active reference in each list, no list modification,
-/// no weighted prediction, no temporal MVP, `max_num_merge_cand` = 5.
-pub(crate) fn inter_slice_header(h: &EncoderHeaders, kind: SliceKind, poc_lsb: u32, neg_delta: u32, pos_delta: u32) -> Vec<u8> {
-    debug_assert!(matches!(kind, SliceKind::P | SliceKind::B));
-    debug_assert!(neg_delta >= 1);
-    debug_assert!(kind == SliceKind::B || pos_delta == 0);
+/// Extra slice-header syntax supplied by the picture encoder.
+#[derive(Debug, Clone)]
+pub(crate) struct SliceHeaderParams<'a> {
+    pub kind: SliceKind,
+    /// GOP-local POC (only the low 8 bits are coded).
+    pub poc: i32,
+    /// `first_slice_segment_in_pic_flag`: false for the tile slices after the
+    /// first one in a multi-slice picture.
+    pub first_slice: bool,
+    /// `slice_segment_address` (raster CTB index) for non-first slices.
+    pub slice_segment_address: u32,
+    /// `PicSizeInCtbsY`, used for the `slice_segment_address` bit width.
+    pub pic_size_in_ctbs: u32,
+    /// Short-term RPS negative entries: `(successive POC delta, used_by_curr)`,
+    /// closest POC first (spec `delta_poc_s0` magnitudes). Unused entries keep
+    /// a reference picture marked in the decoder's DPB for later pictures.
+    pub rps_neg: &'a [(u32, bool)],
+    /// Short-term RPS positive entries: `(successive POC delta, used_by_curr)`,
+    /// closest POC first.
+    pub rps_pos: &'a [(u32, bool)],
+    pub active_l0: u8,
+    pub active_l1: u8,
+    /// Explicit weighted-prediction table; required when `weighted_pred` is
+    /// enabled in the PPS. `None` writes neutral weights.
+    pub weights: Option<&'a crate::slice::PredWeightTable>,
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u8,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    /// Entry-point offsets in escaped slice-data bytes (tile substreams).
+    pub entry_point_offsets: &'a [u32],
+}
+
+impl Default for SliceHeaderParams<'_> {
+    fn default() -> Self {
+        Self {
+            kind: SliceKind::I,
+            poc: 0,
+            first_slice: true,
+            slice_segment_address: 0,
+            pic_size_in_ctbs: 0,
+            rps_neg: &[],
+            rps_pos: &[],
+            active_l0: 0,
+            active_l1: 0,
+            weights: None,
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            sao_luma: false,
+            sao_chroma: false,
+            entry_point_offsets: &[],
+        }
+    }
+}
+
+/// Write the explicit weighted-prediction table (`pred_weight_table()`,
+/// §7.3.6.3) for the active reference counts.
+fn write_pred_weight_table(h: &EncoderHeaders, w: &mut BitWriter, kind: SliceKind, l0: usize, l1: usize, t: Option<&crate::slice::PredWeightTable>) {
+    let luma_denom = t.map_or(0, |t| t.luma_log2_weight_denom);
+    w.write_ue(luma_denom); // luma_log2_weight_denom (0..=7)
+    let chroma = h.chroma_format_idc != 0;
+    if chroma {
+        let cdenom = t.map_or(luma_denom, |t| t.chroma_log2_weight_denom);
+        w.write_se(cdenom as i32 - luma_denom as i32); // delta_chroma_log2_weight_denom
+    }
+    let lists = if kind == SliceKind::B { 2 } else { 1 };
+    let lshift = i32::from(h.bit_depth_luma) - 8;
+    let cshift = i32::from(h.bit_depth_chroma) - 8;
+    let half = 1i32 << 7; // high_precision_offsets_enabled_flag = 0
+    for list in 0..lists {
+        let n = if list == 0 { l0 } else { l1 };
+        let entries: &[crate::slice::WeightEntry] = match (t, list) {
+            (Some(t), 0) => &t.l0,
+            (Some(t), _) => &t.l1,
+            (None, _) => &[],
+        };
+        let lunit = 1i32 << luma_denom;
+        let cunit = 1i32 << if chroma { t.map_or(luma_denom, |t| t.chroma_log2_weight_denom) } else { 0 };
+        let luma_flag: Vec<bool> = (0..n).map(|i| entries.get(i).is_some_and(|e| e.luma_weight != lunit || e.luma_offset != 0)).collect();
+        let chroma_flag: Vec<bool> = (0..n).map(|i| entries.get(i).is_some_and(|e| e.chroma_weight != [cunit; 2] || e.chroma_offset != [0; 2])).collect();
+        for f in &luma_flag {
+            w.write_bit(u32::from(*f));
+        }
+        if chroma {
+            for f in &chroma_flag {
+                w.write_bit(u32::from(*f));
+            }
+        }
+        let cdenom = if chroma { t.map_or(luma_denom, |t| t.chroma_log2_weight_denom) } else { 0 };
+        for i in 0..n {
+            let e = entries.get(i).copied().unwrap_or(crate::slice::WeightEntry {
+                luma_weight: lunit,
+                luma_offset: 0,
+                chroma_weight: [cunit; 2],
+                chroma_offset: [0; 2],
+            });
+            if luma_flag[i] {
+                w.write_se(e.luma_weight - lunit);
+                w.write_se(e.luma_offset >> lshift);
+            }
+            if chroma_flag[i] {
+                for j in 0..2 {
+                    w.write_se(e.chroma_weight[j] - cunit);
+                    let v = e.chroma_offset[j] >> cshift;
+                    // Decoder: v = clamp(half + d_off - ((half * weight) >> denom), -half, half - 1)
+                    let d_off = v + ((half * e.chroma_weight[j]) >> cdenom) - half;
+                    w.write_se(d_off);
+                }
+            }
+        }
+    }
+}
+
+fn ceil_log2_u32(v: u32) -> u32 {
+    if v <= 1 {
+        0
+    } else {
+        32 - (v - 1).leading_zeros()
+    }
+}
+
+/// Slice-segment header RBSP bytes, already `byte_alignment()`-ed so the
+/// CABAC payload starts at the next byte boundary. `picture.rs` appends the
+/// CABAC bytes after these and escapes the concatenation.
+pub(crate) fn slice_header(h: &EncoderHeaders, p: &SliceHeaderParams<'_>) -> Vec<u8> {
+    debug_assert!((0..=51).contains(&h.qp), "EncoderHeaders::qp must be in 0..=51");
+    let kind = p.kind;
     let mut w = BitWriter::new();
-    w.write_bit(1); // first_slice_segment_in_pic_flag
+    w.write_bit(u32::from(p.first_slice)); // first_slice_segment_in_pic_flag
+    if kind == SliceKind::I {
+        w.write_bit(0); // no_output_of_prior_pics_flag
+    }
     w.write_ue(0); // slice_pic_parameter_set_id
+    if !p.first_slice {
+        let bits = ceil_log2_u32(p.pic_size_in_ctbs);
+        w.write_bits(bits, p.slice_segment_address);
+    }
     w.write_ue(match kind {
         SliceKind::B => 0,
         SliceKind::P => 1,
         SliceKind::I => 2,
     }); // slice_type: B=0, P=1, I=2
-    w.write_bits(8, poc_lsb & 0xff); // slice_pic_order_cnt_lsb (log2_max_poc_lsb = 8)
-    w.write_bit(0); // short_term_ref_pic_set_sps_flag = 0: RPS in the slice header
-    w.write_ue(1); // num_negative_pics
-    w.write_ue(u32::from(kind == SliceKind::B)); // num_positive_pics
-    w.write_ue(neg_delta - 1); // delta_poc_s0_minus1[0] => DeltaPocS0 = -neg_delta
-    w.write_bit(1); // used_by_curr_pic_s0_flag[0]
-    if kind == SliceKind::B {
-        w.write_ue(pos_delta - 1); // delta_poc_s1_minus1[0] => DeltaPocS1 = +pos_delta
-        w.write_bit(1); // used_by_curr_pic_s1_flag[0]
+    if kind != SliceKind::I {
+        w.write_bits(8, (p.poc & 0xff) as u32); // slice_pic_order_cnt_lsb
+        w.write_bit(0); // short_term_ref_pic_set_sps_flag = 0: RPS in slice header
+        w.write_ue(p.rps_neg.len() as u32);
+        w.write_ue(p.rps_pos.len() as u32);
+        for &(d, used) in p.rps_neg {
+            w.write_ue(d - 1); // delta_poc_s0_minus1
+            w.write_bit(u32::from(used)); // used_by_curr_pic_s0_flag
+        }
+        for &(d, used) in p.rps_pos {
+            w.write_ue(d - 1); // delta_poc_s1_minus1
+            w.write_bit(u32::from(used)); // used_by_curr_pic_s1_flag
+        }
+        if h.temporal_mvp {
+            w.write_bit(1); // slice_temporal_mvp_enabled_flag
+        }
     }
-    // long_term_ref_pics_present = 0, temporal_mvp_enabled = 0, SAO disabled:
-    // no long-term, temporal-MVP or SAO flags follow.
-    w.write_bit(0); // num_ref_idx_active_override_flag: PPS defaults (1 per list)
-    if kind == SliceKind::B {
-        w.write_bit(0); // mvd_l1_zero_flag: L1 MVD is coded
+    if h.sao {
+        w.write_bit(u32::from(p.sao_luma)); // slice_sao_luma_flag
+        if h.chroma_format_idc != 0 {
+            w.write_bit(u32::from(p.sao_chroma)); // slice_sao_chroma_flag
+        }
     }
-    // cabac_init_present = 0, temporal MVP = 0, weighted prediction = 0.
-    w.write_ue(0); // five_minus_max_num_merge_cand = 0 => 5 merge candidates
+    if kind != SliceKind::I {
+        let default_l0 = h.refs.clamp(1, 15) as u8;
+        let default_l1 = default_l0;
+        let override_active = p.active_l0 != default_l0 || (kind == SliceKind::B && p.active_l1 != default_l1);
+        w.write_bit(u32::from(override_active)); // num_ref_idx_active_override_flag
+        if override_active {
+            w.write_ue(u32::from(p.active_l0.max(1)) - 1);
+            if kind == SliceKind::B {
+                w.write_ue(u32::from(p.active_l1.max(1)) - 1);
+            }
+        }
+        if kind == SliceKind::B {
+            w.write_bit(0); // mvd_l1_zero_flag: L1 MVD is coded
+        }
+        if h.temporal_mvp {
+            if kind == SliceKind::B {
+                w.write_bit(u32::from(p.collocated_from_l0));
+            }
+            let n = if p.collocated_from_l0 { p.active_l0 } else { p.active_l1 };
+            if n > 1 {
+                w.write_ue(u32::from(p.collocated_ref_idx));
+            }
+        }
+        if h.weighted_pred && (kind == SliceKind::P || kind == SliceKind::B) {
+            write_pred_weight_table(h, &mut w, kind, usize::from(p.active_l0), usize::from(p.active_l1), p.weights);
+        }
+        w.write_ue(0); // five_minus_max_num_merge_cand = 0 => 5 candidates
+    }
     w.write_se(h.qp - 26); // slice_qp_delta
-                           // no chroma QP offsets, no cu_chroma_qp_offset, no deblocking override? PPS
-                           // enables override, so code it and disable deblocking as on IDR slices.
-    w.write_bit(1); // deblocking_filter_override_flag
-    w.write_bit(1); // slice_deblocking_filter_disabled_flag (no beta/tc offsets)
+    if h.loop_filter {
+        w.write_bit(1); // deblocking_filter_override_flag
+        w.write_bit(0); // slice_deblocking_filter_disabled_flag = 0 (enabled)
+        w.write_se(0); // slice_beta_offset_div2
+        w.write_se(0); // slice_tc_offset_div2
+    } else {
+        w.write_bit(1); // deblocking_filter_override_flag
+        w.write_bit(1); // slice_deblocking_filter_disabled_flag
+    }
+    if h.sao || h.loop_filter {
+        w.write_bit(1); // slice_loop_filter_across_slices_enabled_flag
+    }
+    if h.tiles > 1 {
+        // entry_point_offset_minus1[i] + 1 is the offset of substream i+1
+        // relative to the start of the previous substream (the decoder adds
+        // the offsets cumulatively from slice-data start). With one tile per
+        // slice there are no entry points: num_entry_point_offsets is 0.
+        if p.entry_point_offsets.is_empty() {
+            w.write_ue(0);
+            w.byte_alignment();
+            return w.into_bytes();
+        }
+        let deltas: Vec<u32> = {
+            let mut prev = 0u32;
+            p.entry_point_offsets
+                .iter()
+                .map(|&o| {
+                    let d = o.saturating_sub(prev).max(1);
+                    prev = o;
+                    d
+                })
+                .collect()
+        };
+        w.write_ue(deltas.len() as u32);
+        if !deltas.is_empty() {
+            let max = deltas.iter().map(|&o| o.saturating_sub(1)).max().unwrap_or(0);
+            let width = (32 - max.leading_zeros()).max(1);
+            w.write_ue(width - 1); // offset_len_minus1
+            for &d in &deltas {
+                w.write_bits(width, d.saturating_sub(1));
+            }
+        }
+    }
     w.byte_alignment();
     w.into_bytes()
+}
+
+/// Parse the encoder's own SPS into the decoder's `Sps` structure (used by
+/// the encoder-side loop filters, which share the decoder's filter code).
+#[cfg(test)]
+pub(crate) fn parsed_sps(h: &EncoderHeaders) -> crate::ps::Sps {
+    let nal = sps_nal(h);
+    let rbsp = crate::nal::unescape(&nal[2..]).data;
+    crate::ps::parse_sps(&rbsp).expect("encoder SPS must parse")
+}
+
+/// Parse the encoder's own PPS into the decoder's `Pps` structure.
+#[cfg(test)]
+pub(crate) fn parsed_pps(h: &EncoderHeaders) -> crate::ps::Pps {
+    let nal = pps_nal(h);
+    let rbsp = crate::nal::unescape(&nal[2..]).data;
+    crate::ps::parse_pps(&rbsp).expect("encoder PPS must parse")
+}
+
+/// IDR slice-segment header for a standalone IDR picture (no tiles, no SAO
+/// unless enabled in `h`).
+#[cfg(test)]
+pub(crate) fn idr_slice_header(h: &EncoderHeaders, poc: u32) -> Vec<u8> {
+    let sao = h.sao;
+    slice_header(
+        h,
+        &SliceHeaderParams {
+            kind: SliceKind::I,
+            poc: poc as i32,
+            sao_luma: sao,
+            sao_chroma: sao && h.chroma_format_idc != 0,
+            ..Default::default()
+        },
+    )
+}
+
+/// Compatibility wrapper for a single-reference P/B slice (tests).
+#[allow(clippy::type_complexity)]
+#[cfg(test)]
+pub(crate) fn inter_slice_header(h: &EncoderHeaders, kind: SliceKind, poc_lsb: u32, neg_delta: u32, pos_delta: u32) -> Vec<u8> {
+    let neg = [(neg_delta, true)];
+    let pos = [(pos_delta, true)];
+    let (rps_neg, rps_pos): (&[(u32, bool)], &[(u32, bool)]) = if kind == SliceKind::B { (&neg, &pos) } else { (&neg, &[]) };
+    slice_header(
+        h,
+        &SliceHeaderParams {
+            kind,
+            poc: poc_lsb as i32,
+            rps_neg,
+            rps_pos,
+            active_l0: 1,
+            active_l1: u8::from(kind == SliceKind::B),
+            ..Default::default()
+        },
+    )
 }
 
 /// 2-byte NAL header (layer 0, `temporal_id_plus1` = 1) for a slice kind:
@@ -469,6 +691,13 @@ mod tests {
             inter_coding: false,
             max_num_reorder_pics: 0,
             max_dec_pic_buffering_minus1: 1,
+            sao: false,
+            temporal_mvp: false,
+            weighted_pred: false,
+            loop_filter: false,
+            tiles: 1,
+            refs: 1,
+            threads: 1,
         }
     }
 
@@ -599,7 +828,7 @@ mod tests {
         // ---- PPS ----
         let pps_bytes = pps_nal(h);
         let pps_payload = split_nal(&pps_bytes, NalType::Pps);
-        assert_eq!(pps_payload, pps_rbsp(), "PPS NAL payload is the escaped RBSP");
+        assert_eq!(pps_payload, pps_rbsp(h), "PPS NAL payload is the escaped RBSP");
         let pps = parse_pps(&pps_payload).expect("PPS parses");
         assert_eq!(pps.id, 0);
         assert_eq!(pps.sps_id, 0);
@@ -629,7 +858,7 @@ mod tests {
         assert_eq!(pps.column_widths.len(), 0);
         assert_eq!(pps.row_heights.len(), 0);
         assert!(pps.loop_filter_across_tiles_enabled);
-        assert!(!pps.loop_filter_across_slices_enabled);
+        assert!(pps.loop_filter_across_slices_enabled);
         assert!(pps.deblocking_filter_control_present);
         assert!(pps.deblocking_filter_override_enabled);
         assert!(!pps.deblocking_filter_disabled, "PPS default enabled; the IDR slice overrides it off");
@@ -702,7 +931,7 @@ mod tests {
         assert!(sh.deblocking_filter_disabled, "slice disables the deblocking filter");
         assert_eq!(sh.beta_offset_div2, 0);
         assert_eq!(sh.tc_offset_div2, 0);
-        assert!(!sh.loop_filter_across_slices_enabled);
+        assert_eq!(sh.loop_filter_across_slices_enabled, pps.loop_filter_across_slices_enabled);
         assert_eq!(sh.entry_point_offsets.len(), 0);
         assert_eq!(sh.data_offset, slice_bytes.len(), "CABAC data starts at the next byte boundary");
         assert_eq!(sh.num_pic_total_curr, 0);
@@ -800,7 +1029,7 @@ mod tests {
         assert_eq!(&sps[..2], &[0x42, 0x01]); // type 33
         assert_eq!(&pps[..2], &[0x44, 0x01]); // type 34
                                               // NAL payloads are escaped and unescape to the RBSP exactly.
-        for (nal, rbsp) in [(&vps, vps_rbsp(&h)), (&sps, sps_rbsp(&h)), (&pps, pps_rbsp())] {
+        for (nal, rbsp) in [(&vps, vps_rbsp(&h)), (&sps, sps_rbsp(&h)), (&pps, pps_rbsp(&h))] {
             let payload = &nal[2..];
             assert!(
                 payload.windows(3).all(|w| !(w[0] == 0 && w[1] == 0 && w[2] <= 2)),
@@ -825,7 +1054,7 @@ mod tests {
         for b in [0u32, 1, 2, 4] {
             let h = mk(b);
             let sps = parse_sps(&sps_rbsp(&h)).unwrap();
-            let pps = parse_pps(&pps_rbsp()).unwrap();
+            let pps = parse_pps(&pps_rbsp(&h)).unwrap();
             assert!(sps.ordering[0].max_dec_pic_buffering_minus1 >= 1);
             assert_eq!(sps.ordering[0].max_num_reorder_pics, b);
             let lookup = |id: u8| -> Option<(&Sps, &Pps)> {
@@ -892,7 +1121,7 @@ mod tests {
             // Skip to the alignment bit: parse validates it via parse_slice_header.
             let nh = NalHeader::parse(&[0x26, 0x01]).unwrap();
             let sps = parse_sps(&sps_rbsp(&h)).unwrap();
-            let pps = parse_pps(&pps_rbsp()).unwrap();
+            let pps = parse_pps(&pps_rbsp(&h)).unwrap();
             let lookup = |id: u8| -> Option<(&Sps, &Pps)> {
                 if id == 0 {
                     Some((&sps, &pps))

@@ -592,11 +592,12 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             let new_tile = self.pps.tiles_enabled && self.first_in_tile(ts);
             let new_row = wpp && self.row_start(rs, ts);
             if new_tile || new_row {
-                if !self.cab.terminate() {
+                let raw_end = self.cab.finish_subset_end();
+                if !raw_end && !self.cab.terminate() {
                     return Err(Error::invalid("end_of_subset_one_bit is 0"));
                 }
                 self.substream_idx += 1;
-                let natural = self.cab.aligned_byte_pos();
+                let natural = if raw_end { self.cab.subset_end_aligned() } else { self.cab.aligned_byte_pos() };
                 let start = match self.substreams.get(self.substream_idx) {
                     Some(&s) => s,
                     None => natural,
@@ -732,7 +733,7 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                 if !(new_tile || new_row) {
                     return Err(Error::invalid("CTU run ends off a tile/WPP boundary"));
                 }
-                if !self.cab.terminate() {
+                if !self.cab.finish_subset_end() && !self.cab.terminate() {
                     return Err(Error::invalid("end_of_subset_one_bit is 0"));
                 }
                 return Ok(SegmentResult {
@@ -751,11 +752,12 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             let next_rs = self.tiles.ts_to_rs[ts] as usize;
             let new_row = wpp && self.row_start(next_rs, ts);
             if new_tile || new_row {
-                if !self.cab.terminate() {
+                let raw_end = self.cab.finish_subset_end();
+                if !raw_end && !self.cab.terminate() {
                     return Err(Error::invalid("end_of_subset_one_bit is 0"));
                 }
                 self.substream_idx += 1;
-                let natural = self.cab.aligned_byte_pos();
+                let natural = if raw_end { self.cab.subset_end_aligned() } else { self.cab.aligned_byte_pos() };
                 let start = match self.substreams.get(self.substream_idx) {
                     Some(&s) => s,
                     None => natural,

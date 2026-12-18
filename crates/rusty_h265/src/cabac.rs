@@ -383,6 +383,43 @@ impl<'a> Cabac<'a> {
         self.byte_pos
     }
 
+    /// Byte position of the next substream after a raw stop bit at
+    /// `consumed_bits()` (the stop bit itself occupies one bit, so a consumed
+    /// bit count that is byte-aligned needs one more byte).
+    pub fn subset_end_aligned(&self) -> usize {
+        let consumed = self.consumed_bits();
+        if consumed < 0 {
+            0
+        } else {
+            ((consumed + 1) as usize).div_ceil(8)
+        }
+    }
+
+    /// Validate and consume `end_of_subset_one_bit` after a terminate(0) bin:
+    /// the fixed bit at the decoder's consumed bit position must be 1 and the
+    /// remaining bits up to the byte boundary zero (§7.3.8.1 `byte_alignment`).
+    /// Returns false on any other pattern. The caller reinitialises the
+    /// arithmetic engine at `subset_end_aligned()` (or the next entry point).
+    pub fn finish_subset_end(&self) -> bool {
+        let consumed = self.byte_pos as i64 * 8 - self.cnt as i64;
+        if consumed < 0 {
+            return false;
+        }
+        let byte = (consumed / 8) as usize;
+        let Some(&b) = self.data.get(byte) else {
+            return false;
+        };
+        let bit = 7 - (consumed % 8) as u8;
+        if b & (1u8 << bit) == 0 {
+            return false;
+        }
+        // Zero alignment bits below the stop bit in the same byte.
+        if bit > 0 && b & ((1u8 << bit) - 1) != 0 {
+            return false;
+        }
+        true
+    }
+
     /// The last four bytes, one at a time, for the handful of refills that run
     /// off the end of the slice segment.
     ///
@@ -615,8 +652,13 @@ impl<'a> Cabac<'a> {
         k
     }
 
-    /// Terminate bin (§9.3.4.3.5). `true` = end of slice segment / substream / PCM.
+    /// Bits consumed from the slice data so far.
     #[inline(always)]
+    pub fn consumed_bits(&self) -> i64 {
+        self.byte_pos as i64 * 8 - self.cnt as i64
+    }
+
+    /// Terminate bin (§9.3.4.3.5). `true` = end of slice segment / substream / PCM.
     pub fn terminate(&mut self) -> bool {
         if accel::census::ALWAYS {
             accel::census::bump(&accel::census::CABAC_TERM_BINS, 1);
