@@ -4,11 +4,12 @@
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE)
 
-A pure-Rust **HEVC / H.265 video decoder** — no C, no FFI, no build scripts,
-zero dependencies, `#![forbid(unsafe_code)]`, Apache-2.0. Written from
-ITU-T H.265 with the JCT-VC HM reference decoder (BSD-3) as the transcribable
-source, and gated on the **JCT-VC HEVC_v1 conformance suite** (147 streams,
-published YUV md5 + the decoded-picture-hash SEI of every picture).
+A pure-Rust **HEVC / H.265 video codec** — a complete decoder plus an all-intra
+encoder — no C, no FFI, no build scripts, zero dependencies,
+`#![forbid(unsafe_code)]`, Apache-2.0. Written from ITU-T H.265 with the JCT-VC
+HM reference decoder (BSD-3) as the transcribable source, and gated on the
+**JCT-VC HEVC_v1 conformance suite** (147 streams, published YUV md5 + the
+decoded-picture-hash SEI of every picture).
 
 Scope: **Main, Main 10, Main Still Picture and the format range
 extensions** — 4:0:0, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bit — with
@@ -53,7 +54,41 @@ decoded-picture-hash SEI (MD5 / CRC / checksum) and counts mismatches in
 The `rusty_h265` binary is the conformance-harness front end:
 `rusty_h265 <in.bit> <out.yuv> [--verify-sei]` writes the cropped pictures as
 planar 4:2:0, or luma only for 4:0:0 (`u8`, or `u16` little-endian above 8
-bits), in output order.
+bits), in output order. Add `--threads N` (or `--threads auto`, or
+`RH265_THREADS=N`) for frame-level parallel decoding; the library equivalent is
+`Decoder::with_threads(n)`. Threaded output is bit-exact with the sequential
+decoder, and independent pictures (all-intra) scale near-linearly.
+
+## Encoding
+
+An all-intra HEVC encoder lives in `rusty_h265::encoder`:
+
+```rust
+use rusty_h265::encoder::{encode_all, EncoderConfig};
+
+let cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
+let hevc_annexb = encode_all(&cfg, &frames)?; // frames: raw planar YUV buffers
+```
+
+Every frame is an independent IDR (Annex-B VPS/SPS/PPS + IDR_W_RADL), coded
+with 32x32 CTUs, an adaptive 8/16/32 intra quadtree, all 35 luma / 5 chroma
+modes, DCT up to 32x32 and CABAC residual coding. Supported inputs are
+4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits (4:2:2 rejected). Non-multiple-of-8
+sizes are edge-padded and cropped through the SPS conformance window; 4:2:0
+requires even width/height. `Encoder` streams frames one at a time with
+`encode_frame` / `finish`; encoding is deterministic. From the shell:
+
+```sh
+cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 --qp 26
+# same encoder through the main binary:
+cargo run --release --bin rusty_h265 -- encode in.yuv out.hevc --width=640 --height=360 --qp=26
+```
+
+`--input-format` selects `yuv420p` (default), `yuv420p10le`, `yuv420p12le`,
+`yuv444p`, `yuv444p10le`, `yuv444p12le`, `gray`, `gray10le` or `gray12le`.
+Output has been validated with this crate's decoder and with ffmpeg. Inter
+(P/B) prediction, rate control and multi-threaded encoding are not implemented
+yet.
 
 ## Performance
 
@@ -95,6 +130,16 @@ agrees, against the 0.6 decoder on the same harness (11/11 pairs each, z = 3.32)
 - **Intra reference gathering** answers availability once per block and copies spans, not samples.
 - **Motion compensation** folds the uni/bi output stage into the last interpolation pass.
 - **Per-4x4 metadata** lives in one packed record, filled once per coding unit, instead of six maps.
+
+### Apple Silicon (aarch64)
+
+The aarch64 path has NEON kernels for the inverse transform and deblocking, a
+NEON motion-compensation path with fused output and tap folding, tightened
+CABAC/residual parsing and frame-level decode threading. On an Apple M3 Max the
+720p 300-frame x265 clip went from ~780 ms on the baseline tree to ~553–581 ms
+single-threaded (MD5 unchanged); with `--threads 4` it decodes in ~309–319 ms.
+All-intra 720p scales near-linearly: ~495 ms on one thread, ~68 ms on eight
+(~7.2x). P-only chains are serial and show no regression.
 
 ## A faster build for modern CPUs
 

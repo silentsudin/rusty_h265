@@ -4,13 +4,14 @@
 //! the DPB output/bumping process (§C.5.2).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::bits::BitReader;
 use crate::ctu::{Ablate, CtxStore, ScalingFactors, SliceDecoder, SliceInputs};
 use crate::error::{Error, Result};
 use crate::frame::{Frame, Picture};
 use crate::nal::{split_annex_b, unescape, NalHeader, NalType, Rbsp};
+use crate::parallel::{self, JobHandle, PictureWork, Pool, SliceWork};
 use crate::pic::PicState;
 use crate::ps::{parse_pps, parse_sps, parse_vps, Pps, Sps, TileLayout, Vps, PROFILE_HIGH_THROUGHPUT, PROFILE_MAIN, PROFILE_MAIN10, PROFILE_MAIN_STILL, PROFILE_REXT};
 use crate::sei::{self, PictureHash};
@@ -122,6 +123,98 @@ pub struct FilterScratch {
     pub sao: Vec<u16>,
 }
 
+/// A picture slot in the threaded decoder's DPB: either already decoded
+/// (an immutable `Arc<Picture>`) or still in a worker. Metadata — POC, marks,
+/// output flags, latency — is always available, so the DPB's ordering and
+/// bumping decisions run on the main thread exactly as in the sequential
+/// decoder, without waiting for pixels until a reference or output actually
+/// needs them.
+#[derive(Clone)]
+enum SlotPic {
+    Ready(Arc<Picture>),
+    /// Created at the picture boundary but not dispatched yet. The scheduler
+    /// decides later: run it inline when the main thread needs it as a
+    /// reference (zero hand-off for a P-only chain), submit it when a second
+    /// deferred picture arrives (so independent B pictures overlap), or let
+    /// `next_frame`/`flush` dispatch it.
+    Deferred(JobHandle),
+}
+
+/// The threaded decoder's view of one DPB entry. Mirrors [`DpbEntry`] plus
+/// the slot's pending/ready picture and the cropped output geometry (needed
+/// to build a `Frame` before a pending picture has finished).
+struct DpbSlot {
+    pic: SlotPic,
+    poc: i32,
+    mark: RefMark,
+    needed_for_output: bool,
+    pic_latency: u32,
+    pts: Option<i64>,
+    output_flag: bool,
+    /// Coded picture dimensions (uncropped) for the SPS-change check.
+    pic_w: usize,
+    pic_h: usize,
+    /// Cropped output dimensions, so a frame can be built before the picture
+    /// is realized.
+    out_w: usize,
+    out_h: usize,
+}
+
+/// One picture waiting in the output queue. May still be in flight; the
+/// picture is realized when `next_frame` hands it to the caller.
+struct OutputSlot {
+    pic: SlotPic,
+    poc: i32,
+    pts: Option<i64>,
+    width: usize,
+    height: usize,
+}
+
+/// State that exists only when [`Decoder::threads`] > 1.
+struct Threaded {
+    pool: Pool,
+    dpb: Vec<DpbSlot>,
+    output: VecDeque<OutputSlot>,
+    /// Slices of the picture currently being collected on the main thread.
+    slices: Vec<SliceWork>,
+    /// Per-4x4 maps returned by finished workers, ready for reuse.
+    state_free: Arc<Mutex<Vec<PicState>>>,
+    /// Weak handles to every job ever submitted but not yet flushed; weak so
+    /// finished pictures are not kept alive past their last real owner.
+    jobs: Vec<Weak<parallel::Job>>,
+    /// SEI hash results waiting to be merged into `Decoder::sei_results` in
+    /// submission order.
+    sei_pending: Vec<(u64, i32, bool)>,
+    /// Decode errors from workers, surfaced through `next_frame`/`take_error`.
+    errors: VecDeque<Error>,
+    /// Pending pictures that were dropped without ever being output or
+    /// referenced; kept only so `flush` can charge their SEI/error stats.
+    /// Bounded by non-output pictures that are purged while in flight.
+    detached: Vec<JobHandle>,
+    /// The most recently finished picture, kept undispatched until either
+    /// another picture is deferred behind it or it is needed. At most one.
+    deferred: Option<JobHandle>,
+    seq: u64,
+}
+
+impl Threaded {
+    fn new(threads: usize) -> Self {
+        Self {
+            pool: Pool::new(threads),
+            dpb: Vec::new(),
+            output: VecDeque::new(),
+            slices: Vec::new(),
+            state_free: Arc::new(Mutex::new(Vec::new())),
+            jobs: Vec::new(),
+            sei_pending: Vec::new(),
+            errors: VecDeque::new(),
+            detached: Vec::new(),
+            deferred: None,
+            seq: 0,
+        }
+    }
+}
+
 pub struct Decoder {
     vps: Vec<Option<Arc<Vps>>>,
     sps: Vec<Option<Arc<Sps>>>,
@@ -193,6 +286,21 @@ pub struct Decoder {
     pub max_luma_samples: u64,
     /// `RH265_TRACE=1`: one line per picture boundary on stderr.
     trace: bool,
+    /// Number of worker threads for frame-level parallel decoding.
+    ///
+    /// `1` (the default) is the original sequential pipeline, bit-for-bit
+    /// unchanged. Values above `1` enable frame-level threading: the main
+    /// thread owns parameter sets and the DPB, workers decode independent
+    /// pictures (a picture waits only for the reference pictures its RPS
+    /// names). The decoded output is byte-identical to `threads == 1` for
+    /// every stream; only error/callback timing differs (see `take_error`).
+    ///
+    /// This field is read when the first slice arrives. Set it via
+    /// [`Decoder::with_threads`] or directly before pushing any NAL. Each
+    /// `Decoder` owns its own pool, so prefer `threads == 1` for many
+    /// concurrent decoders over creating many multi-threaded decoders.
+    pub threads: usize,
+    threaded: Option<Box<Threaded>>,
 }
 
 impl Default for Decoder {
@@ -229,7 +337,20 @@ impl Decoder {
             headers_only: false,
             max_luma_samples: DEFAULT_MAX_LUMA_SAMPLES,
             trace: std::env::var_os("RH265_TRACE").is_some(),
+            threads: 1,
+            threaded: None,
         }
+    }
+
+    /// A decoder with `threads` frame-level decode workers.
+    ///
+    /// `threads == 1` is identical to [`Decoder::new`]; `threads > 1` enables
+    /// frame-level parallel decoding (see [`Decoder::threads`]). A value of `0`
+    /// is treated as `1`.
+    pub fn with_threads(threads: usize) -> Self {
+        let mut d = Self::new();
+        d.threads = threads.max(1);
+        d
     }
 
     /// Feeds an Annex-B chunk (any number of NAL units, e.g. one access unit).
@@ -318,6 +439,10 @@ impl Decoder {
 
     /// Ends the stream: finishes the picture in flight and outputs everything.
     pub fn flush(&mut self) {
+        if self.threads > 1 && self.threaded.is_some() {
+            self.flush_threaded();
+            return;
+        }
         self.finish_picture();
         self.flush_dpb_output();
         self.first_in_sequence = true;
@@ -325,7 +450,22 @@ impl Decoder {
 
     /// Next frame in output order, or [`Error::Again`].
     pub fn next_frame(&mut self) -> Result<Frame> {
+        if self.threads > 1 && self.threaded.is_some() {
+            return self.next_frame_threaded();
+        }
         self.output.pop_front().ok_or(Error::Again)
+    }
+
+    /// First decode error a worker reported while `threads > 1`, if any.
+    ///
+    /// Sequential decoding reports a bad slice synchronously from `push_nal`.
+    /// A threaded decoder cannot: the slice is decoded on a worker, possibly
+    /// after `push_nal` has already returned. Errors are still counted in
+    /// `stats.errors` when the picture is realized, and `next_frame` surfaces
+    /// a pending error once all ready output has been drained; this accessor
+    /// lets a caller that only drains frames inspect (and clear) one directly.
+    pub fn take_error(&mut self) -> Option<Error> {
+        self.threaded.as_mut().and_then(|t| t.errors.pop_front())
     }
 
     fn lookup(&self, pps_id: u8) -> Option<(&Sps, &Pps)> {
@@ -336,6 +476,9 @@ impl Decoder {
 
     #[allow(clippy::needless_pass_by_value)] // the slice owns its RBSP for the whole decode; callers never reuse it
     fn push_slice(&mut self, hdr: &NalHeader, rbsp: Rbsp) -> Result<()> {
+        if self.threads > 1 {
+            return self.push_slice_threaded(hdr, rbsp);
+        }
         let mut r = BitReader::new(&rbsp.data);
         // Peek first_slice_segment_in_pic_flag: a new picture ends the old one.
         let first = r.peek_bits(1) == 1;
@@ -404,37 +547,8 @@ impl Decoder {
         let slice_idx = cur.headers.len() as u16;
         cur.headers.push(sh.clone());
         let refs = cur.ref_lists.last().cloned().unwrap_or_default();
-        let poc = cur.poc;
-        // The slice decoder's `R` instantiation: any rule beyond version 1
-        // (4:2:2 / 4:4:4, or a range-extension tool the slice decoder reads).
-        let (sps, pps) = (&cur.sps, &cur.pps);
-        let range = sps.chroma_array_type >= 2
-            || sps.rext != crate::ps::SpsRangeExt::default()
-            || pps.cross_component_prediction_enabled
-            || pps.chroma_qp_offset_list_enabled
-            || pps.log2_sao_offset_scale_luma != 0
-            || pps.log2_sao_offset_scale_chroma != 0;
-        let inputs = SliceInputs {
-            sps: &cur.sps,
-            pps: &cur.pps,
-            sh: &sh,
-            tiles: &cur.tiles,
-            pic: &mut cur.pic,
-            st: &mut cur.state,
-            store: &mut cur.store,
-            rbsp: &rbsp,
-            scaling: cur.scaling.as_ref(),
-            refs: &refs,
-            poc,
-            ablate: self.ablate,
-            slice_addr_rs: cur.slice_addr_rs,
-            slice_idx,
-        };
-        let r = if range {
-            SliceDecoder::<true>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
-        } else {
-            SliceDecoder::<false>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
-        };
+        let slice_addr_rs = cur.slice_addr_rs;
+        let r = decode_slice_work(cur, &sh, &rbsp, &refs, self.ablate, slice_addr_rs, slice_idx);
         if let Err(e) = r {
             cur.errored = true;
             return Err(e);
@@ -622,7 +736,7 @@ impl Decoder {
                     None
                 }
             });
-            if std::env::var_os("RH265_POOL").is_some() {
+            if pool_diag() {
                 use std::sync::atomic::Ordering;
                 if recycled.is_some() {
                     POOL_HIT.fetch_add(1, Ordering::Relaxed)
@@ -646,7 +760,7 @@ impl Decoder {
         // Sequence-invariant tables: reuse unless the SPS or tiles changed.
         if !self.seq_tables.as_ref().is_some_and(|t| t.matches(&sps, &tiles)) {
             self.seq_tables = Some(crate::pic::SeqTables::build(&sps, &tiles));
-        } else if std::env::var_os("RH265_SEQCHECK").is_some() {
+        } else if seqcheck() {
             // Diagnostic: rebuild anyway and report any field the key missed.
             let fresh = crate::pic::SeqTables::build(&sps, &tiles);
             // Cannot fail: this branch is the cache HIT, so the tables exist.
@@ -753,7 +867,7 @@ impl Decoder {
     /// Take back every parked buffer nobody else is holding any more.
     fn sweep_parked(&mut self) {
         const KEEP: usize = 6;
-        let diag = std::env::var_os("RH265_POOL").is_some();
+        let diag = pool_diag();
         let mut i = 0;
         while i < self.pic_parked.len() {
             if self.pic_pool.len() >= KEEP {
@@ -827,44 +941,25 @@ impl Decoder {
     }
 
     fn finish_picture(&mut self) {
-        let Some(mut cur) = self.cur.take() else {
+        if self.threads > 1 && self.threaded.is_some() {
+            self.finish_picture_threaded();
+            return;
+        }
+        let Some(cur) = self.cur.take() else {
             return;
         };
         self.stats.pictures += 1;
-        Self::clear_uncovered(&mut cur);
-        if !self.headers_only {
-            crate::filters::apply_in_loop_filters(&mut cur, &mut self.filter_scratch);
-            // Compress the motion field to 16×16 for later TMVP (§8.5.3.2.9).
-            let st = &cur.state;
-            let w16 = st.width.div_ceil(16);
-            let h16 = st.height.div_ceil(16);
-            // Straight into the picture's own vector: a pooled picture still
-            // has this capacity from last time, so the per-picture
-            // `Vec::with_capacity` was an allocation the buffer already had.
-            cur.pic.motion16.clear();
-            cur.pic.motion16.reserve(w16 * h16);
-            for y in 0..h16 {
-                for x in 0..w16 {
-                    cur.pic.motion16.push(st.motion[st.idx4(x * 16, y * 16)]);
-                }
-            }
-            cur.pic.motion16_w = w16;
-        }
-        if self.verify_sei {
-            if let Some(h) = &cur.expected_hash {
-                self.stats.sei_checked += 1;
-                let bad = sei::mismatched_planes(h, &cur.pic);
-                self.sei_results.push((cur.poc, bad.is_empty()));
-                if !bad.is_empty() {
-                    self.stats.sei_mismatch += 1;
-                    if self.trace {
-                        eprintln!("  SEI hash mismatch poc={} planes={:?}", cur.poc, bad);
-                    }
-                }
-            }
-        }
+        let (poc, output_flag, pts) = (cur.poc, cur.output_flag, cur.pts);
         let ord = cur.sps.ordering[cur.sps.max_sub_layers_minus1 as usize];
-        if cur.output_flag {
+        let fin = finish_picture_work(cur, &mut self.filter_scratch, self.headers_only, self.verify_sei, self.trace);
+        if let Some(ok) = fin.sei {
+            self.stats.sei_checked += 1;
+            if !ok {
+                self.stats.sei_mismatch += 1;
+            }
+            self.sei_results.push((poc, ok));
+        }
+        if output_flag {
             for e in &mut self.dpb {
                 if e.needed_for_output {
                     e.pic_latency += 1;
@@ -872,13 +967,13 @@ impl Decoder {
             }
         }
         self.dpb.push(DpbEntry {
-            pic: Arc::new(cur.pic),
-            poc: cur.poc,
+            pic: Arc::new(fin.picture),
+            poc,
             mark: RefMark::ShortTerm,
-            needed_for_output: cur.output_flag,
+            needed_for_output: output_flag,
             pic_latency: 0,
-            pts: cur.pts,
-            output_flag: cur.output_flag,
+            pts,
+            output_flag,
         });
         loop {
             let n_out = self.dpb.iter().filter(|e| e.needed_for_output).count();
@@ -894,7 +989,7 @@ impl Decoder {
             }
         }
         // The maps are not shared with anything; keep them for the next picture.
-        self.state_pool = Some(cur.state);
+        self.state_pool = Some(fin.state);
     }
 
     /// C.5.2.4 bumping: output the smallest-POC picture waiting for output.
@@ -931,9 +1026,816 @@ impl Decoder {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Frame-level threaded pipeline (`threads > 1`)
+    // ------------------------------------------------------------------
+
+    fn ensure_threaded(&mut self) -> &mut Threaded {
+        let threads = self.threads.max(1);
+        self.threaded.get_or_insert_with(|| Box::new(Threaded::new(threads)))
+    }
+
+    /// Charge a finished job's SEI/error to the decoder stats exactly once,
+    /// and return its picture. Shared by every consumer: reference waits,
+    /// output realization and the flush sweep.
+    fn realize_handle(&mut self, h: &JobHandle) -> Arc<Picture> {
+        let r = h.wait();
+        if r.first {
+            if let Some(ok) = r.sei {
+                self.stats.sei_checked += 1;
+                if !ok {
+                    self.stats.sei_mismatch += 1;
+                }
+                if let Some(td) = self.threaded.as_mut() {
+                    td.sei_pending.push((h.seq(), h.poc(), ok));
+                }
+            }
+            if let Some(e) = &r.error {
+                self.stats.errors += 1;
+                if let Some(td) = self.threaded.as_mut() {
+                    td.errors.push_back(e.clone());
+                }
+            }
+        }
+        r.picture
+    }
+
+    /// Make DPB entry `i` ready, waiting for its worker if necessary.
+    fn materialize_dpb_index(&mut self, i: usize) -> Arc<Picture> {
+        let cur = self.threaded.as_ref().expect("threaded").dpb[i].pic.clone();
+        match cur {
+            SlotPic::Ready(p) => p,
+            SlotPic::Deferred(h) => {
+                let pic = self.realize_handle(&h);
+                self.threaded.as_mut().expect("threaded").dpb[i].pic = SlotPic::Ready(Arc::clone(&pic));
+                pic
+            }
+        }
+    }
+
+    /// Wait for the reference pictures this slice's RPS names — and only
+    /// those. An in-flight B picture that this slice does not reference is
+    /// left running; that is what lets independent pictures overlap.
+    fn materialize_refs_threaded(&mut self, sps: &Sps, sh: &SliceHeader, poc: i32) {
+        let max_poc_lsb = 1i32 << sps.log2_max_poc_lsb;
+        let (before, after, _foll, lt_curr, _lt_foll) = derive_rps(sps, sh, poc);
+        let mut idxs: Vec<usize> = Vec::new();
+        {
+            let td = self.threaded.as_ref().expect("threaded");
+            for p in before.iter().chain(after.iter()) {
+                if let Some(i) = td.dpb.iter().position(|e| e.mark == RefMark::ShortTerm && e.poc == *p) {
+                    idxs.push(i);
+                }
+            }
+            for (p, msb_present) in &lt_curr {
+                if let Some(i) = find_ref_slots(&td.dpb, *p, !*msb_present, max_poc_lsb) {
+                    idxs.push(i);
+                }
+            }
+        }
+        idxs.sort_unstable();
+        idxs.dedup();
+        for i in idxs {
+            if matches!(self.threaded.as_ref().expect("threaded").dpb[i].pic, SlotPic::Deferred(_)) {
+                self.materialize_dpb_index(i);
+            }
+        }
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // as `push_slice`: it owns its RBSP
+    fn push_slice_threaded(&mut self, hdr: &NalHeader, rbsp: Rbsp) -> Result<()> {
+        self.ensure_threaded();
+        let mut r = BitReader::new(&rbsp.data);
+        let first = r.peek_bits(1) == 1;
+        if first {
+            self.finish_picture();
+            self.skipping_picture = false;
+        } else if self.skipping_picture {
+            return Ok(());
+        }
+        let lookup = |id: u8| match &self.cur {
+            Some(c) if !first && id == c.pps.id => Some((&*c.sps, &*c.pps)),
+            _ => self.lookup(id),
+        };
+        let prev = self.cur.as_ref().and_then(|c| c.last_indep_header.as_ref());
+        let sh = parse_slice_header(&mut r, hdr, &lookup, prev)?;
+        if first {
+            self.start_picture_threaded(hdr, &sh)?;
+            if self.skipping_picture {
+                return Ok(());
+            }
+        } else if self.cur.is_none() {
+            return Err(Error::invalid("slice without a first slice segment"));
+        }
+        {
+            let cur = self.cur.as_ref().ok_or_else(|| Error::invalid("no current picture"))?;
+            if sh.pps_id != cur.pps.id {
+                return Err(Error::invalid("slice PPS differs within a picture"));
+            }
+        }
+        // Reference lists for this slice (§8.3.4). Resolve only the pictures
+        // this slice actually references, then build the lists against the
+        // now-ready DPB slots.
+        let (sps, poc) = {
+            let cur = self.cur.as_ref().expect("current picture");
+            (Arc::clone(&cur.sps), cur.poc)
+        };
+        let lists = if sh.slice_type.is_intra() {
+            RefLists::default()
+        } else {
+            self.materialize_refs_threaded(&sps, &sh, poc);
+            let td = self.threaded.as_ref().expect("threaded");
+            build_ref_lists_slots(&td.dpb, &sh, &sps, poc)?
+        };
+        let cur = self.cur.as_mut().expect("current picture");
+        cur.ref_lists.push(lists.clone());
+        if !sh.dependent_slice_segment {
+            cur.last_indep_header = Some(sh.clone());
+            cur.slice_addr_rs = sh.segment_address as i32;
+        }
+        cur.slice_segments += 1;
+        self.stats.slices += 1;
+        if self.trace {
+            eprintln!(
+                "  slice addr={} dep={} type={:?} qp={} sao={}{} dbk_off={} beta={} tc={} lf_slices={} entry={} tiles={} wpp={} dqp={} tqb={}",
+                sh.segment_address,
+                sh.dependent_slice_segment as u8,
+                sh.slice_type,
+                sh.slice_qp,
+                sh.sao_luma as u8,
+                sh.sao_chroma as u8,
+                sh.deblocking_filter_disabled as u8,
+                sh.beta_offset_div2,
+                sh.tc_offset_div2,
+                sh.loop_filter_across_slices_enabled as u8,
+                sh.entry_point_offsets.len(),
+                cur.pps.tiles_enabled as u8,
+                cur.pps.entropy_coding_sync_enabled as u8,
+                cur.pps.cu_qp_delta_enabled as u8,
+                cur.pps.transquant_bypass_enabled as u8
+            );
+        }
+        if self.headers_only {
+            return Ok(());
+        }
+        let slice_idx = cur.headers.len() as u16;
+        cur.headers.push(sh.clone());
+        let slice_addr_rs = cur.slice_addr_rs;
+        let work = SliceWork {
+            sh,
+            rbsp,
+            refs: lists,
+            slice_addr_rs,
+            slice_idx,
+        };
+        self.threaded.as_mut().expect("threaded").slices.push(work);
+        Ok(())
+    }
+
+    /// [`Decoder::start_picture`] for the threaded pipeline. The picture
+    /// bookkeeping is identical; the DPB lives in `Threaded` and its entries
+    /// may hold an in-flight job. Nothing here waits for pixels: reference
+    /// waits happen in `push_slice_threaded` when a slice's RPS names them.
+    fn start_picture_threaded(&mut self, hdr: &NalHeader, sh: &SliceHeader) -> Result<()> {
+        let pps = self.pps[sh.pps_id as usize].clone().ok_or_else(|| Error::invalid("PPS"))?;
+        let sps = self.sps[pps.sps_id as usize].clone().ok_or_else(|| Error::invalid("SPS"))?;
+        let nt = hdr.nal_type;
+
+        if nt.is_irap() {
+            self.no_rasl_output_flag = nt.is_idr() || nt.is_bla() || self.first_in_sequence;
+        }
+        if nt.is_rasl() && self.no_rasl_output_flag {
+            self.skipping_picture = true;
+            self.stats.skipped_rasl += 1;
+            return Ok(());
+        }
+        if !nt.is_irap() && self.first_in_sequence {
+            self.skipping_picture = true;
+            return Ok(());
+        }
+
+        check_scope(&sps, &pps)?;
+        if u64::from(sps.width) * u64::from(sps.height) > self.max_luma_samples {
+            return Err(Error::unsupported(format!("{}x{} picture exceeds max_luma_samples ({})", sps.width, sps.height, self.max_luma_samples)));
+        }
+        let sps_changed = self.active_sps_id != Some(sps.id)
+            || self
+                .threaded
+                .as_ref()
+                .expect("threaded")
+                .dpb
+                .iter()
+                .any(|e| e.pic_w != sps.width as usize || e.pic_h != sps.height as usize);
+        if nt.is_irap() && self.no_rasl_output_flag {
+            self.active_sps_id = Some(sps.id);
+        } else if self.active_sps_id != Some(sps.id) {
+            return Err(Error::invalid("SPS changed outside an IRAP"));
+        }
+        let tiles = Arc::new(TileLayout::new(&sps, &pps)?);
+
+        // POC (§8.3.1).
+        let max_poc_lsb = 1i32 << sps.log2_max_poc_lsb;
+        let poc_msb = if nt.is_irap() && self.no_rasl_output_flag {
+            0
+        } else {
+            let prev_lsb = self.prev_tid0_poc & (max_poc_lsb - 1);
+            let prev_msb = self.prev_tid0_poc - prev_lsb;
+            let lsb = sh.poc_lsb as i32;
+            if lsb < prev_lsb && prev_lsb - lsb >= max_poc_lsb / 2 {
+                prev_msb + max_poc_lsb
+            } else if lsb > prev_lsb && lsb - prev_lsb > max_poc_lsb / 2 {
+                prev_msb - max_poc_lsb
+            } else {
+                prev_msb
+            }
+        };
+        let poc = poc_msb + sh.poc_lsb as i32;
+        if hdr.temporal_id == 0 && !nt.is_rasl() && !nt.is_radl() && !nt.is_sub_layer_non_ref() {
+            self.prev_tid0_poc = poc;
+        }
+
+        // RPS marking (§8.3.2).
+        let (st_before, st_after, st_foll, lt_curr, lt_foll) = derive_rps(&sps, sh, poc);
+        {
+            let td = self.threaded.as_mut().expect("threaded");
+            if nt.is_idr() {
+                for e in &mut td.dpb {
+                    e.mark = RefMark::Unused;
+                }
+            } else {
+                let mut keep = vec![RefMark::Unused; td.dpb.len()];
+                for (p, msb_present) in lt_curr.iter().chain(lt_foll.iter()) {
+                    if let Some(i) = find_ref_slots(&td.dpb, *p, !*msb_present, max_poc_lsb) {
+                        keep[i] = RefMark::LongTerm;
+                    }
+                }
+                for p in st_before.iter().chain(st_after.iter()).chain(st_foll.iter()) {
+                    if let Some(i) = td.dpb.iter().position(|e| e.mark == RefMark::ShortTerm && e.poc == *p) {
+                        if keep[i] == RefMark::Unused {
+                            keep[i] = RefMark::ShortTerm;
+                        }
+                    }
+                }
+                for (e, k) in td.dpb.iter_mut().zip(keep) {
+                    e.mark = k;
+                }
+                let mut missing: Vec<(i32, bool)> = Vec::new();
+                for p in st_before.iter().chain(st_after.iter()) {
+                    if !td.dpb.iter().any(|e| e.mark == RefMark::ShortTerm && e.poc == *p) {
+                        missing.push((*p, false));
+                    }
+                }
+                for (p, msb_present) in &lt_curr {
+                    if find_ref_slots(&td.dpb, *p, !*msb_present, max_poc_lsb).is_none() {
+                        missing.push((*p, true));
+                    }
+                }
+                for (p, lt) in missing {
+                    let pic = generate_picture(&sps, p);
+                    td.dpb.push(DpbSlot {
+                        pic: SlotPic::Ready(Arc::new(pic)),
+                        poc: p,
+                        mark: if lt { RefMark::LongTerm } else { RefMark::ShortTerm },
+                        needed_for_output: false,
+                        pic_latency: 0,
+                        pts: None,
+                        output_flag: false,
+                        pic_w: sps.width as usize,
+                        pic_h: sps.height as usize,
+                        out_w: 0,
+                        out_h: 0,
+                    });
+                    self.stats.generated_refs += 1;
+                }
+            }
+        }
+
+        // C.5.2.2: output and removal before the current picture.
+        let highest_tid = sps.max_sub_layers_minus1 as usize;
+        let ord = sps.ordering[highest_tid];
+        if nt.is_irap() && self.no_rasl_output_flag && self.stats.pictures > 0 {
+            let _ = sps_changed;
+            let no_output_of_prior_pics = nt.is_cra() || sh.no_output_of_prior_pics;
+            if no_output_of_prior_pics {
+                let gone = std::mem::take(&mut self.threaded.as_mut().expect("threaded").dpb);
+                for e in gone {
+                    self.reclaim_slot(e);
+                }
+            } else {
+                self.flush_dpb_output_threaded();
+            }
+        } else {
+            self.purge_dpb_threaded();
+            loop {
+                let (n_out, latency_hit, full) = {
+                    let td = self.threaded.as_ref().expect("threaded");
+                    let n_out = td.dpb.iter().filter(|e| e.needed_for_output).count();
+                    let latency_hit = ord.max_latency_increase_plus1 != 0
+                        && td
+                            .dpb
+                            .iter()
+                            .any(|e| e.needed_for_output && e.pic_latency >= ord.max_num_reorder_pics + ord.max_latency_increase_plus1 - 1);
+                    let full = td.dpb.len() > ord.max_dec_pic_buffering_minus1 as usize;
+                    (n_out, latency_hit, full)
+                };
+                if n_out > ord.max_num_reorder_pics as usize || latency_hit || (full && n_out > 0) {
+                    self.bump_threaded();
+                } else {
+                    break;
+                }
+            }
+            // A full DPB with nothing left to output: drop unreferenced pictures.
+            if self.threaded.as_ref().expect("threaded").dpb.len() > ord.max_dec_pic_buffering_minus1 as usize {
+                self.purge_dpb_threaded();
+            }
+        }
+
+        let output_flag = if nt.is_rasl() && self.no_rasl_output_flag { false } else { sh.pic_output_flag };
+        if self.trace {
+            eprintln!(
+                "pic {:?} tid={} poc={} lsb={} out={} norasl={} noprior={} dpb={} refs={}",
+                nt,
+                hdr.temporal_id,
+                poc,
+                sh.poc_lsb,
+                output_flag,
+                self.no_rasl_output_flag,
+                sh.no_output_of_prior_pics,
+                self.threaded.as_ref().expect("threaded").dpb.len(),
+                st_before.len() + st_after.len() + lt_curr.len()
+            );
+        }
+        crate::prof_scope!(crate::prof::Stage::Dpb);
+        self.sweep_parked();
+        let mut pic = {
+            crate::prof_scope!(crate::prof::Stage::PicAlloc);
+            let (w, h) = (sps.width as usize, sps.height as usize);
+            #[allow(clippy::manual_filter)]
+            let recycled = self.pic_pool.pop().and_then(|mut p| {
+                if p.reuse(w, h, sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma) {
+                    Some(p)
+                } else {
+                    None
+                }
+            });
+            if pool_diag() {
+                use std::sync::atomic::Ordering;
+                if recycled.is_some() {
+                    POOL_HIT.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    POOL_MISS.fetch_add(1, Ordering::Relaxed)
+                };
+            }
+            match recycled {
+                Some(p) => p,
+                None => Picture::new(w, h, sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma),
+            }
+        };
+        let (ow, oh) = sps.output_size();
+        pic.crop = (
+            (sps.sub_width_c as u32 * sps.conf_win[0]) as usize,
+            (sps.sub_height_c as u32 * sps.conf_win[2]) as usize,
+            ow as usize,
+            oh as usize,
+        );
+        pic.poc = poc;
+        if !self.seq_tables.as_ref().is_some_and(|t| t.matches(&sps, &tiles)) {
+            self.seq_tables = Some(crate::pic::SeqTables::build(&sps, &tiles));
+        }
+        let tables = self.seq_tables.as_ref().expect("just built");
+        let state = {
+            let popped = self.threaded.as_ref().expect("threaded").state_free.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+            match popped {
+                Some(mut st) => {
+                    if st.reuse(&sps, tables) {
+                        st
+                    } else {
+                        PicState::with_tables(&sps, tables)
+                    }
+                }
+                None => PicState::with_tables(&sps, tables),
+            }
+        };
+        let scaling = if sps.scaling_list_enabled {
+            pps.scaling_list.as_ref().or(sps.scaling_list.as_ref()).map(ScalingFactors::new)
+        } else {
+            None
+        };
+        self.cur = Some(CurrentPicture {
+            pic,
+            poc,
+            sps,
+            pps,
+            tiles,
+            nal_type: nt,
+            temporal_id: hdr.temporal_id,
+            output_flag,
+            pts: self.pending_pts.take(),
+            last_indep_header: None,
+            ref_lists: Vec::new(),
+            slice_segments: 0,
+            num_refs: st_before.len() + st_after.len() + lt_curr.len(),
+            errored: false,
+            state,
+            store: CtxStore::default(),
+            headers: Vec::new(),
+            slice_addr_rs: sh.segment_address as i32,
+            expected_hash: self.pending_hash.take(),
+            scaling,
+        });
+        self.threaded.as_mut().expect("threaded").slices.clear();
+        self.first_in_sequence = false;
+        Ok(())
+    }
+
+    /// [`Decoder::finish_picture`] for the threaded pipeline: hand the
+    /// collected slices to a worker and do only the DPB half. Output/ref
+    /// decisions use slot metadata, so they never wait for pixels.
+    fn finish_picture_threaded(&mut self) {
+        let Some(cur) = self.cur.take() else {
+            return;
+        };
+        self.stats.pictures += 1;
+        let (poc, output_flag, pts) = (cur.poc, cur.output_flag, cur.pts);
+        let (pic_w, pic_h) = (cur.pic.width(), cur.pic.height());
+        let (_, _, out_w, out_h) = cur.pic.crop;
+        let ord = cur.sps.ordering[cur.sps.max_sub_layers_minus1 as usize];
+        let slices = std::mem::take(&mut self.threaded.as_mut().expect("threaded").slices);
+        let state_free = Arc::clone(&self.threaded.as_ref().expect("threaded").state_free);
+        let work = PictureWork {
+            cur,
+            slices,
+            headers_only: self.headers_only,
+            verify_sei: self.verify_sei,
+            trace: self.trace,
+            ablate: self.ablate,
+            state_free,
+        };
+        let old_deferred = {
+            let td = self.threaded.as_mut().expect("threaded");
+            let seq = td.seq;
+            td.seq += 1;
+            let job = JobHandle::new(work, seq, poc, &mut td.jobs);
+            if output_flag {
+                for e in &mut td.dpb {
+                    if e.needed_for_output {
+                        e.pic_latency += 1;
+                    }
+                }
+            }
+            td.dpb.push(DpbSlot {
+                pic: SlotPic::Deferred(job.clone()),
+                poc,
+                mark: RefMark::ShortTerm,
+                needed_for_output: output_flag,
+                pic_latency: 0,
+                pts,
+                output_flag,
+                pic_w,
+                pic_h,
+                out_w,
+                out_h,
+            });
+            // A second deferred picture means independent work exists: send
+            // the older one to the pool so both can overlap.
+            td.deferred.replace(job)
+        };
+        if let Some(old) = old_deferred {
+            let td = self.threaded.as_ref().expect("threaded");
+            old.submit(&td.pool);
+        }
+        loop {
+            let (n_out, latency_hit) = {
+                let td = self.threaded.as_ref().expect("threaded");
+                let n_out = td.dpb.iter().filter(|e| e.needed_for_output).count();
+                let latency_hit = ord.max_latency_increase_plus1 != 0
+                    && td
+                        .dpb
+                        .iter()
+                        .any(|e| e.needed_for_output && e.pic_latency >= ord.max_num_reorder_pics + ord.max_latency_increase_plus1 - 1);
+                (n_out, latency_hit)
+            };
+            if n_out > ord.max_num_reorder_pics as usize || latency_hit {
+                self.bump_threaded();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// [`Decoder::bump`] over the threaded DPB. Moves the slot's handle into
+    /// the output queue without waiting: `next_frame` realizes it.
+    fn bump_threaded(&mut self) {
+        let Some(i) = self
+            .threaded
+            .as_ref()
+            .expect("threaded")
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.needed_for_output)
+            .min_by_key(|(_, e)| e.poc)
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+        let gone = {
+            let td = self.threaded.as_mut().expect("threaded");
+            let e = &mut td.dpb[i];
+            e.needed_for_output = false;
+            if self.trace {
+                eprintln!("  output poc={}", e.poc);
+            }
+            let slot = OutputSlot {
+                pic: e.pic.clone(),
+                poc: e.poc,
+                pts: e.pts,
+                width: e.out_w,
+                height: e.out_h,
+            };
+            td.output.push_back(slot);
+            if e.mark == RefMark::Unused {
+                Some(td.dpb.remove(i))
+            } else {
+                None
+            }
+        };
+        if let Some(gone) = gone {
+            self.reclaim_slot(gone);
+        }
+    }
+
+    fn reclaim_slot(&mut self, slot: DpbSlot) {
+        const PARK: usize = 16;
+        match slot.pic {
+            SlotPic::Ready(pic) => {
+                if self.pic_parked.len() < PARK {
+                    self.pic_parked.push(pic);
+                }
+            }
+            SlotPic::Deferred(h) => {
+                // Never block here: `bump` may drop an unreferenced picture
+                // that is still in flight (the output queue holds its own
+                // handle, realized by `next_frame`). Only a picture that is
+                // never output needs to be kept for the flush sweep to charge
+                // its SEI/error stats; its pixels are dropped when the job ends.
+                if !slot.output_flag {
+                    if let Some(td) = self.threaded.as_mut() {
+                        td.detached.push(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn purge_dpb_threaded(&mut self) {
+        let mut w = 0;
+        {
+            let td = self.threaded.as_mut().expect("threaded");
+            for i in 0..td.dpb.len() {
+                if td.dpb[i].needed_for_output || td.dpb[i].mark != RefMark::Unused {
+                    td.dpb.swap(i, w);
+                    w += 1;
+                }
+            }
+        }
+        let mut gone = Vec::new();
+        {
+            let td = self.threaded.as_mut().expect("threaded");
+            while td.dpb.len() > w {
+                if let Some(e) = td.dpb.pop() {
+                    gone.push(e);
+                }
+            }
+        }
+        for e in gone {
+            self.reclaim_slot(e);
+        }
+    }
+
+    fn flush_dpb_output_threaded(&mut self) {
+        loop {
+            let any = self.threaded.as_ref().expect("threaded").dpb.iter().any(|e| e.needed_for_output);
+            if !any {
+                break;
+            }
+            self.bump_threaded();
+        }
+        let gone = std::mem::take(&mut self.threaded.as_mut().expect("threaded").dpb);
+        for e in gone {
+            self.reclaim_slot(e);
+        }
+    }
+
+    fn next_frame_threaded(&mut self) -> Result<Frame> {
+        // Do not block on a picture that is still decoding: `Again` means
+        // "feed more input", and a caller that drains after every NAL must
+        // keep the main thread free to submit the next frame. `flush` waits
+        // for every worker, so the end-of-stream drain is always immediate.
+        let (ready, to_submit) = {
+            let td = self.threaded.as_ref().expect("threaded");
+            let mut submit = None;
+            let ready = td.output.front().map(|o| match &o.pic {
+                SlotPic::Ready(_) => true,
+                SlotPic::Deferred(h) => {
+                    if h.is_done() {
+                        true
+                    } else {
+                        if !h.is_started() {
+                            submit = Some(h.clone());
+                        }
+                        false
+                    }
+                }
+            });
+            (ready, submit)
+        };
+        if let Some(h) = to_submit {
+            let td = self.threaded.as_ref().expect("threaded");
+            h.submit(&td.pool);
+        }
+        match ready {
+            None => {
+                if let Some(e) = self.take_error() {
+                    return Err(e);
+                }
+                return Err(Error::Again);
+            }
+            Some(false) => return Err(Error::Again),
+            Some(true) => {}
+        }
+        let slot = self.threaded.as_mut().expect("threaded").output.pop_front().expect("front exists");
+        let picture = match slot.pic {
+            SlotPic::Ready(p) => p,
+            SlotPic::Deferred(h) => self.realize_handle(&h),
+        };
+        Ok(Frame {
+            picture,
+            poc: slot.poc,
+            pts: slot.pts,
+            width: slot.width,
+            height: slot.height,
+        })
+    }
+
+    fn flush_threaded(&mut self) {
+        self.finish_picture_threaded();
+        self.flush_dpb_output_threaded();
+        // Dispatch the last deferred picture (if any) so it runs alongside the
+        // remaining workers rather than serially after them.
+        let deferred = self.threaded.as_mut().expect("threaded").deferred.take();
+        if let Some(h) = deferred {
+            if !h.is_done() && !h.is_started() {
+                let td = self.threaded.as_ref().expect("threaded");
+                h.submit(&td.pool);
+            }
+        }
+        // Wait for every worker so stats are final and no picture is still
+        // being written when the caller reads the output.
+        self.threaded.as_ref().expect("threaded").pool.wait_idle();
+        let jobs: Vec<Weak<parallel::Job>> = std::mem::take(&mut self.threaded.as_mut().expect("threaded").jobs);
+        for w in jobs {
+            if let Some(job) = w.upgrade() {
+                let h = JobHandle::from_arc(job);
+                let _ = self.realize_handle(&h);
+            }
+        }
+        let detached = std::mem::take(&mut self.threaded.as_mut().expect("threaded").detached);
+        for h in detached {
+            let _ = self.realize_handle(&h);
+        }
+        // Realize every output slot now so `next_frame` never blocks after a
+        // flush and every SEI/error is already charged.
+        loop {
+            let mut pending: Vec<(usize, JobHandle)> = Vec::new();
+            {
+                let td = self.threaded.as_ref().expect("threaded");
+                for (i, o) in td.output.iter().enumerate() {
+                    if let SlotPic::Deferred(h) = &o.pic {
+                        pending.push((i, h.clone()));
+                    }
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            for (i, h) in pending {
+                let pic = self.realize_handle(&h);
+                self.threaded.as_mut().expect("threaded").output[i].pic = SlotPic::Ready(pic);
+            }
+        }
+        let td = self.threaded.as_mut().expect("threaded");
+        td.sei_pending.sort_by_key(|x| x.0);
+        let pending = std::mem::take(&mut td.sei_pending);
+        for (_, poc, ok) in pending {
+            self.sei_results.push((poc, ok));
+        }
+        self.first_in_sequence = true;
+    }
+
     /// The DPB contents (for tests and the harness).
+    ///
+    /// This is the sequential decoder's DPB view. With `threads > 1` the DPB
+    /// lives in the threaded scheduler (entries may refer to in-flight
+    /// pictures) and this returns an empty slice; the decoded output and
+    /// `stats` are the supported surface in that mode.
     pub fn dpb(&self) -> &[DpbEntry] {
         &self.dpb
+    }
+}
+
+/// The picture-level work of `Decoder::finish_picture` that does not touch
+/// the DPB: uncovered-block clearing, the in-loop filters, the 16×16 motion
+/// field and the optional SEI hash check.
+///
+/// Shared by the sequential path and the worker threads so the two can never
+/// drift: the threaded decoder runs exactly this function on each worker and
+/// only the DPB bookkeeping stays on the main thread.
+pub(crate) struct FinishedWork {
+    pub picture: Picture,
+    /// The per-4x4 maps, handed back so the main thread can recycle them.
+    pub state: PicState,
+    /// `Some(hash_ok)` when `verify_sei` was set and the picture carried a hash.
+    pub sei: Option<bool>,
+}
+
+pub(crate) fn finish_picture_work(mut cur: CurrentPicture, scratch: &mut FilterScratch, headers_only: bool, verify_sei: bool, trace: bool) -> FinishedWork {
+    let poc = cur.poc;
+    Decoder::clear_uncovered(&mut cur);
+    if !headers_only {
+        crate::filters::apply_in_loop_filters(&mut cur, scratch);
+        // Compress the motion field to 16×16 for later TMVP (§8.5.3.2.9).
+        let st = &cur.state;
+        let w16 = st.width.div_ceil(16);
+        let h16 = st.height.div_ceil(16);
+        // Straight into the picture's own vector: a pooled picture still
+        // has this capacity from last time, so the per-picture
+        // `Vec::with_capacity` was an allocation the buffer already had.
+        cur.pic.motion16.clear();
+        cur.pic.motion16.reserve(w16 * h16);
+        for y in 0..h16 {
+            for x in 0..w16 {
+                cur.pic.motion16.push(st.motion[st.idx4(x * 16, y * 16)]);
+            }
+        }
+        cur.pic.motion16_w = w16;
+    }
+    let mut sei_result = None;
+    if verify_sei {
+        if let Some(h) = &cur.expected_hash {
+            let bad = sei::mismatched_planes(h, &cur.pic);
+            let ok = bad.is_empty();
+            if !ok && trace {
+                eprintln!("  SEI hash mismatch poc={poc} planes={bad:?}");
+            }
+            sei_result = Some(ok);
+        }
+    }
+    FinishedWork {
+        picture: cur.pic,
+        state: cur.state,
+        sei: sei_result,
+    }
+}
+
+/// Decode one slice segment into the current picture. Shared by the
+/// sequential `push_slice` and the worker threads (`parallel::run_picture`).
+///
+/// `slice_addr_rs` and `slice_idx` are captured by the caller after the
+/// header-state updates; the slice decoder's `R` instantiation is chosen
+/// here from the activated SPS/PPS, exactly as before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_slice_work(cur: &mut CurrentPicture, sh: &SliceHeader, rbsp: &Rbsp, refs: &RefLists, ablate: Ablate, slice_addr_rs: i32, slice_idx: u16) -> Result<()> {
+    let poc = cur.poc;
+    // The slice decoder's `R` instantiation: any rule beyond version 1
+    // (4:2:2 / 4:4:4, or a range-extension tool the slice decoder reads).
+    let (sps, pps) = (&cur.sps, &cur.pps);
+    let range = sps.chroma_array_type >= 2
+        || sps.rext != crate::ps::SpsRangeExt::default()
+        || pps.cross_component_prediction_enabled
+        || pps.chroma_qp_offset_list_enabled
+        || pps.log2_sao_offset_scale_luma != 0
+        || pps.log2_sao_offset_scale_chroma != 0;
+    let inputs = SliceInputs {
+        sps: &cur.sps,
+        pps: &cur.pps,
+        sh,
+        tiles: &cur.tiles,
+        pic: &mut cur.pic,
+        st: &mut cur.state,
+        store: &mut cur.store,
+        rbsp,
+        scaling: cur.scaling.as_ref(),
+        refs,
+        poc,
+        ablate,
+        slice_addr_rs,
+        slice_idx,
+    };
+    if range {
+        SliceDecoder::<true>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
+    } else {
+        SliceDecoder::<false>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
     }
 }
 
@@ -992,6 +1894,22 @@ fn check_scope(sps: &Sps, pps: &Pps) -> Result<()> {
         return Err(Error::unsupported("picture larger than level 6.2"));
     }
     Ok(())
+}
+
+/// Diagnostic environment switches, read once instead of per picture.
+/// `RH265_POOL` was queried in `start_picture`, `sweep_parked` and the
+/// threaded allocator; with several decoders or several worker threads a
+/// `getenv` per picture is both overhead and a shared lock.
+#[inline]
+fn pool_diag() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("RH265_POOL").is_some())
+}
+
+#[inline]
+fn seqcheck() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("RH265_SEQCHECK").is_some())
 }
 
 /// The first range-extension tool the stream switches on that this decoder
@@ -1089,6 +2007,107 @@ fn build_ref_lists(dpb: &[DpbEntry], sh: &SliceHeader, cur: &CurrentPicture) -> 
         find_ref(dpb, p, !msb, max_poc_lsb)
             .map(|i| RefPic {
                 pic: dpb[i].pic.clone(),
+                poc: dpb[i].poc,
+                is_long_term: true,
+            })
+            .ok_or_else(|| Error::invalid(format!("missing long-term reference POC {p}")))
+    };
+    let total = sh.num_pic_total_curr as usize;
+    if total == 0 {
+        return Err(Error::invalid("no reference pictures for a P/B slice"));
+    }
+    let mut temp0: Vec<RefPic> = Vec::new();
+    let n0 = (sh.num_ref_idx_l0_active as usize).max(total);
+    while temp0.len() < n0 {
+        for &p in &before {
+            if temp0.len() < n0 {
+                temp0.push(st(p)?);
+            }
+        }
+        for &p in &after {
+            if temp0.len() < n0 {
+                temp0.push(st(p)?);
+            }
+        }
+        for &p in &lt_curr {
+            if temp0.len() < n0 {
+                temp0.push(lt(p)?);
+            }
+        }
+    }
+    let pick = |temp: &[RefPic], modif: &Option<Vec<u32>>, n: usize| -> Result<Vec<RefPic>> {
+        (0..n)
+            .map(|i| {
+                let idx = match modif {
+                    Some(l) => l[i] as usize,
+                    None => i,
+                };
+                temp.get(idx).cloned().ok_or_else(|| Error::invalid("list_entry out of range"))
+            })
+            .collect()
+    };
+    let l0 = pick(&temp0, &sh.ref_pic_list_modification_l0, sh.num_ref_idx_l0_active as usize)?;
+    let mut l1 = Vec::new();
+    if sh.slice_type.is_b() {
+        let n1 = (sh.num_ref_idx_l1_active as usize).max(total);
+        let mut temp1: Vec<RefPic> = Vec::new();
+        while temp1.len() < n1 {
+            for &p in &after {
+                if temp1.len() < n1 {
+                    temp1.push(st(p)?);
+                }
+            }
+            for &p in &before {
+                if temp1.len() < n1 {
+                    temp1.push(st(p)?);
+                }
+            }
+            for &p in &lt_curr {
+                if temp1.len() < n1 {
+                    temp1.push(lt(p)?);
+                }
+            }
+        }
+        l1 = pick(&temp1, &sh.ref_pic_list_modification_l1, sh.num_ref_idx_l1_active as usize)?;
+    }
+    Ok(RefLists { l0, l1 })
+}
+
+impl DpbSlot {
+    /// The picture, for callers that have already materialized this slot.
+    fn ready_pic(&self) -> &Arc<Picture> {
+        match &self.pic {
+            SlotPic::Ready(p) => p,
+            SlotPic::Deferred(_) => panic!("reference picture used before its job was materialized"),
+        }
+    }
+}
+
+/// `find_ref` over the threaded DPB's slots.
+fn find_ref_slots(dpb: &[DpbSlot], poc: i32, lsb_only: bool, max_poc_lsb: i32) -> Option<usize> {
+    let m = max_poc_lsb - 1;
+    dpb.iter().position(|e| e.mark != RefMark::Unused && if lsb_only { e.poc & m == poc & m } else { e.poc == poc })
+}
+
+/// `build_ref_lists` over the threaded DPB. Every referenced slot must be
+/// `Ready`; `materialize_refs_threaded` is the caller that guarantees it.
+fn build_ref_lists_slots(dpb: &[DpbSlot], sh: &SliceHeader, sps: &Sps, poc: i32) -> Result<RefLists> {
+    let (before, after, _foll, lt_curr, _lt_foll) = derive_rps(sps, sh, poc);
+    let max_poc_lsb = 1i32 << sps.log2_max_poc_lsb;
+    let st = |p: i32| -> Result<RefPic> {
+        dpb.iter()
+            .find(|e| e.mark == RefMark::ShortTerm && e.poc == p)
+            .map(|e| RefPic {
+                pic: Arc::clone(e.ready_pic()),
+                poc: e.poc,
+                is_long_term: false,
+            })
+            .ok_or_else(|| Error::invalid(format!("missing short-term reference POC {p}")))
+    };
+    let lt = |(p, msb): (i32, bool)| -> Result<RefPic> {
+        find_ref_slots(dpb, p, !msb, max_poc_lsb)
+            .map(|i| RefPic {
+                pic: Arc::clone(dpb[i].ready_pic()),
                 poc: dpb[i].poc,
                 is_long_term: true,
             })

@@ -16,8 +16,15 @@ static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
 use std::io::Write;
 
+#[allow(dead_code)]
+#[path = "shared/enc_cli.rs"]
+mod enc_cli;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if enc_cli::maybe_encode(&args, "rusty_h265") {
+        return;
+    }
     // The two positional arguments are whatever is left after the flags, at
     // whichever position they land.
     //
@@ -34,8 +41,8 @@ fn main() {
             skip_next = false;
             continue;
         }
-        if a == "--isa" {
-            skip_next = true; // `--isa <level>` takes a value
+        if a == "--isa" || a == "--threads" {
+            skip_next = true; // `--isa <level>` / `--threads <n>` take a value
             continue;
         }
         if a.starts_with("--") {
@@ -44,7 +51,7 @@ fn main() {
         positional.push(a);
     }
     if positional.len() < 2 {
-        eprintln!("usage: rusty_h265 <in.bit> <out.yuv> [--headers-only] [--pipe] [--isa avx2|sse41|baseline]");
+        eprintln!("usage: rusty_h265 <in.bit> <out.yuv> [--headers-only] [--pipe] [--verify-sei] [--isa avx2|sse41|baseline] [--threads N|auto]");
         std::process::exit(2);
     }
     let (in_path, out_path) = (positional[0].clone(), positional[1].clone());
@@ -75,6 +82,44 @@ fn main() {
         }
     }
     let verify_sei = args.iter().any(|a| a == "--verify-sei");
+    // Frame-level worker count. The library defaults to 1 (sequential, the
+    // conformance path); the CLI defaults to the machine's cores capped at 8,
+    // because its job is playback/throughput and every stream decode is
+    // byte-identical either way. `--threads 1` restores single-threaded
+    // decode; `RH265_THREADS` overrides the default and `--threads` wins over
+    // both. A value of 0 is treated as 1.
+    let mut threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(8);
+    if let Ok(v) = std::env::var("RH265_THREADS") {
+        match v.trim().parse::<usize>() {
+            Ok(n) => threads = n.max(1),
+            Err(_) => {
+                eprintln!("RH265_THREADS: expected a positive integer, got {v:?}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut threads_arg: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--threads" {
+            threads_arg = it.next().cloned();
+        } else if let Some(v) = a.strip_prefix("--threads=") {
+            threads_arg = Some(v.to_string());
+        }
+    }
+    if let Some(v) = threads_arg {
+        if v == "auto" {
+            threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(8);
+        } else {
+            match v.parse::<usize>() {
+                Ok(n) => threads = n.max(1),
+                Err(_) => {
+                    eprintln!("--threads: expected a positive integer or auto, got {v:?}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     // `-` as the output path writes nothing: the decode-only arm, so a
     // measurement is not dominated by the YUV write (codec-measurement §4).
     // `-` discards, so nothing needs serialising; `--pipe` and a real path do.
@@ -96,7 +141,7 @@ fn main() {
         rusty_h265::prof::enable();
     }
     let t0 = std::time::Instant::now();
-    let mut dec = rusty_h265::Decoder::new();
+    let mut dec = rusty_h265::Decoder::with_threads(threads);
     dec.headers_only = headers_only;
     dec.verify_sei = verify_sei;
     let mut first_err: Option<String> = None;
@@ -105,16 +150,19 @@ fn main() {
             dec.stats.errors += 1;
             first_err.get_or_insert_with(|| e.to_string());
         }
-        drain(&mut dec, &mut out, serialize);
+        drain(&mut dec, &mut out, serialize, &mut first_err);
     }
     dec.flush();
-    let (w, h, bd) = drain(&mut dec, &mut out, serialize);
+    let (w, h, bd) = drain(&mut dec, &mut out, serialize, &mut first_err);
+    if let Some(e) = dec.take_error() {
+        first_err.get_or_insert_with(|| e.to_string());
+    }
     out.flush().expect("flush output");
     let ms = t0.elapsed().as_millis();
     let s = dec.stats;
     let first_sei = dec.sei_results.first().map_or("none", |r| if r.1 { "ok" } else { "bad" });
     let line = format!(
-        "frames={} errors={} decode_ms={} width={} height={} bit_depth={} pictures={} slices={} skipped_rasl={} generated_refs={} sei_checked={} sei_mismatch={} first_sei={} alloc={} isa={}",
+        "frames={} errors={} decode_ms={} width={} height={} bit_depth={} pictures={} slices={} skipped_rasl={} generated_refs={} sei_checked={} sei_mismatch={} first_sei={} alloc={} isa={} threads={}",
         FRAMES.with(std::cell::Cell::get),
         s.errors,
         ms,
@@ -135,6 +183,7 @@ fn main() {
         // did not prevent that; a field it can assert on does.
         if cfg!(feature = "bench-alloc") { "rusty" } else { "system" },
         rusty_h265::accel::describe().rsplit(": ").next().unwrap_or("?"),
+        threads,
     );
     // Under `--pipe` stdout carries the frame bytes, so the stats go to stderr.
     if pipe {
@@ -221,17 +270,27 @@ thread_local! {
 /// the path every published timing measures. `ffmpeg -f null -` does not do it
 /// either, so leaving it in was measuring us doing strictly more work than the
 /// arm we compare against (codec-measurement §4).
-fn drain(dec: &mut rusty_h265::Decoder, out: &mut impl Write, serialize: bool) -> (usize, usize, u8) {
+fn drain(dec: &mut rusty_h265::Decoder, out: &mut impl Write, serialize: bool, first_err: &mut Option<String>) -> (usize, usize, u8) {
     let mut geom = (0, 0, 0);
     let mut buf = Vec::new();
-    while let Ok(frame) = dec.next_frame() {
-        if serialize {
-            buf.clear();
-            frame.write_yuv(&mut buf);
-            out.write_all(&buf).expect("write output");
+    loop {
+        match dec.next_frame() {
+            Ok(frame) => {
+                if serialize {
+                    buf.clear();
+                    frame.write_yuv(&mut buf);
+                    out.write_all(&buf).expect("write output");
+                }
+                geom = (frame.width, frame.height, frame.bit_depth());
+                FRAMES.with(|f| f.set(f.get() + 1));
+            }
+            Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => break,
+            Err(e) => {
+                // A worker's deferred decode error: already counted in
+                // `stats.errors` when the picture was realized.
+                first_err.get_or_insert_with(|| e.to_string());
+            }
         }
-        geom = (frame.width, frame.height, frame.bit_depth());
-        FRAMES.with(|f| f.set(f.get() + 1));
     }
     geom
 }

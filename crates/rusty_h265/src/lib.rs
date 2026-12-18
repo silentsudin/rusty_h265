@@ -34,6 +34,7 @@ pub mod bits;
 pub mod cabac;
 pub mod ctu;
 pub mod decoder;
+pub mod encoder;
 pub mod filters;
 pub mod frame;
 pub mod intra;
@@ -41,6 +42,7 @@ pub mod itx;
 mod mcscratch;
 pub mod md5;
 pub mod nal;
+mod parallel;
 pub mod pic;
 #[cfg(feature = "prof")]
 pub mod prof;

@@ -107,18 +107,18 @@ pub fn run(data: &[u8]) {
         7 => {
             let (s_in, tstep, k0, kstep, nz, len) = (c.geo(), c.geo(), c.geo(), c.geo(), c.geo(), c.small(40));
             let tab = vec![3i16; c.len()];
-            let src = bi32.clone();
+            let src = bi32;
             quiet(|| itx::accum(&mut ai32, &src, s_in, &tab, tstep, k0, kstep, nz, len));
         }
         8 => {
             let (n, sh) = (c.geo(), c.small(40) as u32);
-            let src = bi32.clone();
+            let src = bi32;
             quiet(|| itx::shift_clip::<true>(&mut ai32, &src, n, sh, -max, max));
         }
         9 => {
             let (s_in, tstep, nz, n) = (c.geo(), c.geo(), c.geo(), c.small(40));
             let tab = vec![3i16; c.len()];
-            let src = bi32.clone();
+            let src = bi32;
             quiet(|| itx::accum_butterfly(&mut ai32, &src, s_in, &tab, tstep, nz, n));
         }
         10 => {
@@ -170,7 +170,7 @@ pub fn run(data: &[u8]) {
         21 => {
             let (s, x0, y0, w, h, sh, pos) = (c.geo(), c.geo(), c.geo(), c.small(80), c.small(80), c.small(16) as u32, c.u8());
             let mut band = [0i16; 32];
-            for v in band.iter_mut() {
+            for v in &mut band {
                 *v = i16::from(c.u8() as i8);
             }
             quiet(|| sao::sao_band(&mut a16, &b16, s, x0, y0, w, h, sh, pos, &band, max));
@@ -187,7 +187,7 @@ pub fn run(data: &[u8]) {
             let ps = c.geo();
             let mode = c.u8() % 3;
             let chroma = c.u8() & 1 != 0;
-            let other = bi16.clone();
+            let other = bi16;
             quiet(|| {
                 let out = match mode {
                     0 => mc::Out::Pred,

@@ -6,9 +6,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
-description = "Pure-Rust HEVC / H.265 video decoder, no C/FFI, written from the ITU-T H.265 spec and gated on the JCT-VC conformance suite."
+description = "Pure-Rust HEVC / H.265 video decoder and all-intra encoder, no C/FFI, written from the ITU-T H.265 spec and gated on the JCT-VC conformance suite."
 readme = "README.md"
-keywords = ["hevc", "h265", "video", "codec", "decoder"]
+keywords = ["hevc", "h265", "video", "decoder", "encoder"]
 categories = ["multimedia::video", "multimedia::encoding"]
 rust-version.workspace = true
 

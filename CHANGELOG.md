@@ -4,6 +4,59 @@ All notable changes to `rusty_h265` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pure-Rust HEVC all-intra encoder.** `rusty_h265::encoder` exposes
+  `encode_all(&EncoderConfig, &[Vec<u8>]) -> Result<Vec<u8>>`, plus the
+  streaming `Encoder::{new, encode_frame, finish}` and
+  `EncoderConfig::validate`/`frame_bytes_len`. Every picture is an independent
+  IDR (Annex-B: VPS, SPS with timing, PPS, IDR_W_RADL), 32x32 CTUs with an
+  activity-adaptive 8/16/32 CU quadtree (with the 8x8 minimum-CU part-mode and
+  full 35 luma / 5 chroma intra mode search), forward DCT + uniform
+  reconstruction, CABAC residual coding and reconstruction through the
+  decoder's own prediction, dequantisation and inverse-transform kernels.
+  Supports 4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits; 4:2:2 is rejected.
+  Sizes not divisible by 8 are edge-padded and cropped with the SPS
+  conformance window (4:2:0 requires even width/height, 4:4:4/4:0:0 accept odd
+  sizes). Deterministic; verified bit-for-bit between this decoder and ffmpeg.
+- **Encoder CLI.** `rusty_h265 encode <in.yuv> <out.hevc> --width W --height H
+  [--qp Q] [--fps N[/D]] [--input-format F]` (also `--encode`/`-e`), and the
+  `rusty_h265_enc` binary alias. Raw input formats: `yuv420p`,
+  `yuv420p10le`, `yuv420p12le`, `yuv444p`, `yuv444p10le`, `yuv444p12le`,
+  `gray`, `gray10le`, `gray12le`.
+- **Frame-level threaded decoder.** `Decoder::with_threads(n)` / `threads`
+  field, CLI `--threads N|auto`, environment `RH265_THREADS`. A fixed worker
+  pool decodes pictures in parallel subject to reference dependencies; an
+  older deferred picture is submitted when a second deferred picture appears,
+  and a picture that is immediately needed as a reference runs inline without
+  a hand-off. Worker panics are caught and reported as errors. Threaded output
+  is bit-exact with sequential across all fixtures, tiles, multi-slice and
+  corrupted streams.
+- **aarch64 NEON kernels** for the inverse transform (4/8/16/32 DCT and 4x4
+  DST, scalar fallback kept as the differential oracle and `RH265_SCALAR_ITX`
+  path) and deblocking (luma and chroma edges); motion compensation NEON
+  fused-output, symmetric-tap fold and zero-end-tap elision; all bit-exact
+  against their scalar twins.
+- New fixtures and tests: multi-slice and tiled x265 streams plus
+  `tests/threading.rs` (bit-exactness across 1/2/3/4/8/16 threads, streaming,
+  error handling, CLI flag) and `tests/encoder.rs` (all supported formats,
+  odd/non-multiple-of-8 sizes, high bit depth, QP rate/distortion, CLI and
+  ffmpeg validation).
+
+### Changed
+
+- **CABAC / syntax parsing tightened** on the hot path: branchless
+  significant-coefficient append in residual parsing, early exit in deblocking
+  edge bookkeeping, a single availability/index derivation for merge/AMVP
+  candidates, and `OnceLock` caching of per-run environment flags (`RH265_NO_LF`,
+  `RH265_NO_SAO`, `RH265_SAOBYTES`, `RH265_DBG_CU`, `RH265_DBG_SUB`,
+  `RH265_CABAC_TRACE`). Whole-clip 720p single-thread time improved ~5% with
+  output MD5 unchanged.
+- README and encoder design notes updated for the encoder, multithreading and
+  Apple Silicon performance.
+
 ## [0.6.1] - 2026-10-16
 
 Debug builds only; release output is unchanged (still **147/147** JCT-VC

@@ -11,11 +11,14 @@ FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com
 [![Remade With Rust](https://img.shields.io/badge/Remade%20With-Rust-000?logo=rust&logoColor=fff)](https://github.com/remade-with-rust)
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 
-> **rusty_h265** is a ground-up, pure-**Rust** HEVC / H.265 **decoder**: a
-> `#![forbid(unsafe_code)]` decoder core, permissively licensed, with no C and no
-> FFI. It was written from the ITU-T H.265 specification, not ported from
-> libde265 or ffmpeg, and it decodes **all 147 streams of the JCT-VC `HEVC_v1`
-> conformance suite byte-for-byte identical** to the reference.
+> **rusty_h265** is a ground-up, pure-**Rust** HEVC / H.265 **codec**: a
+> `#![forbid(unsafe_code)]` decoder core **and an all-intra encoder**,
+> permissively licensed, with no C and no FFI. It was written from the ITU-T
+> H.265 specification, not ported from libde265 or ffmpeg, and it decodes **all
+> 147 streams of the JCT-VC `HEVC_v1` conformance suite byte-for-byte identical**
+> to the reference. The encoder is a native Rust HEVC all-intra encoder
+> (4:0:0 / 4:2:0 / 4:4:4 at 8, 10 and 12 bits) that produces standard Annex-B
+> streams any HEVC decoder accepts.
 
 Part of **[Remade With Rust](https://github.com/Remade-With-Rust)** by
 **[Mata Network](https://www.mata.network/)** -- the HEVC decoder inside
@@ -193,6 +196,20 @@ BMI1/2 + FMA -- Haswell (2013) and later, Excavator (2015) and later -- and will
 the default one. `-C target-cpu=native` is faster still on a newer machine, and
 is not distributable.</sub>
 
+### Apple Silicon and frame-level parallelism
+
+The aarch64 path now has hand-written NEON kernels for the inverse transform and
+deblocking (every one paired with its scalar twin and differential-tested), the
+motion-compensation NEON path gained fused-output, symmetric-tap and zero-tap
+elision, and the CABAC residual parser had its hot loops tightened. On this
+machine the x265-encoded 720p clip moved from about 780 ms on the baseline tree
+to **~553–581 ms single-threaded**, before any threading, with output unchanged
+(MD5 identical). Frame-level threading then takes the same clip to **~309 ms on
+4 threads**, while all-intra content scales near-linearly (**~68 ms on 8
+threads**, about 7.2x); see [Multithreading](#multithreading). P-only chains are
+serial by construction and stay at their single-thread speed rather than
+regressing.
+
 ## What is this?
 
 A complete HEVC **decoder**, written from the specification:
@@ -220,6 +237,17 @@ A complete HEVC **decoder**, written from the specification:
   `cabac_bypass_alignment_enabled_flag`, which FFmpeg does not implement
   either), `separate_colour_plane_flag`, SHVC, 3D-HEVC, and screen-content
   coding.
+
+On the encoding side (all-intra only; see [Encoding](#encoding)):
+
+- **Formats:** 4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits (4:2:2 rejected).
+- **Tools:** 32x32 CTUs with an activity-adaptive 8/16/32 quadtree, 2Nx2N intra
+  prediction with all 35 luma modes and 5 chroma choices including DM, DCT
+  transform up to 32x32, uniform-reconstruction quantisation, CABAC residual
+  coding, SPS conformance window for non-multiple-of-8 sizes.
+- **Output:** Annex-B VPS/SPS/PPS plus one IDR_W_RADL slice per frame. Not yet
+  supported: inter (P/B) pictures, rate control, SAO in the encoder, 4:2:2, and
+  multi-threaded encoding.
 
 ## Install
 
@@ -256,6 +284,99 @@ The bundled CLI decodes a raw Annex-B stream to planar YUV, or to `-` to discard
 ```bash
 cargo run --release --bin rusty_h265 -- input.hevc output.yuv
 ```
+
+## Multithreading
+
+Decoding scales across frames as soon as the reference dependencies allow.
+Frame-level threading is built into the decoder and the CLI:
+
+```bash
+# auto = min(available CPU cores, 8); explicit values 1, 2, 4, 8 ... are accepted
+cargo run --release --bin rusty_h265 -- input.hevc output.yuv --threads auto
+RH265_THREADS=4 cargo run --release --bin rusty_h265 -- input.hevc output.yuv
+```
+
+```rust
+use rusty_h265::Decoder;
+
+let mut dec = Decoder::with_threads(4); // or set `dec.threads = 4` before feeding data
+```
+
+The calling thread keeps parsing NALs and hands each picture's slices to a
+fixed worker pool. A picture is scheduled as soon as its reference pictures are
+ready; when the next picture needs the previous one immediately (a P-only chain)
+the work runs inline without a hand-off, so serial dependencies do not pay
+scheduling overhead. Independent pictures — every all-intra IDR frame — overlap
+almost linearly. `--threads 1` (the library default) uses the original
+sequential path and is bit-exact with every threaded configuration; the same
+holds on all fixtures, tiles, multi-slice and corrupted streams. Worker errors
+are reported through `next_frame()`/`take_error()` instead of being lost.
+Encoding is currently single-threaded and deterministic.
+
+Measured on an Apple M3 Max (16 cores), 1280x720 300-frame x265 clip with
+B-pyramids, and its all-intra and P-only siblings:
+
+| decode | 1 thread | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| 720p 300-frame x265 clip (B-pyramid) | ~553–581 ms | ~357–389 ms | ~309–319 ms | ~319–339 ms |
+| 720p 150-frame all-intra | ~495 ms | ~253 ms | ~129 ms | ~68 ms (**~7.2x**) |
+| 720p 150-frame P-only (serial chain) | ~262 ms | — | — | no regression |
+
+The all-intra row is the useful ceiling: near-linear scaling with picture-level
+parallelism. The B-pyramid row is bounded by the picture dependency graph (its
+critical path is about half the frames), and a P-only chain is inherently
+serial. Running independent `Decoder` instances in parallel reaches ~2,920 fps
+on 16 cores versus ~490 fps for one decoder on the same content.
+
+## Encoding
+
+`rusty_h265` also contains a pure-Rust HEVC **all-intra encoder**. Every picture
+is an independent IDR, coded as one slice with 32x32 CTUs and an adaptive
+32/16/8 CU quadtree, all 35 luma and 5 chroma intra modes, forward DCT and
+quantisation, and CABAC-coded residual blocks. Supported input formats are
+4:0:0, 4:2:0 and 4:4:4 at 8, 10 and 12 bits; 4:2:2 is rejected explicitly.
+Pictures whose dimensions are not multiples of 8 are edge-padded to the next
+multiple of 8 and cropped back with the SPS conformance window (4:2:0 needs even
+width and height; 4:4:4 and 4:0:0 accept odd sizes). The output is a standard
+Annex-B stream: VPS, SPS (with VUI timing), PPS, and one IDR_W_RADL NAL per
+frame.
+
+```bash
+# raw planar YUV in, HEVC Annex-B out
+cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
+    --width 1280 --height 720 --qp 26
+
+# the same encoder through the main binary
+cargo run --release --bin rusty_h265 -- encode input.yuv output.hevc \
+    --width=1280 --height=720 --qp=26 --fps 30000/1001
+
+# formats: yuv420p (default), yuv420p10le, yuv420p12le, yuv444p,
+#          yuv444p10le, yuv444p12le, gray, gray10le, gray12le
+cargo run --release --bin rusty_h265_enc -- in.yuv out.hevc --width 640 --height 360 \
+    --input-format yuv444p10le --qp 22
+```
+
+```rust
+use rusty_h265::encoder::{encode_all, Encoder, EncoderConfig};
+
+let cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
+let stream = encode_all(&cfg, &frames)?;            // frames: raw planar YUV bytes
+
+// or stream one picture at a time
+let mut enc = Encoder::new(cfg)?;
+let mut out = Vec::new();
+enc.encode_frame(&frame_bytes, Some(0), &mut out)?;
+enc.finish(&mut out)?;
+```
+
+The encoder reconstructs each CU through the decoder's own intra-prediction,
+dequantisation and inverse-transform code, so its reconstruction matches what a
+decoder will produce and PSNR tracks the real output. On the 128x96 `testsrc2`
+fixture at QP 26 it produces about 41.6 dB PSNR in 2.5 KB per frame; a 1280x720
+frame encodes in roughly 0.25 s in release mode on this machine. The encoding
+API is deterministic: identical input and configuration produce identical
+bytes, and streams have been verified with both this crate's decoder and
+ffmpeg (`ffmpeg -i out.hevc -f null -`).
 
 ## Architecture
 
@@ -294,8 +415,11 @@ CI cannot go green having verified nothing.
 
 - The rest of the range extensions: 16-bit (extended precision processing)
   and CABAC bypass alignment.
-- Multi-threaded decode: tiles and wavefronts are parsed, but the pipeline is
-  single-threaded.
+- Decoder parallelism: frame-level threading is in place (see
+  [Multithreading](#multithreading)); within a picture, tiles and wavefronts
+  are parsed but still decoded sequentially.
+- Encoder: inter (P/B) prediction, rate control and multi-threaded picture
+  encoding, on top of the all-intra encoder.
 - Closing the remaining gap to ffmpeg. MC, intra, deblocking and SAO are
   vectorised; the largest remaining scalar stage is CABAC, which is serial by
   construction.

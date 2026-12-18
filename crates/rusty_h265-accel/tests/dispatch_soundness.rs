@@ -37,7 +37,7 @@ fn dispatchers_are_sound_for_adversarial_geometry() {
     };
     let mut buf = [0u8; 64];
     for i in 0..cases {
-        for b in buf.iter_mut() {
+        for b in &mut buf {
             *b = next() as u8;
         }
         // Visit every dispatcher in turn so none is starved by the PRNG.

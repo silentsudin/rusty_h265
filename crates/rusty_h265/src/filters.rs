@@ -13,11 +13,35 @@ use crate::pic::{PicState, PRED_INTRA};
 use crate::ps::{Pps, Sps};
 use crate::tables::{BETA_TABLE, CHROMA_QP_420, TC_TABLE};
 
+// Bring-up / diagnostic switches, cached once. Every one of these was read
+// with `std::env::var_os` inside the per-picture or per-CTB-row path; a
+// `getenv` on macOS takes the environment lock, so in the threaded decoder
+// the workers serialized on it for a value that never changes during a
+// process. A `OnceLock<bool>` is one relaxed atomic load.
+#[inline]
+fn env_flag(name: &str) -> bool {
+    match name {
+        "RH265_NO_LF" => {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some())
+        }
+        "RH265_NO_SAO" => {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some())
+        }
+        "RH265_SAOBYTES" => {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some())
+        }
+        _ => std::env::var_os(name).is_some(),
+    }
+}
+
 /// Runs deblocking then SAO on the finished picture.
 pub fn apply_in_loop_filters(cur: &mut CurrentPicture, scratch: &mut crate::decoder::FilterScratch) {
     // Bring-up switch: `RH265_NO_LF=1` skips both filters (compare against
     // `ffmpeg -skip_loop_filter all`).
-    if std::env::var_os("RH265_NO_LF").is_some() {
+    if env_flag("RH265_NO_LF") {
         return;
     }
     let sps = cur.sps.clone();
@@ -39,7 +63,7 @@ pub fn apply_in_loop_filters(cur: &mut CurrentPicture, scratch: &mut crate::deco
         deblock(&mut cur.pic.planes, &cur.state, &sps, &pps);
     }
     let any_sao = sps.sao_enabled && cur.state.ctb_filter.iter().any(|f| f.sao_luma || f.sao_chroma);
-    if any_sao && std::env::var_os("RH265_NO_SAO").is_none() {
+    if any_sao && !env_flag("RH265_NO_SAO") {
         // Whether any coding unit in this picture forbids loop filtering
         // (PCM with `pcm_loop_filter_disabled_flag`, or transquant bypass).
         // Almost never true, and knowing it removes a lookup per sample.
@@ -153,6 +177,7 @@ fn deblock(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps) {
     // shift-amount check (H-05: release overflow checks are on).
     let (sh_y, sh_c) = (u32::from(bd_y) - 8, u32::from(bd_c) - 8);
     let max_y = (1i32 << bd_y) - 1;
+    let max_c = (1i32 << bd_c) - 1;
     let chroma = sps.chroma_array_type != 0;
     let cat = sps.chroma_array_type;
     // Chroma subsampling per axis, and the chroma edge grid in 4x4 luma
@@ -274,89 +299,13 @@ fn deblock(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps) {
                         let qt = (qpc + 2 + ((f.tc_offset_div2 as i32) << 1)).clamp(0, 53);
                         let tc = (TC_TABLE[qt as usize] as i32) << sh_c;
                         let (xc, yc) = ((x4 << 2) >> sx, (y4 << 2) >> sy);
-                        if lines == 2 {
-                            filter_chroma_edge::<2>(&mut planes[c], xc, yc, dir, tc, no_p, no_q, bd_c);
-                        } else {
-                            filter_chroma_edge::<4>(&mut planes[c], xc, yc, dir, tc, no_p, no_q, bd_c);
-                        }
+                        let c_stride = planes[c].stride;
+                        accel::deblock::chroma_edge(&mut planes[c].data, c_stride, xc, yc, dir, lines, tc, no_p, no_q, max_c);
                     }
                 }
                 x4 += xstep;
             }
             y4 += ystep;
-        }
-    }
-}
-
-/// §8.7.2.5.5 / 8.7.2.5.8 for one chroma edge segment of `L` lines: 2 for a
-/// subsampled axis along the edge, 4 for a full-resolution one. A constant,
-/// so the 4:2:0 loop stays unrolled.
-#[allow(clippy::too_many_arguments)]
-fn filter_chroma_edge<const L: usize>(pl: &mut Plane, x: usize, y: usize, dir: usize, tc: i32, no_p: bool, no_q: bool, bd: u8) {
-    let lines = L;
-    let stride = pl.stride;
-    let max = (1i32 << bd) - 1;
-    let origin = y * stride + x;
-    // Take the segment's whole footprint as ONE window, then index inside it.
-    //
-    // The `idx(k, i)` form re-proved the bound on each of the twelve accesses,
-    // and the two-line loop unrolls and the whole function inlines once per
-    // chroma plane -- which is how a twenty-line filter came to carry 67 of
-    // `apply_in_loop_filters`'s guard branches, over half of them.
-    //
-    // Slicing with an explicit length makes every offset below provable
-    // against it: `w.len()` is a compile-time-visible expression in `stride`,
-    // and each index is `< len` by construction. One check for the window
-    // replaces twelve, and the arithmetic inside is unchanged.
-    //
-    // §8.7.2.5.5: p1 p0 | q0 q1 across the edge, p0 and q0 written.
-    #[inline(always)]
-    fn line(p1: i32, p0: i32, q0: i32, q1: i32, tc: i32) -> i32 {
-        ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(tc.wrapping_neg(), tc)
-    }
-    // `tc` is `TC_TABLE[..] << (BitDepthC - 8)`, at most 24 << 8, so `-tc` and
-    // every `sample +/- d` below (|d| <= tc, samples are `u16`) are exact in
-    // `i32`: proved by the operand ranges, and written wrapping only so the
-    // per-line arithmetic carries no overflow branch (H-05).
-    debug_assert!((0..=24 << 8).contains(&tc), "chroma tc {tc}");
-    // Indexing the window by `i * stride + k` leaves the eight inner accesses
-    // checked -- LLVM will not relate `3 * stride + k` to a length of
-    // `3 * stride + 2`. Splitting the window into rows of an exact length does
-    // prove them (guards 77 -> 51), and was still REVERTED: the three
-    // `split_at_mut` calls and their reslices cost 58 instructions more than
-    // the 26 guards they retired. A guard is a compare and a never-taken jump;
-    // it is worth removing when something else pays for it, not on its own.
-    if dir == 0 {
-        // Vertical edge: a line is four CONTIGUOUS samples at x-2..=x+1, on
-        // rows y..y+lines. Window `(lines-1) * stride + 4` long, index
-        // `k * stride + j`.
-        let lo = origin - 2;
-        let w = &mut pl.data[lo..lo + (lines - 1) * stride + 4];
-        for k in 0..lines {
-            let b = k * stride;
-            let (p1, p0, q0, q1) = (w[b] as i32, w[b + 1] as i32, w[b + 2] as i32, w[b + 3] as i32);
-            let d = line(p1, p0, q0, q1, tc);
-            if !no_p {
-                w[b + 1] = p0.wrapping_add(d).clamp(0, max) as u16;
-            }
-            if !no_q {
-                w[b + 2] = q0.wrapping_sub(d).clamp(0, max) as u16;
-            }
-        }
-    } else {
-        // Horizontal edge: a line is a COLUMN, rows y-2..=y+1 at columns x and
-        // x+1. Window `3 * stride + 2` long, index `i * stride + k`.
-        let lo = origin - 2 * stride;
-        let w = &mut pl.data[lo..lo + 3 * stride + lines];
-        for k in 0..lines {
-            let (p1, p0, q0, q1) = (w[k] as i32, w[stride + k] as i32, w[2 * stride + k] as i32, w[3 * stride + k] as i32);
-            let d = line(p1, p0, q0, q1, tc);
-            if !no_p {
-                w[stride + k] = p0.wrapping_add(d).clamp(0, max) as u16;
-            }
-            if !no_q {
-                w[2 * stride + k] = q0.wrapping_sub(d).clamp(0, max) as u16;
-            }
         }
     }
 }
@@ -391,6 +340,7 @@ pub static SAO_SPANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 ///   — which is all but `4·cs` of `cs²` samples — needs no check whatsoever.
 #[inline(never)]
 fn sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &mut Vec<u16>, has_bypass: bool) {
+    let sao_bytes = env_flag("RH265_SAOBYTES");
     crate::prof_scope!(crate::prof::Stage::Sao);
     // Hoisted once per picture: the kernels take a whole rectangle, so they are
     // only usable when no sample in the picture opts out of filtering.
@@ -448,7 +398,7 @@ fn sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &m
         {
             crate::prof_scope!(crate::prof::Stage::SaoCopy);
             let need = planes[c].data.len();
-            if std::env::var_os("RH265_SAOBYTES").is_some() {
+            if sao_bytes {
                 SAO_PLANE.fetch_add(need as u64, std::sync::atomic::Ordering::Relaxed);
             }
             if scratch.len() < need {
@@ -496,7 +446,7 @@ fn sao(planes: &mut [Plane; 3], st: &PicState, sps: &Sps, pps: &Pps, scratch: &m
                         scratch[a..a + w].copy_from_slice(&planes[c].data[a..a + w]);
                     }
                 }
-                if std::env::var_os("RH265_SAOBYTES").is_some() {
+                if sao_bytes {
                     SAO_COPIED.fetch_add(((y1 - y0) * (hi - lo)) as u64, std::sync::atomic::Ordering::Relaxed);
                     SAO_SPANS.fetch_add(if lo == 0 && hi == pw && pstride == pw { 1 } else { (y1 - y0) as u64 }, std::sync::atomic::Ordering::Relaxed);
                 }

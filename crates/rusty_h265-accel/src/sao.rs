@@ -804,6 +804,7 @@ pub fn sao_band(dst: &mut [u16], src: &[u16], stride: usize, x0: usize, y0: usiz
         for k in 0..4usize {
             bands[k] = ((pos as i16 + k as i16) & 31, band[(pos as usize + k) & 31]);
         }
+        #[cfg(target_arch = "x86_64")]
         let offs = [bands[0].1, bands[1].1, bands[2].1, bands[3].1];
         let o = y0 * stride + x0;
         #[cfg(target_arch = "x86_64")]

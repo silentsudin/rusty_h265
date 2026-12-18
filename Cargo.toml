@@ -1,7 +1,7 @@
-# rusty_h265 -- a ground-up, pure-Rust HEVC/H.265 DECODER (Remade With Rust / Mata Network).
+# rusty_h265 -- a ground-up, pure-Rust HEVC/H.265 DECODER + all-intra ENCODER (Remade With Rust / Mata Network).
 #
 # Two crates, and the split is the safety boundary:
-#   crates/rusty_h265         the decoder. `#![forbid(unsafe_code)]`.
+#   crates/rusty_h265         decoder + all-intra encoder. `#![forbid(unsafe_code)]`.
 #   crates/rusty_h265-accel   the SIMD kernels -- the ONE crate allowed `unsafe`,
 #                             behind a runtime-dispatched seam, every kernel
 #                             paired with the scalar twin it is tested against.

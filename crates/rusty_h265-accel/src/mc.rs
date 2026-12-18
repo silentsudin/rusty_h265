@@ -1429,87 +1429,428 @@ mod x86 {
 mod arm {
     use std::arch::aarch64::*;
 
-    /// Horizontal FIR, NEON. 8 outputs per iteration, accumulating in `i32`.
+    /// Where a final interpolation pass writes; the aarch64 twin of
+    /// [`super::x86::OutPtr`] with the same fused output modes.
+    #[derive(Clone, Copy)]
+    pub struct OutPtr {
+        pub pic: *mut u16,
+        pub stride: usize,
+        pub other: *const i16,
+        pub other_stride: usize,
+        pub shift: i32,
+        /// `1 << (shift - 1)`, the rounding offset.
+        pub rnd: i32,
+        pub max: i32,
+    }
+
+    impl OutPtr {
+        pub const NONE: Self = Self {
+            pic: std::ptr::null_mut(),
+            stride: 0,
+            other: std::ptr::null(),
+            other_stride: 0,
+            shift: 1,
+            rnd: 1,
+            max: 0,
+        };
+    }
+
+    /// Eight packed `i16` results for output row `y`, columns `x..x+8`.
     ///
     /// # Safety
-    /// As the SSE2 twin.
+    /// Every pointer must be valid for the footprint this kernel reads and
+    /// writes (the safe dispatcher proves it with overflow-checked arithmetic
+    /// before calling), and the CPU must support NEON (baseline on aarch64).
+    #[inline(always)]
+    unsafe fn emit8<const M: u8>(p: int16x8_t, dst: *mut i16, o: &OutPtr, x: usize, y: usize) {
+        // SAFETY: inside `emit8`'s `# Safety` contract: pointer accesses stay in
+        // the footprint the dispatcher proved, and NEON is baseline.
+        unsafe {
+            if M == 0 {
+                vst1q_s16(dst, p);
+                return;
+            }
+            let off = vdupq_n_s16(o.rnd as i16);
+            let maxv = vdupq_n_s16(o.max as i16);
+            let sh = vdupq_n_s16(-(o.shift as i16));
+            let v = if M == 2 { vqaddq_s16(p, vld1q_s16(o.other.add(crate::at(y, o.other_stride, x)))) } else { p };
+            let v = vqaddq_s16(v, off);
+            let v = vshlq_s16(v, sh);
+            let v = vminq_s16(vmaxq_s16(v, vdupq_n_s16(0)), maxv);
+            vst1q_u16(o.pic.add(crate::at(y, o.stride, x)), vreinterpretq_u16_s16(v));
+        }
+    }
+
+    /// Four packed `i16` results, the 64-bit remainder step.
+    ///
+    /// # Safety
+    /// As [`emit8`].
+    #[inline(always)]
+    unsafe fn emit4<const M: u8>(p: int16x4_t, dst: *mut i16, o: &OutPtr, x: usize, y: usize) {
+        // SAFETY: inside `emit4`'s `# Safety` contract: pointer accesses stay in
+        // the footprint the dispatcher proved, and NEON is baseline.
+        unsafe {
+            if M == 0 {
+                vst1_s16(dst, p);
+                return;
+            }
+            let off = vdup_n_s16(o.rnd as i16);
+            let maxv = vdup_n_s16(o.max as i16);
+            let sh = vdup_n_s16(-(o.shift as i16));
+            let v = if M == 2 { vqadd_s16(p, vld1_s16(o.other.add(crate::at(y, o.other_stride, x)))) } else { p };
+            let v = vqadd_s16(v, off);
+            let v = vshl_s16(v, sh);
+            let v = vmin_s16(vmax_s16(v, vdup_n_s16(0)), maxv);
+            vst1_u16(o.pic.add(crate::at(y, o.stride, x)), vreinterpret_u16_s16(v));
+        }
+    }
+
+    /// One result, scalar -- the arithmetic of the scalar twins of `put_uni`
+    /// and `put_bi`.
+    ///
+    /// # Safety
+    /// As [`emit8`].
+    #[inline(always)]
+    unsafe fn emit1<const M: u8>(v: i16, dst: *mut i16, o: &OutPtr, x: usize, y: usize) {
+        // SAFETY: inside `emit1`'s `# Safety` contract: pointer accesses stay in
+        // the footprint the dispatcher proved, and NEON is baseline.
+        unsafe {
+            if M == 0 {
+                *dst = v;
+                return;
+            }
+            let s = v as i32 + if M == 2 { *o.other.add(crate::at(y, o.other_stride, x)) as i32 } else { 0 };
+            *o.pic.add(crate::at(y, o.stride, x)) = ((s + o.rnd) >> o.shift).clamp(0, o.max) as u16;
+        }
+    }
+
+    /// Horizontal FIR, NEON. 8 outputs per vector, a 4-wide vector step and a
+    /// scalar remainder; accumulates in `i32`, then fuses the output stage.
+    ///
+    /// # Safety
+    /// As the SSE2 twin; `o` was proven by `resolve_out` for the same block.
     #[target_feature(enable = "neon")]
-    pub unsafe fn fir_h_neon<const N: usize>(src: *const u16, stride: usize, t: &[i16; N], w: usize, h: usize, shift: u32, dst: *mut i16, dst_stride: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fir_h_neon<const N: usize, const M: u8>(src: *const u16, stride: usize, t: &[i16; N], w: usize, h: usize, shift: u32, dst: *mut i16, dst_stride: usize, o: &OutPtr) {
+        let mut taps = [vdupq_n_s16(0); N];
+        for k in 0..N {
+            taps[k] = vdupq_n_s16(t[k]);
+        }
+        let sh = vdupq_n_s32(-(shift as i32));
+        let nvec = w / 8;
         for y in 0..h {
             // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-            let row = unsafe { src.add(crate::at(y, stride, 0)) };
+            let row = unsafe { src.add(crate::at(y, stride, 0)) } as *const i16;
             // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
             let out = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
-            let nvec = w / 8;
             for i in 0..nvec {
                 let x = i * 8;
                 let mut lo = vdupq_n_s32(0);
                 let mut hi = vdupq_n_s32(0);
-                for i in 0..N {
+                for k in 0..N {
                     // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                    let s = unsafe { vreinterpretq_s16_u16(vld1q_u16(row.add(x + i))) };
-                    let tv = vdupq_n_s16(t[i]);
+                    let s = unsafe { vld1q_s16(row.add(x + k)) };
+                    let tv = taps[k];
                     lo = vmlal_s16(lo, vget_low_s16(s), vget_low_s16(tv));
                     hi = vmlal_high_s16(hi, s, tv);
                 }
-                let sh = vdupq_n_s32(-(shift as i32));
-                let lo = vshlq_s32(lo, sh);
-                let hi = vshlq_s32(hi, sh);
-                let packed = vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
+                let packed = vcombine_s16(vqmovn_s32(vshlq_s32(lo, sh)), vqmovn_s32(vshlq_s32(hi, sh)));
                 // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                unsafe { vst1q_s16(out.add(x), packed) };
+                unsafe { emit8::<M>(packed, out.add(x), o, x, y) };
             }
             let mut x = nvec * 8;
-            while x < w {
-                let mut acc = 0i32;
-                for i in 0..N {
+            if x + 4 <= w {
+                let mut acc = vdupq_n_s32(0);
+                for k in 0..N {
                     // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                    acc += t[i] as i32 * unsafe { *row.add(x + i) } as i32;
+                    let s = unsafe { vld1_s16(row.add(x + k)) };
+                    acc = vmlal_s16(acc, s, vget_low_s16(taps[k]));
                 }
                 // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                unsafe { *out.add(x) = (acc >> shift) as i16 };
+                unsafe { emit4::<M>(vqmovn_s32(vshlq_s32(acc, sh)), out.add(x), o, x, y) };
+                x += 4;
+            }
+            while x < w {
+                let mut acc = 0i32;
+                for k in 0..N {
+                    // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    acc += t[k] as i32 * unsafe { *row.add(x + k) } as i32;
+                }
+                // SAFETY: inside `fir_h_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe { emit1::<M>((acc >> shift) as i16, out.add(x), o, x, y) };
                 x += 1;
             }
         }
     }
 
-    /// Vertical FIR over `i16` rows, NEON.
+    /// Vertical FIR over `i16` rows, NEON: two output rows per pass share the
+    /// `N - 1` overlapping source rows, 8 columns per vector, a 4-wide vector
+    /// step and a scalar remainder, with the output stage fused.
     ///
     /// # Safety
-    /// As the SSE2 twin.
+    /// As the SSE2 twin; `o` was proven by `resolve_out` for the same block.
     #[target_feature(enable = "neon")]
-    pub unsafe fn fir_v_neon<const N: usize>(src: *const i16, stride: usize, t: &[i16; N], w: usize, h: usize, shift: u32, dst: *mut i16, dst_stride: usize) {
-        for y in 0..h {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fir_v_neon<const N: usize, const M: u8>(src: *const i16, stride: usize, t: &[i16; N], w: usize, h: usize, shift: u32, dst: *mut i16, dst_stride: usize, o: &OutPtr) {
+        let mut taps = [vdupq_n_s16(0); N];
+        for k in 0..N {
+            taps[k] = vdupq_n_s16(t[k]);
+        }
+        let sh = vdupq_n_s32(-(shift as i32));
+        let nvec = w / 8;
+        let mut y = 0usize;
+        while y + 2 <= h {
+            // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+            let out0 = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
+            // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+            let out1 = unsafe { dst.add(crate::at(y + 1, dst_stride, 0)) };
+            for i in 0..nvec {
+                let x = i * 8;
+                let mut r = [vdupq_n_s16(0); 9];
+                for k in 0..=N {
+                    // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    r[k] = unsafe { vld1q_s16(src.add(crate::at(y + k, stride, x))) };
+                }
+                let mut lo0 = vdupq_n_s32(0);
+                let mut hi0 = vdupq_n_s32(0);
+                let mut lo1 = vdupq_n_s32(0);
+                let mut hi1 = vdupq_n_s32(0);
+                for k in 0..N {
+                    let tv = taps[k];
+                    let a = r[k];
+                    let b = r[k + 1];
+                    lo0 = vmlal_s16(lo0, vget_low_s16(a), vget_low_s16(tv));
+                    hi0 = vmlal_high_s16(hi0, a, tv);
+                    lo1 = vmlal_s16(lo1, vget_low_s16(b), vget_low_s16(tv));
+                    hi1 = vmlal_high_s16(hi1, b, tv);
+                }
+                let p0 = vcombine_s16(vqmovn_s32(vshlq_s32(lo0, sh)), vqmovn_s32(vshlq_s32(hi0, sh)));
+                let p1 = vcombine_s16(vqmovn_s32(vshlq_s32(lo1, sh)), vqmovn_s32(vshlq_s32(hi1, sh)));
+                // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe {
+                    emit8::<M>(p0, out0.add(x), o, x, y);
+                    emit8::<M>(p1, out1.add(x), o, x, y + 1);
+                }
+            }
+            let mut x = nvec * 8;
+            if x + 4 <= w {
+                let mut r = [vdup_n_s16(0); 9];
+                for k in 0..=N {
+                    // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    r[k] = unsafe { vld1_s16(src.add(crate::at(y + k, stride, x))) };
+                }
+                let mut a0 = vdupq_n_s32(0);
+                let mut a1 = vdupq_n_s32(0);
+                for k in 0..N {
+                    let tv = vget_low_s16(taps[k]);
+                    a0 = vmlal_s16(a0, r[k], tv);
+                    a1 = vmlal_s16(a1, r[k + 1], tv);
+                }
+                // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe {
+                    emit4::<M>(vqmovn_s32(vshlq_s32(a0, sh)), out0.add(x), o, x, y);
+                    emit4::<M>(vqmovn_s32(vshlq_s32(a1, sh)), out1.add(x), o, x, y + 1);
+                }
+                x += 4;
+            }
+            for (yy, orow) in [(y, out0), (y + 1, out1)] {
+                let mut xx = x;
+                while xx < w {
+                    let mut acc = 0i32;
+                    for k in 0..N {
+                        // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                        acc += t[k] as i32 * unsafe { *src.add(crate::at(yy + k, stride, xx)) } as i32;
+                    }
+                    // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    unsafe { emit1::<M>((acc >> shift) as i16, orow.add(xx), o, xx, yy) };
+                    xx += 1;
+                }
+            }
+            y += 2;
+        }
+        while y < h {
             // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
             let out = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
-            let nvec = w / 8;
             for i in 0..nvec {
                 let x = i * 8;
                 let mut lo = vdupq_n_s32(0);
                 let mut hi = vdupq_n_s32(0);
-                for i in 0..N {
+                for k in 0..N {
                     // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                    let s = unsafe { vld1q_s16(src.add(crate::at(y + i, stride, x))) };
-                    let tv = vdupq_n_s16(t[i]);
+                    let s = unsafe { vld1q_s16(src.add(crate::at(y + k, stride, x))) };
+                    let tv = taps[k];
                     lo = vmlal_s16(lo, vget_low_s16(s), vget_low_s16(tv));
                     hi = vmlal_high_s16(hi, s, tv);
                 }
-                let sh = vdupq_n_s32(-(shift as i32));
-                let packed = vcombine_s16(vqmovn_s32(vshlq_s32(lo, sh)), vqmovn_s32(vshlq_s32(hi, sh)));
+                let p = vcombine_s16(vqmovn_s32(vshlq_s32(lo, sh)), vqmovn_s32(vshlq_s32(hi, sh)));
                 // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                unsafe { vst1q_s16(out.add(x), packed) };
+                unsafe { emit8::<M>(p, out.add(x), o, x, y) };
             }
             let mut x = nvec * 8;
-            while x < w {
-                let mut acc = 0i32;
-                for i in 0..N {
+            if x + 4 <= w {
+                let mut acc = vdupq_n_s32(0);
+                for k in 0..N {
                     // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                    acc += t[i] as i32 * unsafe { *src.add(crate::at(y + i, stride, x)) } as i32;
+                    let s = unsafe { vld1_s16(src.add(crate::at(y + k, stride, x))) };
+                    acc = vmlal_s16(acc, s, vget_low_s16(taps[k]));
                 }
                 // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
-                unsafe { *out.add(x) = (acc >> shift) as i16 };
+                unsafe { emit4::<M>(vqmovn_s32(vshlq_s32(acc, sh)), out.add(x), o, x, y) };
+                x += 4;
+            }
+            while x < w {
+                let mut acc = 0i32;
+                for k in 0..N {
+                    // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    acc += t[k] as i32 * unsafe { *src.add(crate::at(y + k, stride, x)) } as i32;
+                }
+                // SAFETY: inside `fir_v_neon`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe { emit1::<M>((acc >> shift) as i16, out.add(x), o, x, y) };
                 x += 1;
             }
+            y += 1;
+        }
+    }
+
+    /// Vertical FIR over pixels with palindromic taps folded before the
+    /// multiply (`x[k] + x[N-1-k]`), NEON twin of [`super::x86::fir_v_avx2_sym`].
+    ///
+    /// # Safety
+    /// As the SSE2 twin; `t` must be a palindrome and `src` samples at most 14
+    /// bits so the pair sum fits `i16`.
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fir_v_neon_sym<const N: usize, const M: u8>(src: *const i16, stride: usize, t: &[i16; N], w: usize, h: usize, shift: u32, dst: *mut i16, dst_stride: usize, o: &OutPtr) {
+        debug_assert!((0..N / 2).all(|k| t[k] == t[N - 1 - k]), "kernel requires palindromic taps");
+        let nh = N / 2;
+        let mut taps = [vdupq_n_s16(0); N];
+        for k in 0..nh {
+            taps[k] = vdupq_n_s16(t[k]);
+        }
+        let sh = vdupq_n_s32(-(shift as i32));
+        let nvec = w / 8;
+        let mut y = 0usize;
+        while y + 2 <= h {
+            // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+            let out0 = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
+            // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+            let out1 = unsafe { dst.add(crate::at(y + 1, dst_stride, 0)) };
+            for i in 0..nvec {
+                let x = i * 8;
+                let mut r = [vdupq_n_s16(0); 9];
+                for k in 0..=N {
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    r[k] = unsafe { vld1q_s16(src.add(crate::at(y + k, stride, x))) };
+                }
+                let mut lo0 = vdupq_n_s32(0);
+                let mut hi0 = vdupq_n_s32(0);
+                let mut lo1 = vdupq_n_s32(0);
+                let mut hi1 = vdupq_n_s32(0);
+                for k in 0..nh {
+                    let tv = taps[k];
+                    let s0 = vaddq_s16(r[k], r[N - 1 - k]);
+                    let s1 = vaddq_s16(r[k + 1], r[N - k]);
+                    lo0 = vmlal_s16(lo0, vget_low_s16(s0), vget_low_s16(tv));
+                    hi0 = vmlal_high_s16(hi0, s0, tv);
+                    lo1 = vmlal_s16(lo1, vget_low_s16(s1), vget_low_s16(tv));
+                    hi1 = vmlal_high_s16(hi1, s1, tv);
+                }
+                let p0 = vcombine_s16(vqmovn_s32(vshlq_s32(lo0, sh)), vqmovn_s32(vshlq_s32(hi0, sh)));
+                let p1 = vcombine_s16(vqmovn_s32(vshlq_s32(lo1, sh)), vqmovn_s32(vshlq_s32(hi1, sh)));
+                // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe {
+                    emit8::<M>(p0, out0.add(x), o, x, y);
+                    emit8::<M>(p1, out1.add(x), o, x, y + 1);
+                }
+            }
+            let mut x = nvec * 8;
+            if x + 4 <= w {
+                let mut r = [vdup_n_s16(0); 9];
+                for k in 0..=N {
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    r[k] = unsafe { vld1_s16(src.add(crate::at(y + k, stride, x))) };
+                }
+                let mut a0 = vdupq_n_s32(0);
+                let mut a1 = vdupq_n_s32(0);
+                for k in 0..nh {
+                    let tv = vget_low_s16(taps[k]);
+                    a0 = vmlal_s16(a0, vadd_s16(r[k], r[N - 1 - k]), tv);
+                    a1 = vmlal_s16(a1, vadd_s16(r[k + 1], r[N - k]), tv);
+                }
+                // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe {
+                    emit4::<M>(vqmovn_s32(vshlq_s32(a0, sh)), out0.add(x), o, x, y);
+                    emit4::<M>(vqmovn_s32(vshlq_s32(a1, sh)), out1.add(x), o, x, y + 1);
+                }
+                x += 4;
+            }
+            for (yy, orow) in [(y, out0), (y + 1, out1)] {
+                let mut xx = x;
+                while xx < w {
+                    let mut acc = 0i32;
+                    for k in 0..nh {
+                        // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                        let a = unsafe { *src.add(crate::at(yy + k, stride, xx)) } as i32;
+                        // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                        let b = unsafe { *src.add(crate::at(yy + N - 1 - k, stride, xx)) } as i32;
+                        acc += t[k] as i32 * (a + b);
+                    }
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    unsafe { emit1::<M>((acc >> shift) as i16, orow.add(xx), o, xx, yy) };
+                    xx += 1;
+                }
+            }
+            y += 2;
+        }
+        while y < h {
+            // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+            let out = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
+            for i in 0..nvec {
+                let x = i * 8;
+                let mut lo = vdupq_n_s32(0);
+                let mut hi = vdupq_n_s32(0);
+                for k in 0..nh {
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let a = unsafe { vld1q_s16(src.add(crate::at(y + k, stride, x))) };
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let b = unsafe { vld1q_s16(src.add(crate::at(y + N - 1 - k, stride, x))) };
+                    let s = vaddq_s16(a, b);
+                    let tv = taps[k];
+                    lo = vmlal_s16(lo, vget_low_s16(s), vget_low_s16(tv));
+                    hi = vmlal_high_s16(hi, s, tv);
+                }
+                let p = vcombine_s16(vqmovn_s32(vshlq_s32(lo, sh)), vqmovn_s32(vshlq_s32(hi, sh)));
+                // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe { emit8::<M>(p, out.add(x), o, x, y) };
+            }
+            let mut x = nvec * 8;
+            if x + 4 <= w {
+                let mut acc = vdupq_n_s32(0);
+                for k in 0..nh {
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let a = unsafe { vld1_s16(src.add(crate::at(y + k, stride, x))) };
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let b = unsafe { vld1_s16(src.add(crate::at(y + N - 1 - k, stride, x))) };
+                    acc = vmlal_s16(acc, vadd_s16(a, b), vget_low_s16(taps[k]));
+                }
+                // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe { emit4::<M>(vqmovn_s32(vshlq_s32(acc, sh)), out.add(x), o, x, y) };
+                x += 4;
+            }
+            while x < w {
+                let mut acc = 0i32;
+                for k in 0..nh {
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let a = unsafe { *src.add(crate::at(y + k, stride, x)) } as i32;
+                    // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                    let b = unsafe { *src.add(crate::at(y + N - 1 - k, stride, x)) } as i32;
+                    acc += t[k] as i32 * (a + b);
+                }
+                // SAFETY: inside `fir_v_neon_sym`'s `# Safety` contract: pointer accesses stay in the footprint the dispatcher proved, and the CPU feature is guaranteed.
+                unsafe { emit1::<M>((acc >> shift) as i16, out.add(x), o, x, y) };
+                x += 1;
+            }
+            y += 1;
         }
     }
 
@@ -1563,10 +1904,12 @@ pub enum Out<'a> {
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 type Fused = x86::OutPtr;
-#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+type Fused = arm::OutPtr;
+#[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[derive(Clone, Copy)]
 struct Fused;
-#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 impl Fused {
     const NONE: Self = Self;
 }
@@ -1602,6 +1945,47 @@ fn resolve_out(p: McPlan, out: &mut Out<'_>, w: usize, h: usize, bit_depth: u8) 
                         return (
                             2,
                             x86::OutPtr {
+                                pic: pic.as_mut_ptr(),
+                                stride: *stride,
+                                other: other.as_ptr(),
+                                other_stride: w,
+                                shift: 15 - bit_depth as i32,
+                                rnd: 1 << (15 - 1 - bit_depth as i32),
+                                max,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if p.isa != crate::Isa::Scalar && bit_depth <= 12 {
+            let max = (1i32 << bit_depth) - 1;
+            match out {
+                Out::Pred => {}
+                Out::Uni { pic, stride } => {
+                    if crate::fits(pic.len(), *stride, h, w) {
+                        return (
+                            1,
+                            arm::OutPtr {
+                                pic: pic.as_mut_ptr(),
+                                stride: *stride,
+                                other: std::ptr::null(),
+                                other_stride: 0,
+                                shift: 14 - bit_depth as i32,
+                                rnd: 1 << (14 - 1 - bit_depth as i32),
+                                max,
+                            },
+                        );
+                    }
+                }
+                Out::Bi { pic, stride, other } => {
+                    if crate::fits(pic.len(), *stride, h, w) && crate::fits(other.len(), w, h, w) {
+                        return (
+                            2,
+                            arm::OutPtr {
                                 pic: pic.as_mut_ptr(),
                                 stride: *stride,
                                 other: other.as_ptr(),
@@ -1687,10 +2071,17 @@ fn fir_h<const N: usize>(p: McPlan, src: &[u16], stride: usize, t: &[i16; N], w:
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
-        if ok {
-            // SAFETY: as above.
-            unsafe { arm::fir_h_neon::<N>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride) };
-            return m == 0;
+        if ok && p.isa != crate::Isa::Scalar {
+            // SAFETY: the lengths the kernels read and write are the ones
+            // asserted immediately above; `o` was proven by `resolve_out`.
+            unsafe {
+                match m {
+                    0 => arm::fir_h_neon::<N, 0>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    1 => arm::fir_h_neon::<N, 1>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    _ => arm::fir_h_neon::<N, 2>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                }
+            }
+            return true;
         }
     }
     let _ = (p, o);
@@ -1804,6 +2195,25 @@ fn fir_v_u16_sym<const N: usize>(
             return fir_v::<N>(p, as_i16(src), stride, t, w, h, shift, dst, dst_stride, m, o);
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        let fits = crate::fits(src.len(), stride, h.saturating_add(N - 1), w) && crate::fits(dst.len(), dst_stride, h, w);
+        if sym && p.sym && p.isa != crate::Isa::Scalar && fits && bit_depth <= 14 {
+            // SAFETY: bounds checked just above; taps verified palindromic by
+            // the table and the samples verified narrow enough for the i16 fold.
+            unsafe {
+                match m {
+                    0 => arm::fir_v_neon_sym::<N, 0>(as_i16(src).as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    1 => arm::fir_v_neon_sym::<N, 1>(as_i16(src).as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    _ => arm::fir_v_neon_sym::<N, 2>(as_i16(src).as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                }
+            }
+            return true;
+        }
+        if fits && p.isa != crate::Isa::Scalar {
+            return fir_v::<N>(p, as_i16(src), stride, t, w, h, shift, dst, dst_stride, m, o);
+        }
+    }
     let _ = (bit_depth, sym);
     fir_v_u16::<N>(p, src, stride, t, w, h, shift, dst, dst_stride, m, o)
 }
@@ -1849,10 +2259,17 @@ fn fir_v<const N: usize>(p: McPlan, src: &[i16], stride: usize, t: &[i16; N], w:
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
-        if ok {
-            // SAFETY: as above.
-            unsafe { arm::fir_v_neon::<N>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride) };
-            return m == 0;
+        if ok && p.isa != crate::Isa::Scalar {
+            // SAFETY: the kernel reads `h + N - 1` rows of `w` and writes `h`;
+            // `o` was proven by `resolve_out`.
+            unsafe {
+                match m {
+                    0 => arm::fir_v_neon::<N, 0>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    1 => arm::fir_v_neon::<N, 1>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                    _ => arm::fir_v_neon::<N, 2>(src.as_ptr(), stride, t, w, h, shift, dst.as_mut_ptr(), dst_stride, o),
+                }
+            }
+            return true;
         }
     }
     let _ = (p, o);
@@ -2536,5 +2953,361 @@ mod tests {
         }
         assert_eq!(LUMA_SYM.iter().filter(|&&b| b).count(), 1, "exactly one luma filter is a palindrome");
         assert_eq!(CHROMA_SYM.iter().filter(|&&b| b).count(), 1, "exactly one chroma filter is a palindrome");
+    }
+
+    /// Scalar twin of `pixel::put_uni` for the NEON differential tests.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    fn put_uni_ref(pic: &mut [u16], stride: usize, pred: &[i16], w: usize, h: usize, bit_depth: u8) {
+        let shift = 14u32 - bit_depth as u32;
+        let off = 1i32 << (shift - 1);
+        let max = (1i32 << bit_depth) - 1;
+        for y in 0..h {
+            for x in 0..w {
+                let v = pred[y * w + x] as i32;
+                pic[y * stride + x] = ((v + off) >> shift).clamp(0, max) as u16;
+            }
+        }
+    }
+
+    /// Scalar twin of `pixel::put_bi` for the NEON differential tests.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    fn put_bi_ref(pic: &mut [u16], stride: usize, a: &[i16], b: &[i16], w: usize, h: usize, bit_depth: u8) {
+        let shift = 15u32 - bit_depth as u32;
+        let off = 1i32 << (shift - 1);
+        let max = (1i32 << bit_depth) - 1;
+        for y in 0..h {
+            for x in 0..w {
+                let v = a[y * w + x] as i32 + b[y * w + x] as i32;
+                pic[y * stride + x] = ((v + off) >> shift).clamp(0, max) as u16;
+            }
+        }
+    }
+
+    /// aarch64: every new luma arm -- fused `Uni`/`Bi` output in horizontal,
+    /// vertical, symmetric vertical and 2-D kernels, 8-wide and 4-wide vectors
+    /// and the scalar tails -- against the scalar oracle, for all block widths
+    /// 4..64, odd and even heights, every fractional position and all three
+    /// bit depths.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[test]
+    fn neon_luma_all_modes_match_scalar() {
+        let mut st = 0x2468_ace1u32;
+        let mut checked = 0usize;
+        for &bd in &[8u8, 10, 12] {
+            let max = (1u16 << bd) - 1;
+            for &(w, h) in &[(4usize, 4usize), (4, 5), (8, 4), (8, 7), (16, 8), (16, 9), (12, 16), (24, 8), (32, 8), (32, 32), (64, 4), (64, 64)] {
+                let stride = w + 7 + 5;
+                let src = random_plane(&mut st, stride * (h + 7) + 8, max);
+                for fy in 0..4 {
+                    for fx in 0..4 {
+                        let mut tmp = vec![0i16; w * (h + 7)];
+                        let mut pred = vec![0i16; w * h];
+                        let mut want = vec![0i16; w * h];
+                        let mut t1 = vec![0i16; w * (h + 7)];
+                        interp_luma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Pred);
+                        interp_scalar_ref::<8>(&src, stride, fx, fy, w, h, bd, &LUMA_FILTER, &mut want, &mut t1);
+                        assert_eq!(want, pred, "pred {w}x{h} bd={bd} frac=({fx},{fy})");
+
+                        // The other list is the same block at the mirrored
+                        // fractional position, so bi-prediction sees two
+                        // independent intermediates.
+                        let mut other = vec![0i16; w * h];
+                        let mut t2 = vec![0i16; w * (h + 7)];
+                        interp_scalar_ref::<8>(&src, stride, fy, fx, w, h, bd, &LUMA_FILTER, &mut other, &mut t2);
+
+                        let ps = w + 5;
+                        let mut uni = vec![0u16; ps * h];
+                        let mut want_uni = vec![0u16; ps * h];
+                        interp_luma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Uni { pic: &mut uni, stride: ps });
+                        put_uni_ref(&mut want_uni, ps, &want, w, h, bd);
+                        assert_eq!(want_uni, uni, "uni {w}x{h} bd={bd} frac=({fx},{fy})");
+
+                        let mut bi = vec![0u16; ps * h];
+                        let mut want_bi = vec![0u16; ps * h];
+                        interp_luma(
+                            &src,
+                            stride,
+                            fx,
+                            fy,
+                            w,
+                            h,
+                            bd,
+                            &mut pred,
+                            &mut tmp,
+                            Out::Bi {
+                                pic: &mut bi,
+                                stride: ps,
+                                other: &other,
+                            },
+                        );
+                        put_bi_ref(&mut want_bi, ps, &want, &other, w, h, bd);
+                        assert_eq!(want_bi, bi, "bi {w}x{h} bd={bd} frac=({fx},{fy})");
+                        checked += 3;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 12 * 16 * 3, "sweep collapsed to {checked} cases");
+    }
+
+    /// aarch64: the same differential sweep for chroma, including the 4-wide
+    /// path, the scalar tails, every eighth-sample position and all three Out
+    /// modes at bit depths 8, 10 and 12.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[test]
+    fn neon_chroma_all_modes_match_scalar() {
+        let mut st = 0x1357_9bdfu32;
+        let mut checked = 0usize;
+        for &bd in &[8u8, 10, 12] {
+            let max = (1u16 << bd) - 1;
+            for &(w, h) in &[(2usize, 2usize), (4, 4), (4, 5), (8, 4), (8, 7), (16, 8), (12, 4), (24, 8), (32, 16), (64, 8)] {
+                let stride = w + 3 + 5;
+                let src = random_plane(&mut st, stride * (h + 3) + 8, max);
+                for fy in 0..8 {
+                    for fx in 0..8 {
+                        let mut tmp = vec![0i16; w * (h + 3)];
+                        let mut pred = vec![0i16; w * h];
+                        let mut want = vec![0i16; w * h];
+                        let mut t1 = vec![0i16; w * (h + 3)];
+                        interp_chroma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Pred);
+                        interp_scalar_ref::<4>(&src, stride, fx, fy, w, h, bd, &CHROMA_FILTER, &mut want, &mut t1);
+                        assert_eq!(want, pred, "pred {w}x{h} bd={bd} frac=({fx},{fy})");
+
+                        let mut other = vec![0i16; w * h];
+                        let mut t2 = vec![0i16; w * (h + 3)];
+                        interp_scalar_ref::<4>(&src, stride, fy, fx, w, h, bd, &CHROMA_FILTER, &mut other, &mut t2);
+
+                        let ps = w + 5;
+                        let mut uni = vec![0u16; ps * h];
+                        let mut want_uni = vec![0u16; ps * h];
+                        interp_chroma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Uni { pic: &mut uni, stride: ps });
+                        put_uni_ref(&mut want_uni, ps, &want, w, h, bd);
+                        assert_eq!(want_uni, uni, "uni {w}x{h} bd={bd} frac=({fx},{fy})");
+
+                        let mut bi = vec![0u16; ps * h];
+                        let mut want_bi = vec![0u16; ps * h];
+                        interp_chroma(
+                            &src,
+                            stride,
+                            fx,
+                            fy,
+                            w,
+                            h,
+                            bd,
+                            &mut pred,
+                            &mut tmp,
+                            Out::Bi {
+                                pic: &mut bi,
+                                stride: ps,
+                                other: &other,
+                            },
+                        );
+                        put_bi_ref(&mut want_bi, ps, &want, &other, w, h, bd);
+                        assert_eq!(want_bi, bi, "bi {w}x{h} bd={bd} frac=({fx},{fy})");
+                        checked += 3;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 10 * 64 * 3, "sweep collapsed to {checked} cases");
+    }
+
+    /// aarch64: the palindromic vertical fold against the scalar oracle over
+    /// every height 1..=17 (the two-row body and the odd-row tail), widths that
+    /// straddle the 8- and 4-lane boundaries, both palindromic filters and all
+    /// three bit depths.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[test]
+    fn neon_fir_v_sym_matches_scalar() {
+        let mut st = 0x5717_c0deu32;
+        let mut checked = 0usize;
+        for &bd in &[8u8, 10, 12] {
+            let max = (1u16 << bd) - 1;
+            let shift = (bd as u32).saturating_sub(8).min(4);
+            for w in [1usize, 3, 4, 7, 8, 9, 16, 17, 31, 32, 48] {
+                for h in 1usize..=17 {
+                    let stride = w + 13;
+                    let src = random_plane(&mut st, stride * (h + 8) + 16, max);
+                    let mut a = vec![0i16; w * h];
+                    let mut b = vec![0i16; w * h];
+                    fir_v_u16_scalar::<8>(&src, stride, &LUMA_FILTER[2], w, h, shift, &mut a, w);
+                    // SAFETY: `src` holds `stride * (h + 7) + w` samples, taps
+                    // are palindromic, and `bd <= 12 <= 14`.
+                    unsafe {
+                        arm::fir_v_neon_sym::<8, 0>(as_i16(&src).as_ptr(), stride, &LUMA_FILTER[2], w, h, shift, b.as_mut_ptr(), w, &arm::OutPtr::NONE);
+                    }
+                    assert_eq!(a, b, "luma f2 {w}x{h} bd={bd}");
+
+                    let mut c = vec![0i16; w * h];
+                    let mut d = vec![0i16; w * h];
+                    fir_v_u16_scalar::<4>(&src, stride, &CHROMA_FILTER[4], w, h, shift, &mut c, w);
+                    // SAFETY: as above; the 4-tap window is strictly smaller.
+                    unsafe {
+                        arm::fir_v_neon_sym::<4, 0>(as_i16(&src).as_ptr(), stride, &CHROMA_FILTER[4], w, h, shift, d.as_mut_ptr(), w, &arm::OutPtr::NONE);
+                    }
+                    assert_eq!(c, d, "chroma fC4 {w}x{h} bd={bd}");
+                    checked += 2;
+                }
+            }
+        }
+        assert!(checked >= 3 * 11 * 17 * 2, "sweep collapsed to {checked} cases");
+    }
+
+    /// aarch64: the folded vertical kernel's fused `Uni` / `Bi` epilogues
+    /// against the scalar oracle over an odd height and the 4-, 8- and 16-wide
+    /// shapes, including the scalar tail.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[test]
+    fn neon_fir_v_sym_fused_matches_scalar() {
+        let mut st = 0x0bad_f00du32;
+        let mut checked = 0usize;
+        for &bd in &[8u8, 10, 12] {
+            let max = (1u16 << bd) - 1;
+            for &(w, h) in &[(1usize, 1usize), (3, 5), (4, 3), (8, 5), (9, 7), (16, 9), (17, 11), (32, 3)] {
+                let stride = w + 13;
+                let src = random_plane(&mut st, stride * (h + 8) + 16, max);
+                let ps = w + 5;
+                let other: Vec<i16> = (0..w * h).map(|i| ((i * 53 + 17) % 9000) as i16 - 4500).collect();
+                let mut pred = vec![0i16; w * h];
+                let mut tmp = vec![0i16; w * (h + 8)];
+                let mut uni = vec![0u16; ps * h];
+                let mut bi = vec![0u16; ps * h];
+                let mut want_uni = vec![0u16; ps * h];
+                let mut want_bi = vec![0u16; ps * h];
+                interp_luma(&src, stride, 0, 2, w, h, bd, &mut pred, &mut tmp, Out::Pred);
+                put_uni_ref(&mut want_uni, ps, &pred, w, h, bd);
+                put_bi_ref(&mut want_bi, ps, &pred, &other, w, h, bd);
+                interp_luma(&src, stride, 0, 2, w, h, bd, &mut pred, &mut tmp, Out::Uni { pic: &mut uni, stride: ps });
+                interp_luma(
+                    &src,
+                    stride,
+                    0,
+                    2,
+                    w,
+                    h,
+                    bd,
+                    &mut pred,
+                    &mut tmp,
+                    Out::Bi {
+                        pic: &mut bi,
+                        stride: ps,
+                        other: &other,
+                    },
+                );
+                assert_eq!(want_uni, uni, "sym uni {w}x{h} bd={bd}");
+                assert_eq!(want_bi, bi, "sym bi {w}x{h} bd={bd}");
+
+                // Chroma fC4 is the other palindrome; its pure-vertical arm
+                // takes the folded kernel too.
+                let cstride = w + 9;
+                let csrc = random_plane(&mut st, cstride * (h + 4) + 8, max);
+                let mut cpred = vec![0i16; w * h];
+                let mut ctmp = vec![0i16; w * (h + 4)];
+                let mut cuni = vec![0u16; ps * h];
+                let mut cbi = vec![0u16; ps * h];
+                let mut want_cuni = vec![0u16; ps * h];
+                let mut want_cbi = vec![0u16; ps * h];
+                interp_chroma(&csrc, cstride, 0, 4, w, h, bd, &mut cpred, &mut ctmp, Out::Pred);
+                put_uni_ref(&mut want_cuni, ps, &cpred, w, h, bd);
+                put_bi_ref(&mut want_cbi, ps, &cpred, &other, w, h, bd);
+                interp_chroma(&csrc, cstride, 0, 4, w, h, bd, &mut cpred, &mut ctmp, Out::Uni { pic: &mut cuni, stride: ps });
+                interp_chroma(
+                    &csrc,
+                    cstride,
+                    0,
+                    4,
+                    w,
+                    h,
+                    bd,
+                    &mut cpred,
+                    &mut ctmp,
+                    Out::Bi {
+                        pic: &mut cbi,
+                        stride: ps,
+                        other: &other,
+                    },
+                );
+                assert_eq!(want_cuni, cuni, "chroma sym uni {w}x{h} bd={bd}");
+                assert_eq!(want_cbi, cbi, "chroma sym bi {w}x{h} bd={bd}");
+                checked += 4;
+            }
+        }
+        assert!(checked >= 3 * 8 * 4, "sweep collapsed to {checked} cases");
+    }
+
+    /// aarch64: extreme sample patterns stress the clip/saturation ordering of
+    /// the fused epilogue: all-max, all-zero and alternating high/low rows make
+    /// the vertical sum negative or far above `i16`, where a wrong saturation
+    /// order would show up only on non-random data.
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[test]
+    fn neon_fused_clip_patterns_match_scalar() {
+        for &bd in &[8u8, 10, 12] {
+            let max = (1u16 << bd) - 1;
+            let (w, h) = (16usize, 20usize);
+            let stride = w + 15;
+            for pat in 0..4 {
+                let src: Vec<u16> = (0..stride * (h + 15))
+                    .map(|i| {
+                        let (y, x) = (i / stride, i % stride);
+                        match pat {
+                            0 => max,
+                            1 => 0,
+                            2 => {
+                                if (x + y) % 2 == 0 {
+                                    max
+                                } else {
+                                    0
+                                }
+                            }
+                            _ => {
+                                if y % 2 == 0 {
+                                    max
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                let ps = w + 5;
+                for &(fx, fy) in &[(0usize, 2usize), (0, 4), (2, 0), (1, 2), (3, 3), (0, 0)] {
+                    let mut tmp = vec![0i16; w * (h + 8)];
+                    let mut pred = vec![0i16; w * h];
+                    let mut want = vec![0i16; w * h];
+                    let mut t1 = vec![0i16; w * (h + 8)];
+                    interp_chroma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Pred);
+                    interp_scalar_ref::<4>(&src, stride, fx, fy, w, h, bd, &CHROMA_FILTER, &mut want, &mut t1);
+                    assert_eq!(want, pred, "pattern {pat} bd={bd} frac=({fx},{fy})");
+
+                    let other: Vec<i16> = (0..w * h).map(|i| if i % 3 == 0 { i16::MIN / 2 } else { i16::MAX / 2 }).collect();
+                    let mut uni = vec![0u16; ps * h];
+                    let mut bi = vec![0u16; ps * h];
+                    let mut want_uni = vec![0u16; ps * h];
+                    let mut want_bi = vec![0u16; ps * h];
+                    put_uni_ref(&mut want_uni, ps, &want, w, h, bd);
+                    put_bi_ref(&mut want_bi, ps, &want, &other, w, h, bd);
+                    interp_chroma(&src, stride, fx, fy, w, h, bd, &mut pred, &mut tmp, Out::Uni { pic: &mut uni, stride: ps });
+                    interp_chroma(
+                        &src,
+                        stride,
+                        fx,
+                        fy,
+                        w,
+                        h,
+                        bd,
+                        &mut pred,
+                        &mut tmp,
+                        Out::Bi {
+                            pic: &mut bi,
+                            stride: ps,
+                            other: &other,
+                        },
+                    );
+                    assert_eq!(want_uni, uni, "pattern {pat} bd={bd} frac=({fx},{fy}) uni");
+                    assert_eq!(want_bi, bi, "pattern {pat} bd={bd} frac=({fx},{fy}) bi");
+                }
+            }
+        }
     }
 }

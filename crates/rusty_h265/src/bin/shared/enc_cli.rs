@@ -1,0 +1,242 @@
+//! Raw-YUV -> HEVC command line for `rusty_h265 encode` / `--encode` and the
+//! `rusty_h265_enc` alias. Shared by both binaries through `#[path]`.
+
+use std::io::Write;
+
+fn usage(prog: &str) {
+    eprintln!("usage: {prog} <in.yuv> <out.hevc> --width W --height H [options]");
+    eprintln!("       (or: {prog} encode <in.yuv> <out.hevc> --width W --height H [options])");
+    eprintln!("options:");
+    eprintln!("  --width W, --height H     coded picture size in luma samples (required)");
+    eprintln!("  --qp Q                    quantisation parameter 0..=51 (default 26)");
+    eprintln!("  --fps N[/D]               frame rate for the SPS timing info (default 30)");
+    eprintln!("  --input-format F          yuv420p (default), yuv420p10le, yuv420p12le,");
+    eprintln!("                            yuv444p, yuv444p10le, yuv444p12le, gray, gray10le, gray12le");
+    eprintln!("  --bit-depth B             override bit depth 8/10/12 (default from format)");
+    eprintln!("  --threads N               encoder worker count (currently ignored; output is deterministic)");
+    eprintln!("  --help                    this text");
+}
+
+fn parse_usize(flag: &str, v: Option<&String>) -> usize {
+    match v.map(|s| s.parse::<usize>()) {
+        Some(Ok(n)) => n,
+        _ => {
+            eprintln!("{flag}: expected a non-negative integer");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// If `args` select encode mode, run it and exit. Returns false for decode.
+pub fn maybe_encode(args: &[String], prog: &str) -> bool {
+    let mut mode = false;
+    if args.iter().skip(1).any(|a| a == "--encode" || a == "-e" || a == "encode") {
+        mode = true;
+    }
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") && mode {
+        usage(prog);
+        std::process::exit(0);
+    }
+    if !mode {
+        return false;
+    }
+    run(args, prog, true);
+    true
+}
+
+/// Entry point for the `rusty_h265_enc` alias: always encode mode.
+pub fn run_enc(args: &[String], prog: &str) {
+    let mut a: Vec<String> = vec![args.first().cloned().unwrap_or_default()];
+    a.extend_from_slice(&args[1..]);
+    if !a.iter().skip(1).any(|x| x == "--help" || x == "-h") {
+        a.push("--encode".to_string());
+    }
+    run(&a, prog, false);
+}
+
+/// Parse and run encode mode; exits the process.
+fn run(args: &[String], prog: &str, invoke_mode: bool) {
+    let mut positional: Vec<String> = Vec::new();
+    let mut width: Option<usize> = None;
+    let mut height: Option<usize> = None;
+    let mut qp: i32 = 26;
+    let mut fps_num: u32 = 30;
+    let mut fps_den: u32 = 1;
+    let mut fmt = String::from("yuv420p");
+    let mut bit_depth: Option<u8> = None;
+    let mut help = false;
+    let mut i = 1usize;
+    // Skip the mode word / flag at position 1.
+    if args.get(1).is_some_and(|x| x == "encode" || x == "--encode" || x == "-e") {
+        i = 2;
+    }
+    let take_value = |i: &mut usize, inline: Option<&str>| -> Option<String> {
+        if let Some(v) = inline {
+            return Some(v.to_string());
+        }
+        *i += 1;
+        args.get(*i).cloned()
+    };
+    while i < args.len() {
+        let a = &args[i];
+        let (flag, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        match flag {
+            "--help" | "-h" => help = true,
+            "--encode" | "-e" | "encode" => {}
+            "--width" | "-w" => width = Some(parse_usize("--width", take_value(&mut i, inline).as_ref())),
+            "--height" => height = Some(parse_usize("--height", take_value(&mut i, inline).as_ref())),
+            "--qp" | "-q" => {
+                qp = match take_value(&mut i, inline).and_then(|s| s.parse::<i32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--qp: expected an integer 0..=51");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--fps" => {
+                let v = take_value(&mut i, inline).unwrap_or_default();
+                let (n, d) = match v.split_once('/') {
+                    Some((n, d)) => (n.parse::<u32>().ok(), d.parse::<u32>().ok()),
+                    None => (v.parse::<u32>().ok(), Some(1)),
+                };
+                match (n, d) {
+                    (Some(n), Some(d)) if n > 0 && d > 0 => {
+                        fps_num = n;
+                        fps_den = d;
+                    }
+                    _ => {
+                        eprintln!("--fps: expected N or N/D, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--input-format" | "--pix-fmt" | "--format" => fmt = take_value(&mut i, inline).unwrap_or_default(),
+            "--bit-depth" => {
+                bit_depth = Some(match take_value(&mut i, inline).and_then(|s| s.parse::<u8>().ok()) {
+                    Some(b @ (8 | 10 | 12)) => b,
+                    _ => {
+                        eprintln!("--bit-depth: expected 8, 10 or 12");
+                        std::process::exit(2);
+                    }
+                });
+            }
+            "--threads" | "-t" | "--isa" => {
+                let _ = take_value(&mut i, inline);
+            }
+            _ if a.starts_with('-') && a != "-" => {
+                eprintln!("{prog}: unknown option {a:?}");
+                usage(prog);
+                std::process::exit(2);
+            }
+            _ => positional.push(a.clone()),
+        }
+        i += 1;
+    }
+    let _ = invoke_mode;
+    if help || positional.len() < 2 {
+        usage(prog);
+        std::process::exit(if help { 0 } else { 2 });
+    }
+    let (Some(width), Some(height)) = (width, height) else {
+        eprintln!("{prog}: --width and --height are required");
+        usage(prog);
+        std::process::exit(2);
+    };
+    let (chroma_format_idc, fmt_depth): (u8, u8) = match fmt.as_str() {
+        "yuv420p" | "yuv420" | "420" => (1, 8),
+        "yuv420p10le" | "yuv420p10" => (1, 10),
+        "yuv420p12le" | "yuv420p12" => (1, 12),
+        "yuv444p" | "yuv444" | "444" => (3, 8),
+        "yuv444p10le" | "yuv444p10" => (3, 10),
+        "yuv444p12le" | "yuv444p12" => (3, 12),
+        "gray" | "yuv400p" | "400" => (0, 8),
+        "gray10le" | "gray10" | "yuv400p10le" => (0, 10),
+        "gray12le" | "gray12" | "yuv400p12le" => (0, 12),
+        other => {
+            eprintln!("--input-format: unsupported format {other:?}");
+            std::process::exit(2);
+        }
+    };
+    let bit_depth = bit_depth.unwrap_or(fmt_depth);
+    // A --bit-depth override keeps the chroma family but changes the sample
+    // width; reject mismatches between a 10/12-bit format tag and an 8-bit
+    // override only when it would silently reinterpret bytes.
+    if bit_depth != fmt_depth {
+        eprintln!("--bit-depth {bit_depth} conflicts with --input-format {fmt:?}");
+        std::process::exit(2);
+    }
+    let cfg = rusty_h265::encoder::EncoderConfig {
+        width,
+        height,
+        chroma_format_idc,
+        bit_depth_luma: bit_depth,
+        bit_depth_chroma: bit_depth,
+        qp,
+        fps_num,
+        fps_den,
+    };
+    if let Err(e) = cfg.validate() {
+        eprintln!("{prog}: {e}");
+        std::process::exit(2);
+    }
+    let cfg_for_size = cfg;
+    let data = match std::fs::read(&positional[0]) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("read {}: {e}", positional[0]);
+            std::process::exit(2);
+        }
+    };
+    let bytes_per = if bit_depth > 8 { 2 } else { 1 };
+    let samples_luma = width * height;
+    let samples_chroma = match chroma_format_idc {
+        0 => 0,
+        1 => (width / 2) * (height / 2),
+        _ => width * height,
+    };
+    let frame_bytes = (samples_luma + 2 * samples_chroma) * bytes_per;
+    if frame_bytes == 0 || data.len() % frame_bytes != 0 {
+        eprintln!("{prog}: input is {} bytes, not a whole number of {width}x{height} {fmt} frames ({frame_bytes} bytes each)", data.len());
+        std::process::exit(2);
+    }
+    let frames: Vec<Vec<u8>> = data.chunks_exact(frame_bytes).map(<[u8]>::to_vec).collect();
+    let t0 = std::time::Instant::now();
+    let stream = match rusty_h265::encoder::encode_all(&cfg_for_size, &frames) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{prog}: encode failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if positional[1] != "-" {
+        let mut f = match std::fs::File::create(&positional[1]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("create {}: {e}", positional[1]);
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = f.write_all(&stream) {
+            eprintln!("write {}: {e}", positional[1]);
+            std::process::exit(1);
+        }
+    }
+    println!(
+        "encoded frames={} bytes={} width={} height={} qp={} bit_depth={} chroma_format_idc={} fps={}/{} encode_ms={:.1}",
+        frames.len(),
+        stream.len(),
+        width,
+        height,
+        qp,
+        bit_depth,
+        chroma_format_idc,
+        fps_num,
+        fps_den,
+        ms
+    );
+}

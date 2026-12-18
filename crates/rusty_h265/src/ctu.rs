@@ -20,6 +20,24 @@ use crate::ps::{Pps, ScalingList, Sps, TileLayout};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{DIAG_4X4, DIAG_8X8};
 
+/// Bring-up trace switches, cached once: `SliceDecoder::new` runs per slice
+/// (and per worker in the threaded decoder), and a `getenv` there is both
+/// needless work and a shared lock across threads.
+#[inline]
+fn env_flag(name: &str) -> bool {
+    match name {
+        "RH265_DBG_CU" => {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some())
+        }
+        "RH265_DBG_SUB" => {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some())
+        }
+        _ => std::env::var_os(name).is_some(),
+    }
+}
+
 /// `part_mode` (Table 7-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartMode {
@@ -459,8 +477,8 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             cu_qp_offset_c: [0; 2],
             coeffs: vec![0; 32 * 32],
             itx_tmp: vec![0; 32 * 32],
-            dbg_cu: std::env::var_os("RH265_DBG_CU").is_some(),
-            dbg_sub: std::env::var_os("RH265_DBG_SUB").is_some(),
+            dbg_cu: env_flag("RH265_DBG_CU"),
+            dbg_sub: env_flag("RH265_DBG_SUB"),
             ablate: inp.ablate,
             scratch: crate::mcscratch::McScratch::new(),
             iref: crate::intra::RefSamples::new(),
@@ -771,15 +789,24 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
     /// whether the cbf rule applies (§8.7.2.3: an internal prediction block
     /// edge is not a transform block edge). Only the 8x8 grid is filtered, so
     /// edges off it are skipped here exactly as the old scan skipped them.
+    #[inline(always)]
     fn bs_edges(&mut self, x: usize, y: usize, w: usize, h: usize, left: bool, top: bool, tu_edge: bool) {
         if self.sh.deblocking_filter_disabled {
             return;
         }
         let st = &mut *self.st;
         let w4 = st.w4;
-        let cq = st.ctb_of(x, y);
         let lfs = self.sh.loop_filter_across_slices_enabled;
-        if left && x > 0 && x % 8 == 0 {
+        // Only the 8x8 grid is filtered; most transform/prediction blocks have
+        // neither edge on it, and used to derive the CTB index before finding
+        // that out.
+        let on_left = left && x > 0 && x % 8 == 0;
+        let on_top = top && y > 0 && y % 8 == 0;
+        if !(on_left || on_top) {
+            return;
+        }
+        let cq = st.ctb_of(x, y);
+        if on_left {
             let cp = st.ctb_of(x - 1, y);
             if crate::filters::edge_allowed(st, self.pps, cp, cq, lfs) {
                 let mut q = st.idx4(x, y);
@@ -792,7 +819,7 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                 }
             }
         }
-        if top && y > 0 && y % 8 == 0 {
+        if on_top {
             let cp = st.ctb_of(x, y - 1);
             if crate::filters::edge_allowed(st, self.pps, cp, cq, lfs) {
                 let q0 = st.idx4(x, y);

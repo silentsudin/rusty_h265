@@ -1,0 +1,338 @@
+//! HEVC CABAC arithmetic encoder (§9.3.4.3).
+//!
+//! The arithmetic core is the standard 9-bit-range binary coder: a 32-bit
+//! `low`, a 9-bit `range`, byte stuffing for the 0xff carry chain, and the
+//! terminate bin that ends a slice segment. Context state uses the same
+//! `(pStateIdx << 1) | valMps` byte the decoder's [`crate::cabac::Contexts`]
+//! stores, and the same `RANGE_LPS` / `STATE_TRANS` tables, so encoder and
+//! decoder cannot drift.
+
+use crate::cabac::{Contexts, RANGE_LPS, STATE_TRANS};
+
+/// Arithmetic encoder for one slice segment's CABAC payload.
+pub(crate) struct CabacEncoder {
+    /// Context models, indexed like the decoder's.
+    pub ctx: Contexts,
+    low: u32,
+    range: u32,
+    bits_left: i32,
+    buffered_byte: u8,
+    num_buffered_bytes: u32,
+    out: Vec<u8>,
+}
+
+impl CabacEncoder {
+    /// Start a slice segment. `ctx` must be initialised exactly as the
+    /// decoder initialises it for the slice (`Contexts::init(init_type, qp)`).
+    pub(crate) fn new(ctx: Contexts) -> Self {
+        Self {
+            ctx,
+            low: 0,
+            range: 510,
+            // The first `writeOut` must not happen until 12 bits of headroom
+            // have accumulated; negative `bits_left` counts that headroom.
+            bits_left: -12,
+            buffered_byte: 0xff,
+            num_buffered_bytes: 0,
+            out: Vec::new(),
+        }
+    }
+
+    /// Put a leading 0xff-free byte into the output with the deferred-carry
+    /// chain: `lead_byte` is at most 9 bits (the low 8 bits plus a carry bit).
+    fn write_out(&mut self) {
+        let lead_byte = self.low >> (13 + self.bits_left);
+        let low_mask = u32::MAX >> (11 + 8 - self.bits_left);
+        self.bits_left -= 8;
+        self.low &= low_mask;
+        if lead_byte == 0xff {
+            self.num_buffered_bytes += 1;
+        } else {
+            if self.num_buffered_bytes > 0 {
+                let carry = lead_byte >> 8;
+                let mut byte = self.buffered_byte.wrapping_add(carry as u8);
+                self.out.push(byte);
+                byte = 0xffu8.wrapping_add(carry as u8);
+                let mut n = self.num_buffered_bytes;
+                while n > 1 {
+                    self.out.push(byte);
+                    n -= 1;
+                }
+            }
+            self.num_buffered_bytes = 1;
+            self.buffered_byte = lead_byte as u8;
+        }
+    }
+
+    /// One context-coded decision. `ctx_idx` indexes the decoder's context
+    /// layout; `bin` is 0 or 1.
+    #[inline]
+    pub(crate) fn bin(&mut self, ctx_idx: usize, bin: u8) {
+        debug_assert!(bin <= 1);
+        let ctx_idx = ctx_idx & (crate::cabac::CTX_PAD - 1);
+        let mstate = self.ctx.0[ctx_idx];
+        let p = (mstate >> 1) as usize;
+        let mps = mstate & 1;
+        // Context transition: MPS keeps its symbol, LPS flips MPS only in
+        // state 0 (matching the decoder's FUSED table).
+        self.ctx.0[ctx_idx] = if bin == mps {
+            (STATE_TRANS[p][1] << 1) | mps
+        } else {
+            let new_mps = if p == 0 { 1 - mps } else { mps };
+            (STATE_TRANS[p][0] << 1) | new_mps
+        };
+        let lps = u32::from(RANGE_LPS[p][((self.range >> 6) & 3) as usize]);
+        self.range -= lps;
+        if bin != mps {
+            self.low = self.low.wrapping_add(self.range);
+            self.range = lps;
+        }
+        // Renormalise: shift by the number of leading zeros the new range
+        // needs. Do the shifts as one group and emit at most one byte, like
+        // the reference encoder; emitting after each individual shift changes
+        // where the 0xff carry chain lands (and with it the final low bits
+        // the terminate bin tests).
+        let mut n = 0i32;
+        while self.range < 256 {
+            self.range <<= 1;
+            n += 1;
+        }
+        self.low <<= n;
+        self.bits_left += n;
+        if self.bits_left >= 0 {
+            self.write_out();
+        }
+    }
+
+    /// One equiprobable (bypass) bin.
+    #[inline]
+    pub(crate) fn bypass(&mut self, bin: u8) {
+        debug_assert!(bin <= 1);
+        self.low <<= 1;
+        if bin != 0 {
+            self.low = self.low.wrapping_add(self.range);
+        }
+        self.bits_left += 1;
+        if self.bits_left >= 0 {
+            self.write_out();
+        }
+    }
+
+    /// `n` equiprobable bins, MSB first (`n <= 32`).
+    #[inline]
+    pub(crate) fn bypass_bits(&mut self, n: u32, value: u32) {
+        let mut left = n;
+        while left > 8 {
+            left -= 8;
+            let pattern = (value >> left) & 0xff;
+            self.low <<= 8;
+            self.low = self.low.wrapping_add(self.range.wrapping_mul(pattern));
+            self.bits_left += 8;
+            if self.bits_left >= 0 {
+                self.write_out();
+            }
+        }
+        let mask = if left == 0 { 0 } else { (1u32 << left) - 1 };
+        self.low <<= left;
+        self.low = self.low.wrapping_add(self.range.wrapping_mul(value & mask));
+        self.bits_left += left as i32;
+        if self.bits_left >= 0 {
+            self.write_out();
+        }
+    }
+
+    /// Encode the terminate bin. `end == true` ends the slice segment; the
+    /// picture encoder calls this once after the last CTU.
+    pub(crate) fn terminate(&mut self) {
+        self.range -= 2;
+        self.low = self.low.wrapping_add(self.range);
+        self.low <<= 7;
+        self.range = 2 << 7;
+        self.bits_left += 7;
+        if self.bits_left >= 0 {
+            self.write_out();
+        }
+    }
+
+    /// Encode a terminate bin of 0: the slice/CTU continues. The picture
+    /// encoder emits one after every CTU except the last.
+    pub(crate) fn terminate_zero(&mut self) {
+        self.range -= 2;
+        if self.range < 256 {
+            self.low <<= 1;
+            self.range <<= 1;
+            self.bits_left += 1;
+            if self.bits_left >= 0 {
+                self.write_out();
+            }
+        }
+    }
+
+    /// Flush the arithmetic coder and return the CABAC bytes, including any
+    /// final partial byte and trailing zero bits. The byte stream starts at
+    /// the first byte after the byte-aligned slice header.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        // Round the discarded low byte up before flushing: `low >> 8` is the
+        // code value we emit, and truncating instead of rounding can land the
+        // decode just below a terminate-bin threshold (the last interval is
+        // only 2/256 wide). Adding 0xff lets the normal carry check below
+        // propagate an overflow into the buffered byte.
+        if self.low & 0xff != 0 {
+            self.low = self.low.wrapping_add(0xff);
+        }
+        if self.low >> (21 + self.bits_left) != 0 {
+            self.out.push(self.buffered_byte + 1);
+            while self.num_buffered_bytes > 1 {
+                self.out.push(0);
+                self.num_buffered_bytes -= 1;
+            }
+            self.low -= 1 << (21 + self.bits_left);
+        } else {
+            if self.num_buffered_bytes > 0 {
+                self.out.push(self.buffered_byte);
+            }
+            while self.num_buffered_bytes > 1 {
+                self.out.push(0xff);
+                self.num_buffered_bytes -= 1;
+            }
+        }
+        let nbits = 13 + self.bits_left;
+        debug_assert!(nbits >= 0);
+        let mut v = (self.low >> 8) as u64;
+        let mut left = nbits;
+        while left >= 8 {
+            left -= 8;
+            self.out.push(((v >> left) & 0xff) as u8);
+        }
+        if left > 0 {
+            // Pad the final byte with zeros, as the bitstream writer does.
+            let rem = (v & ((1u64 << left) - 1)) as u8;
+            self.out.push(rem << (8 - left));
+        }
+        let _ = &mut v;
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cabac::Cabac;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn roundtrip_context_and_bypass() {
+        for qp in [0, 10, 26, 40, 51] {
+            for seed in 1..=8u64 {
+                // Keep all bypass calls in the single-bit form for the mixed
+                // test so the expected stream is exact.
+                let mut rng = Rng(seed * 0x9e37_79b9 + qp as u64);
+                let mut enc = CabacEncoder::new(Contexts::init(0, qp));
+                let mut expect: Vec<(bool, usize, u8)> = Vec::new();
+                for i in 0..2000 {
+                    if i % 5 == 0 {
+                        let b = (rng.next() & 1) as u8;
+                        enc.bypass(b);
+                        expect.push((false, 0, b));
+                    } else if i % 37 == 0 {
+                        let k = 1 + (rng.next() % 12) as u32;
+                        let v = (rng.next() as u32) & ((1u32 << k) - 1);
+                        enc.bypass_bits(k, v);
+                        for j in (0..k).rev() {
+                            expect.push((false, 0, ((v >> j) & 1) as u8));
+                        }
+                    } else {
+                        let ctx = (rng.next() % 157) as usize;
+                        let b = (rng.next() & 1) as u8;
+                        enc.bin(ctx, b);
+                        expect.push((true, ctx, b));
+                    }
+                }
+                enc.terminate();
+                let bytes = enc.finish();
+                let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, qp));
+                for (i, &(is_ctx, ctx, want)) in expect.iter().enumerate() {
+                    let got = if is_ctx { dec.decode(ctx) as u8 } else { dec.bypass() as u8 };
+                    assert_eq!(got, want, "qp={qp} seed={seed} bin {i} ctx={ctx}");
+                }
+                assert!(dec.terminate(), "qp={qp} seed={seed}: decoder terminate false");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_terminate_continues_cleanly() {
+        // A slice with several CTUs: terminate(0) between them must decode as
+        // false and leave the engine usable; the final terminate(1) as true.
+        for seed in 1..=6u64 {
+            let mut rng = Rng(seed * 0x1234_5678);
+            let mut enc = CabacEncoder::new(Contexts::init(0, 26));
+            let mut expect: Vec<(bool, usize, u8)> = Vec::new();
+            for ctu in 0..8 {
+                for i in 0..300 {
+                    if i % 11 == 0 {
+                        let b = (rng.next() & 1) as u8;
+                        enc.bypass(b);
+                        expect.push((false, 0, b));
+                    } else {
+                        let ctx = (rng.next() % 157) as usize;
+                        let b = (rng.next() & 1) as u8;
+                        enc.bin(ctx, b);
+                        expect.push((true, ctx, b));
+                    }
+                }
+                if ctu != 7 {
+                    enc.terminate_zero();
+                } else {
+                    enc.terminate();
+                }
+            }
+            let bytes = enc.finish();
+            let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, 26));
+            let mut at = 0usize;
+            for ctu in 0..8 {
+                for _ in 0..300 {
+                    let (is_ctx, ctx, want) = expect[at];
+                    at += 1;
+                    let got = if is_ctx { dec.decode(ctx) as u8 } else { dec.bypass() as u8 };
+                    assert_eq!(got, want, "seed={seed} ctu={ctu} bin={at}");
+                }
+                let term = dec.terminate();
+                assert_eq!(term, ctu == 7, "seed={seed} ctu={ctu}");
+            }
+        }
+    }
+
+    #[test]
+    fn roundtrip_bypass_bits_only() {
+        for seed in 1..=5u64 {
+            let mut rng = Rng(seed);
+            let mut enc = CabacEncoder::new(Contexts::init(0, 26));
+            let mut expect = Vec::new();
+            for _ in 0..500 {
+                let k = 1 + (rng.next() % 32) as u32;
+                let v = (rng.next() as u32) & if k == 32 { u32::MAX } else { (1u32 << k) - 1 };
+                enc.bypass_bits(k, v);
+                for j in (0..k).rev() {
+                    expect.push(((v >> j) & 1) as u8);
+                }
+            }
+            enc.terminate();
+            let bytes = enc.finish();
+            let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, 26));
+            for (i, &want) in expect.iter().enumerate() {
+                assert_eq!(dec.bypass() as u8, want, "seed={seed} bin {i}");
+            }
+            assert!(dec.terminate());
+        }
+    }
+}

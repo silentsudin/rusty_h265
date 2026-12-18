@@ -831,25 +831,31 @@ impl<const R: bool> SliceDecoder<'_, R> {
                         accel::census::bump(&accel::census::RES_SIG_SCANNED, 1);
                     }
                     let np = nn_ as usize;
+                    // Branchless append. A significant flag is close to a coin
+                    // flip on dense residual, so the `if s` this replaces was
+                    // the most mispredicted branch in `residual_block` (29 of
+                    // 115 self samples on the 20 s 720p clip). The store always
+                    // lands at the next free slot -- `nsig <= 16` and the loop
+                    // has at most 16 positions, so the masked index is the slot
+                    // a hit would use -- and a miss simply leaves it to be
+                    // overwritten; only `nsig` advances on a hit.
                     let s = if np > 0 || !infer_sb_dc {
                         if accel::census::ALWAYS {
                             accel::census::bump(&accel::census::RES_SIG_CTX, 1);
                         }
                         let sig_ctx = if dc_sb && np == 0 { 0 } else { sig_row[np & 15] as usize + sig_off };
-                        let b = cab.decode(sig_base + sig_ctx) == 1;
-                        if b {
-                            infer_sb_dc = false;
-                        }
-                        b
+                        cab.decode(sig_base + sig_ctx) as usize
                     } else {
                         // n == 0 with inferSbDcSigCoeffFlag: inferred 1
-                        true
+                        1
                     };
-                    if s {
-                        sig_pos[nsig & 15] = np as u8;
-                        // At most one per position of the 4x4 sub-block: <= 16.
-                        nsig = nsig.wrapping_add(1);
-                    }
+                    // §9.3.4.2.5: a coded 1 among the non-DC positions cancels
+                    // the DC inference. Written as a mask so the coin-flip
+                    // result reaches no branch; the flag is read only at np == 0.
+                    infer_sb_dc &= s == 0;
+                    sig_pos[nsig & 15] = np as u8;
+                    // At most one per position of the 4x4 sub-block: <= 16.
+                    nsig = nsig.wrapping_add(s);
                     nn_ -= 1;
                 }
             }

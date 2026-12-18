@@ -339,7 +339,10 @@ impl<'a> Cabac<'a> {
             range: 510,
             ctx,
             #[cfg(feature = "cabac-trace")]
-            trace: std::env::var_os("RH265_CABAC_TRACE").is_some(),
+            trace: {
+                static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *F.get_or_init(|| std::env::var_os("RH265_CABAC_TRACE").is_some())
+            },
             #[cfg(feature = "cabac-trace")]
             sym: 0,
         };

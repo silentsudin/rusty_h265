@@ -115,6 +115,7 @@ const fn build_tx() -> [i32; 256] {
 static TX_BY_TD: [i32; 256] = build_tx();
 
 /// §8.5.3.2.7 / 8.5.3.2.8 motion vector scaling by POC distances.
+#[inline(always)]
 fn scale_mv(mv: [i32; 2], td: i32, tb: i32) -> [i32; 2] {
     let td = td.clamp(-128, 127);
     let tb = tb.clamp(-128, 127);
@@ -377,23 +378,27 @@ impl<const R: bool> SliceDecoder<'_, R> {
     /// by the runtime stride per read -- five candidates per prediction block
     /// in `merge_motion`, five positions read up to twice each in `amvp`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn pb_avail(&self, ac: &AvailAt, xcb: usize, ycb: usize, ncb: usize, w: usize, h: usize, part_idx: usize, xn: i32, yn: i32) -> Option<usize> {
-        if xn < 0 || yn < 0 || xn >= self.st.width as i32 || yn >= self.st.height as i32 {
-            return None;
-        }
-        let (xnu, ynu) = (xn as usize, yn as usize);
-        let same_cb = xnu >= xcb && xnu < xcb + ncb && ynu >= ycb && ynu < ycb + ncb;
+        // `same_cb` means inside the current coding block, hence inside the
+        // picture (the caller derived the block from it); the other side gets
+        // the bounds test from `avail_n_idx`, so it is not repeated here.
+        let same_cb = xn >= xcb as i32 && xn < (xcb + ncb) as i32 && yn >= ycb as i32 && yn < (ycb + ncb) as i32;
         // The prediction block's own §6.4.1 half is hoisted by the caller: this
         // is asked about five candidate neighbours of one block.
-        let avail = if !same_cb {
-            self.st.avail_n(ac, xn, yn)
+        let i = if !same_cb {
+            // `avail_n` threw away the 4x4 index it derived and `pb_avail`
+            // recomputed it for every one of the ~5 candidates per prediction
+            // block; `avail_n_idx` returns it instead. Its PRED_NONE rejection
+            // is redundant with, and stricter than, the INTER/SKIP test below.
+            self.st.avail_n_idx(ac, xn, yn)?
         } else {
-            !(w * 2 == ncb && h * 2 == ncb && part_idx == 1 && ycb + h <= ynu && xcb + w > xnu)
+            let (xnu, ynu) = (xn as usize, yn as usize);
+            if w * 2 == ncb && h * 2 == ncb && part_idx == 1 && ycb + h <= ynu && xcb + w > xnu {
+                return None;
+            }
+            self.st.idx4(xnu, ynu)
         };
-        if !avail {
-            return None;
-        }
-        let i = self.st.idx4(xnu, ynu);
         let m = self.st.cell[i].pred_mode;
         (m == PRED_INTER || m == PRED_SKIP).then_some(i)
     }
@@ -419,8 +424,11 @@ impl<const R: bool> SliceDecoder<'_, R> {
         let same_mer = |xn: i32, yn: i32| -> bool { xp.wrapping_shr(sp) as i32 == xn.wrapping_shr(sp) && yp.wrapping_shr(sp) as i32 == yn.wrapping_shr(sp) };
         let (xi, yi, wi, hi) = (xp as i32, yp as i32, w as i32, h as i32);
         let ac = self.st.avail_at(xi, yi);
-        // Five spatial-or-temporal candidates at most; six for headroom.
-        let mut cands: Cands<PuMv, 6> = Cands::new();
+        // Five spatial-or-temporal candidates at most (`MaxNumMergeCand` is
+        // 5 - `five_minus_max_num_merge_cand <= 5`), so five slots; the old
+        // sixth slot was zero-initialised on every prediction block and never
+        // written.
+        let mut cands: Cands<PuMv, 5> = Cands::new();
         // A1
         let (xa1, ya1) = (xi.wrapping_sub(1), yi.wrapping_add(hi).wrapping_sub(1));
         let vert_second = part_idx == 1 && matches!(pm, PartMode::PartNx2N | PartMode::PartnLx2N | PartMode::PartnRx2N);
