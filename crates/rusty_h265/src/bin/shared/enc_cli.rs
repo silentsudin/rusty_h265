@@ -19,7 +19,7 @@ fn usage(prog: &str) {
     eprintln!("  --b-frames N              B pictures between anchors (requires --intra-period >= N+2)");
     eprintln!("  --bitrate K               target bitrate in kbit/s (ABR feedback; default 0 = constant QP)");
     eprintln!("  --refs N                  references per list, 1..=4 (default 1)");
-    eprintln!("  --[no-]weights            explicit weighted prediction (default on)");
+    eprintln!("  --[no-]weights            explicit weighted prediction (default off; experimental)");
     eprintln!("  --[no-]tmvp               temporal motion vector prediction (default on)");
     eprintln!("  --[no-]loop-filter        encoder deblocking filter (default on)");
     eprintln!("  --[no-]sao                encoder sample-adaptive offset (default on)");
@@ -81,7 +81,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut bitrate_kbps: u32 = 0;
     let mut threads: u32 = 1;
     let mut refs: u32 = 1;
-    let mut weighted_pred = true;
+    let mut weighted_pred = false;
     let mut temporal_mvp = true;
     let mut loop_filter = true;
     let mut sao = true;

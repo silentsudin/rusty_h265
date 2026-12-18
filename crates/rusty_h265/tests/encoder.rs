@@ -536,7 +536,7 @@ fn cli_inter_options_and_bitrate() {
     let cli_bytes = std::fs::read(&out_path).unwrap();
     // The CLI enables the on-by-default tools unless --no-* is passed.
     let mut lib_cfg = cfg_inter(w, h, 1, 8, 26, 8, 2);
-    lib_cfg.weighted_pred = true;
+    lib_cfg.weighted_pred = false;
     lib_cfg.temporal_mvp = true;
     lib_cfg.loop_filter = true;
     lib_cfg.sao = true;

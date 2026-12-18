@@ -107,7 +107,7 @@ impl Default for EncoderConfig {
             bitrate_kbps: 0,
             threads: 1,
             refs: 1,
-            weighted_pred: true,
+            weighted_pred: false,
             temporal_mvp: true,
             loop_filter: true,
             sao: true,

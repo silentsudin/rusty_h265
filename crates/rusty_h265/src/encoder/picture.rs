@@ -29,7 +29,8 @@ use crate::intra::{self, PredFilters, RefSamples};
 use crate::itx::{self, TransformKind};
 use crate::pic::{Motion, SaoParams};
 use crate::slice::{PredWeightTable, WeightEntry};
-use crate::tables::{chroma_qp, DCT32, INTRA_MODE_422, LEVEL_SCALE};
+use crate::tables::{chroma_qp, DCT32, DST4, INTRA_MODE_422, LEVEL_SCALE};
+use rusty_h265_accel as accel;
 
 const CTU_LOG2: usize = 5;
 const CTU_SIZE: usize = 1 << CTU_LOG2;
@@ -116,6 +117,20 @@ struct ChromaChoice {
     icpm: u8,
     mode: u8,
     comps: Vec<Vec<ChromaBlock>>,
+    sse: u64,
+}
+
+/// Chosen NxN (four 4x4 luma prediction blocks) intra coding of one 8x8 CU.
+/// The transform tree splits into four 4x4 luma TUs (DST-VII) and, for
+/// 4:2:0, one 4x4 chroma TU per component coded with the fourth luma TU.
+struct NxNBest {
+    modes: [u8; 4],
+    mpm: [[u8; 3]; 4],
+    mpm_idx: [Option<u8>; 4],
+    luma_levels: Vec<Vec<i32>>,
+    luma_recon: Vec<Vec<u16>>,
+    chroma: Option<ChromaChoice>,
+    cost: f64,
     sse: u64,
 }
 
@@ -262,6 +277,55 @@ fn round_div(num: i64, den: i64) -> i64 {
     }
 }
 
+/// 1-D forward transform `out[k] = sum_j DCT32[k*step][j] * x[j]`, exact and
+/// re-associated by the matrix row symmetry (see `forward_quant`).
+fn forward_dct_1d(x: &[i64], out: &mut [i64], n: usize, step: usize) {
+    if n == 1 {
+        out[0] = x[0] * i64::from(DCT32[0][0]);
+        return;
+    }
+    let h = n / 2;
+    let mut sym = [0i64; 16];
+    let mut anti = [0i64; 16];
+    for j in 0..h {
+        let a = x[j];
+        let b = x[n - 1 - j];
+        sym[j] = a + b;
+        anti[j] = a - b;
+    }
+    // Even outputs: T_n[2m][j] == T_{n/2}[m][j] for j < n/2.
+    let mut even = [0i64; 16];
+    forward_dct_1d(&sym[..h], &mut even[..h], h, step * 2);
+    for m in 0..h {
+        out[2 * m] = even[m];
+    }
+    // Odd outputs: T_n[2m+1][j] for j < n/2 is not a smaller DCT, so sum it
+    // directly. The antisymmetric input half already folded the other half.
+    for m in 0..h {
+        let row = &DCT32[(2 * m + 1) * step];
+        let mut sum = 0i64;
+        for j in 0..h {
+            sum += i64::from(row[j]) * anti[j];
+        }
+        out[2 * m + 1] = sum;
+    }
+}
+
+fn enc_lambda(qp: i32) -> f64 {
+    0.3 * ((qp as f64 - 12.0) / 3.0).exp2()
+}
+
+/// Quantisation rounding offset in permille of the quantiser step. 450 leaves
+/// a small deadzone around zero (vs 500 = nearest), trading ~0.05 dB for
+/// ~0.5-1.5% fewer residual bits; tuned on the encoder-vs-x265 harness.
+const QUANT_OFFSET_PERMILLE: i64 = 450;
+
+/// Partition-activity threshold scale for the quadtree heuristic.
+const SPLIT_SCALE: f64 = 0.6;
+
+/// Full RD trials per 4x4 luma prediction block in an NxN intra CU.
+const NXN_TRIALS: usize = 8;
+
 impl Pic<'_> {
     /// §6.4.1 z-scan order of a luma sample position (single slice, no tiles).
     /// A reference at `(px, py)` is available to the block at `(x, y)` iff its
@@ -386,7 +450,47 @@ impl Pic<'_> {
     /// `q_dequant` is the QP argument the decoder's `dequant` will be called
     /// with (slice QP + bit-depth offset, chroma-mapped for chroma), so the
     /// reconstruction below is bit-identical to the decoder's.
-    fn forward_quant(res: &[i32], n: usize, q_dequant: i32, tmp: &mut [i64], levels: &mut [i32]) {
+    ///
+    /// The 1-D forward transform uses the transpose of the decoder's partial
+    /// butterfly. Rows of the DCT matrix are symmetric about the midpoint, so
+    /// the even outputs need only the symmetric input sums and recurse into
+    /// the next smaller DCT, while the odd outputs use the antisymmetric sums.
+    /// This is exact integer arithmetic (i64 accumulators) and produces the
+    /// same coefficients as the dense `T r T^T` product, with ~3x fewer
+    /// multiplies.
+    fn forward_quant(res: &[i32], n: usize, q_dequant: i32, kind: TransformKind, tmp: &mut [i64], levels: &mut [i32]) {
+        if kind == TransformKind::Dst {
+            debug_assert_eq!(n, 4, "only the 4x4 intra luma transform uses DST");
+            let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
+            let mut norms = [0i64; 4];
+            for k in 0..4 {
+                norms[k] = (0..4).map(|j| i64::from(DST4[k][j]) * i64::from(DST4[k][j])).sum();
+            }
+            // tmp[k][x] = sum_y DST[k][y] * r[y][x]
+            for k in 0..4 {
+                for x in 0..4 {
+                    let mut sum = 0i64;
+                    for y in 0..4 {
+                        sum += i64::from(DST4[k][y]) * i64::from(res[y * 4 + x]);
+                    }
+                    tmp[k * 4 + x] = sum;
+                }
+            }
+            // The decoder runs idst twice with shifts 7 and 20-bd, reaching
+            // the same 2^(log2n+18) = 2^20 round-trip factor as the DCT.
+            for k in 0..4 {
+                for l in 0..4 {
+                    let mut sum = 0i64;
+                    for x in 0..4 {
+                        sum += tmp[k * 4 + x] * i64::from(DST4[l][x]);
+                    }
+                    let denom = scale * norms[k] * norms[l];
+                    let c = round_div(sum << 20, denom);
+                    levels[k * 4 + l] = c.clamp(-32768, 32767) as i32;
+                }
+            }
+            return;
+        }
         let step = 32 / n;
         let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
         let log2n = n.trailing_zeros();
@@ -406,27 +510,29 @@ impl Pic<'_> {
         // (norm_u * norm_v) the forward coefficient is
         // c[u][v] = F[u][v] * 2^(log2n+18) / (scale * norm_u * norm_v).
         let num_shift = log2n + 18;
-        // tmp[k][x] = sum_y T[k][y] * r[y][x]
-        for k in 0..n {
-            let tk = &DCT32[k * step];
-            for x in 0..n {
-                let mut s = 0i64;
-                for y in 0..n {
-                    s += i64::from(tk[y]) * i64::from(res[y * n + x]);
-                }
-                tmp[k * n + x] = s;
+        // Stage 1: tmp[k][x] = sum_y T[k][y] * r[y][x], one 1-D transform per
+        // column. Collect the column into a stack buffer so the butterfly
+        // reads contiguous input.
+        let mut col = [0i64; 32];
+        let mut out = [0i64; 32];
+        for x in 0..n {
+            for y in 0..n {
+                col[y] = i64::from(res[y * n + x]);
+            }
+            forward_dct_1d(&col[..n], &mut out[..n], n, step);
+            for k in 0..n {
+                tmp[k * n + x] = out[k];
             }
         }
-        // F[k][l] = sum_x tmp[k][x] * T[l][x]
+        // Stage 2: F[k][l] = sum_x tmp[k][x] * T[l][x] (rows of tmp), then
+        // quantise each coefficient.
         for k in 0..n {
+            forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n, step);
             for l in 0..n {
-                let tl = &DCT32[l * step];
-                let mut s = 0i64;
-                for x in 0..n {
-                    s += tmp[k * n + x] * i64::from(tl[x]);
-                }
                 let denom = scale * norms_u[k] * norms_u[l];
-                let c = round_div(s << num_shift, denom);
+                let num = out[l] << num_shift;
+                let bias = denom * QUANT_OFFSET_PERMILLE / 1000;
+                let c = if num >= 0 { (num + bias) / denom } else { -((-num + bias) / denom) };
                 levels[k * n + l] = c.clamp(-32768, 32767) as i32;
             }
         }
@@ -434,28 +540,80 @@ impl Pic<'_> {
 
     /// Quantise a residual block and reconstruct it against `src`, returning
     /// `(levels, recon_block, sse)`.
+    ///
+    /// Dispatches on the transform size so the stack scratch buffers are
+    /// exactly n² entries: the earlier fixed 1024-entry arrays were zeroed
+    /// on every 4x4/8x8 trial, which `memset` showed as a double-digit share
+    /// of inter encode time.
     #[allow(clippy::too_many_arguments)]
-    fn quant_recon(&self, residual: &[i32], pred: &[u16], n: usize, q_dequant: i32, bit_depth: u8, src_plane: usize, px: usize, py: usize) -> (Vec<i32>, Vec<u16>, u64) {
-        let mut tmp = vec![0i64; n * n];
-        let mut levels = vec![0i32; n * n];
-        Self::forward_quant(residual, n, q_dequant, &mut tmp, &mut levels);
+    fn quant_recon(&self, residual: &[i32], pred: &[u16], n: usize, q_dequant: i32, bit_depth: u8, src_plane: usize, px: usize, py: usize, kind: TransformKind) -> (Vec<i32>, Vec<u16>, u64) {
+        match n {
+            4 => self.quant_recon_n::<4, 16>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind),
+            8 => self.quant_recon_n::<8, 64>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind),
+            16 => self.quant_recon_n::<16, 256>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind),
+            32 => self.quant_recon_n::<32, 1024>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind),
+            _ => unreachable!("transform size must be 4, 8, 16 or 32"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quant_recon_n<const N: usize, const NN: usize>(
+        &self,
+        residual: &[i32],
+        pred: &[u16],
+        q_dequant: i32,
+        bit_depth: u8,
+        src_plane: usize,
+        px: usize,
+        py: usize,
+        kind: TransformKind,
+    ) -> (Vec<i32>, Vec<u16>, u64) {
+        debug_assert_eq!(N * N, NN);
+        let mut tmp = [0i64; NN];
+        let mut levels = [0i32; NN];
+        Self::forward_quant(residual, N, q_dequant, kind, &mut tmp, &mut levels);
         let max = (1i32 << bit_depth) - 1;
-        let mut d = levels.clone();
-        itx::dequant(&mut d, n, n, n, q_dequant, bit_depth, None);
-        let mut itmp = vec![0i32; 32 * 32];
-        itx::inverse_transform(&mut d, &mut itmp, n, n, n, bit_depth, TransformKind::Dct);
-        let mut recon = vec![0u16; n * n];
-        let mut sse = 0u64;
-        let plane = &self.src[src_plane];
-        for y in 0..n {
-            for x in 0..n {
-                let v = (i32::from(pred[y * n + x]) + d[y * n + x]).clamp(0, max) as u16;
-                recon[y * n + x] = v;
-                let s = i32::from(plane.data[(py + y) * plane.stride + px + x]) - i32::from(v);
-                sse += (s * s) as u64;
+        // Last non-zero row/column: the decoder's dequant and inverse
+        // transform are sparse over that rectangle (§8.6.3/§8.6.4). Inter
+        // residuals and high-QP blocks are frequently all-zero or DC-only.
+        let mut nz_w = 0usize;
+        let mut nz_h = 0usize;
+        for y in 0..N {
+            for x in 0..N {
+                if levels[y * N + x] != 0 {
+                    nz_w = nz_w.max(x + 1);
+                    nz_h = nz_h.max(y + 1);
+                }
             }
         }
-        (levels, recon, sse)
+        let mut recon = [0u16; NN];
+        let mut sse = 0u64;
+        let plane = &self.src[src_plane];
+        if nz_w == 0 {
+            for y in 0..N {
+                for x in 0..N {
+                    let v = pred[y * N + x];
+                    recon[y * N + x] = v;
+                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]) - i32::from(v);
+                    sse += (s * s) as u64;
+                }
+            }
+        } else {
+            let mut d = [0i32; NN];
+            d.copy_from_slice(&levels);
+            itx::dequant(&mut d[..NN], N, nz_w, nz_h, q_dequant, bit_depth, None);
+            let mut itmp = [0i32; NN];
+            itx::inverse_transform(&mut d[..NN], &mut itmp[..NN], N, nz_w, nz_h, bit_depth, kind);
+            for y in 0..N {
+                for x in 0..N {
+                    let v = (i32::from(pred[y * N + x]) + d[y * N + x]).clamp(0, max) as u16;
+                    recon[y * N + x] = v;
+                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]) - i32::from(v);
+                    sse += (s * s) as u64;
+                }
+            }
+        }
+        (levels.to_vec(), recon.to_vec(), sse)
     }
 
     /// Choose the luma prediction mode for one CU and produce its quantised
@@ -475,13 +633,11 @@ impl Pic<'_> {
         // representative subset (planar, DC, both diagonals and every other
         // angular mode) which keeps the 32x32 search affordable.
         let mut ranked: Vec<(u32, u8)> = Vec::with_capacity(35);
-        let modes: &[u8] = if n == 8 {
-            &[
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-            ]
-        } else {
-            &[0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34]
-        };
+        const ALL_MODES: [u8; 35] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+        ];
+        const SUBSET_MODES: [u8; 19] = [0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34];
+        let modes: &[u8] = if n == 8 { &ALL_MODES } else { &SUBSET_MODES };
         for &mode in modes {
             gather(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, &mut pred, n, false);
@@ -494,9 +650,9 @@ impl Pic<'_> {
             ranked.push((sad, mode));
         }
         ranked.sort_unstable();
-        let lambda = 0.3 * ((self.h.qp as f64 - 12.0) / 3.0).exp2();
+        let lambda = enc_lambda(self.h.qp);
         let mut best: Option<LumaBest> = None;
-        for &(_, mode) in ranked.iter().take(4) {
+        for &(_, mode) in ranked.iter().take(2) {
             gather(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, &mut pred, n, false);
             let mut residual = vec![0i32; n * n];
@@ -505,7 +661,7 @@ impl Pic<'_> {
                     residual[yy * n + xx] = i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx]);
                 }
             }
-            let (levels, recon, sse) = self.quant_recon(&residual, &pred, n, self.qp_dequant_y, self.bd_y, 0, x, y);
+            let (levels, recon, sse) = self.quant_recon(&residual, &pred, n, self.qp_dequant_y, self.bd_y, 0, x, y, TransformKind::Dct);
             let sum_abs: i64 = levels.iter().map(|&l| i64::from(l.abs())).sum();
             let cost = lambda.mul_add(4.0 + sum_abs as f64, sse as f64);
             if best.as_ref().is_none_or(|b| cost < b.0) {
@@ -562,10 +718,38 @@ impl Pic<'_> {
         let (sx, sy, subs) = self.chroma_geo(n_luma);
         let nc = n_luma >> sx;
         let xb = x >> sx;
-        let lambda = 0.3 * ((self.h.qp as f64 - 12.0) / 3.0).exp2();
+        let lambda = enc_lambda(self.h.qp);
         let fmt = self.h.chroma_format_idc;
-        let mut best: Option<(f64, ChromaChoice)> = None;
+        // Rank the five chroma modes by prediction SAD, then run the full
+        // transform/quantise/reconstruct trial on only the two best. Chroma
+        // residual trials dominated encode time while contributing little RD
+        // separation between the worst candidates.
+        let mut ranked: Vec<(u32, u8)> = Vec::with_capacity(5);
         for icpm in 0..=4u8 {
+            let raw_mode = Self::chroma_effective(luma, icpm);
+            let mode = if fmt == 2 { INTRA_MODE_422[raw_mode as usize] } else { raw_mode };
+            let mut sad = 0u32;
+            for c in 1..3usize {
+                for sub in 0..subs {
+                    let yc = (y >> sy) + sub * nc;
+                    let mut pred = vec![0u16; nc * nc];
+                    {
+                        let plane = &self.recon[c];
+                        self.chroma_predict(plane, xb, yc, nc, mode, refs, &mut pred);
+                    }
+                    let sp = &self.src[c];
+                    for yy in 0..nc {
+                        for xx in 0..nc {
+                            sad += (i32::from(sp.data[(yc + yy) * sp.stride + xb + xx]) - i32::from(pred[yy * nc + xx])).unsigned_abs();
+                        }
+                    }
+                }
+            }
+            ranked.push((sad, icpm));
+        }
+        ranked.sort_unstable();
+        let mut best: Option<(f64, ChromaChoice)> = None;
+        for &(_, icpm) in ranked.iter().take(2) {
             let raw_mode = Self::chroma_effective(luma, icpm);
             // 4:2:2 applies Table 8-3 to the derived chroma mode before both
             // prediction and residual scan.
@@ -590,7 +774,7 @@ impl Pic<'_> {
                             residual[yy * nc + xx] = i32::from(sp.data[(yc + yy) * sp.stride + xb + xx]) - i32::from(pred[yy * nc + xx]);
                         }
                     }
-                    let (levels, recon, sse) = self.quant_recon(&residual, &pred, nc, self.qp_dequant_c, self.bd_c, c, xb, yc);
+                    let (levels, recon, sse) = self.quant_recon(&residual, &pred, nc, self.qp_dequant_c, self.bd_c, c, xb, yc, TransformKind::Dct);
                     total_sse += sse;
                     total_abs += levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                     if subs == 2 && sub == 0 {
@@ -629,6 +813,137 @@ impl Pic<'_> {
         Some(best.expect("five chroma choices").1)
     }
 
+    /// Evaluate intra NxN coding for one 8x8 CU: four 4x4 luma prediction
+    /// blocks with individual modes and DST-VII transforms, plus one chroma
+    /// block/prediction mode for 4:2:0 (or none for 4:0:0). Returns `None` for
+    /// 4:2:2/4:4:4, whose per-PU chroma syntax is not emitted yet.
+    fn choose_intra_nxn(&mut self, x: usize, y: usize, refs: &mut RefSamples) -> Option<NxNBest> {
+        let fmt = self.h.chroma_format_idc;
+        if fmt > 1 {
+            return None;
+        }
+        let w4 = self.w4;
+        let mut old_recon = [0u16; 64];
+        {
+            let pl = &self.recon[0];
+            for yy in 0..8 {
+                old_recon[yy * 8..yy * 8 + 8].copy_from_slice(&pl.data[(y + yy) * pl.stride + x..(y + yy) * pl.stride + x + 8]);
+            }
+        }
+        let mut old_modes = [0u8; 4];
+        for yy in 0..2 {
+            for xx in 0..2 {
+                old_modes[yy * 2 + xx] = self.mode4[((y >> 2) + yy) * w4 + (x >> 2) + xx];
+            }
+        }
+        let lambda = enc_lambda(self.h.qp);
+        let trials = NXN_TRIALS;
+        let mut modes = [0u8; 4];
+        let mut mpm = [[0u8; 3]; 4];
+        let mut mpm_idx: [Option<u8>; 4] = [None; 4];
+        let mut luma_levels: Vec<Vec<i32>> = Vec::with_capacity(4);
+        let mut luma_recon: Vec<Vec<u16>> = Vec::with_capacity(4);
+        let mut total_mode_bits = 0.0f64;
+        let mut total_abs = 0i64;
+        let mut total_sse = 0u64;
+        for p in 0..4usize {
+            let xp = x + (p & 1) * 4;
+            let yp = y + (p >> 1) * 4;
+            let cur_zs = self.zs(xp, yp);
+            let avail = self.ref_avail(xp, yp, 4, 4, cur_zs);
+            let mut pred = [0u16; 16];
+            let mut ranked: Vec<(u32, u8)> = Vec::with_capacity(35);
+            for mode in 0..35u8 {
+                Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
+                let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
+                let mut sad = 0u32;
+                {
+                    let sp = &self.src[0];
+                    for yy in 0..4 {
+                        for xx in 0..4 {
+                            sad += (i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx])).unsigned_abs();
+                        }
+                    }
+                }
+                ranked.push((sad, mode));
+            }
+            ranked.sort_unstable();
+            let cand = self.mpm_candidates(xp, yp);
+            let mut best: Option<(f64, u8, Option<u8>, Vec<i32>, Vec<u16>, u64)> = None;
+            for &(_, mode) in ranked.iter().take(trials) {
+                Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
+                let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
+                let mut residual = [0i32; 16];
+                {
+                    let sp = &self.src[0];
+                    for yy in 0..4 {
+                        for xx in 0..4 {
+                            residual[yy * 4 + xx] = i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx]);
+                        }
+                    }
+                }
+                let (levels, recon, sse) = self.quant_recon(&residual, &pred, 4, self.qp_dequant_y, self.bd_y, 0, xp, yp, TransformKind::Dst);
+                let sum_abs: i64 = levels.iter().map(|&l| i64::from(l.abs())).sum();
+                let idx = cand.iter().position(|&m| m == mode).map(|i| i as u8);
+                let mode_bits = if let Some(i) = idx { 1.5 + f64::from(i) } else { 6.0 };
+                let cost = lambda.mul_add(mode_bits + sum_abs as f64, sse as f64);
+                if best.as_ref().is_none_or(|b| cost < b.0) {
+                    best = Some((cost, mode, idx, levels, recon, sse));
+                }
+            }
+            let (_, mode, idx, levels, recon, sse) = best.expect("at least one 4x4 intra mode");
+            total_mode_bits += if let Some(i) = idx { 1.5 + f64::from(i) } else { 6.0 };
+            total_abs += levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
+            total_sse += sse;
+            modes[p] = mode;
+            mpm[p] = cand;
+            mpm_idx[p] = idx;
+            {
+                let pl = &mut self.recon[0];
+                for yy in 0..4 {
+                    pl.data[(yp + yy) * pl.stride + xp..(yp + yy) * pl.stride + xp + 4].copy_from_slice(&recon[yy * 4..(yy + 1) * 4]);
+                }
+            }
+            crate::pic::PicState::fill4(&mut self.mode4, w4, xp, yp, 4, 4, mode);
+            luma_levels.push(levels);
+            luma_recon.push(recon);
+        }
+        // Restore the CU footprint; the candidate carries its own blocks and
+        // is only written back if it wins the leaf decision.
+        {
+            let pl = &mut self.recon[0];
+            for yy in 0..8 {
+                pl.data[(y + yy) * pl.stride + x..(y + yy) * pl.stride + x + 8].copy_from_slice(&old_recon[yy * 8..yy * 8 + 8]);
+            }
+        }
+        for yy in 0..2 {
+            for xx in 0..2 {
+                self.mode4[((y >> 2) + yy) * w4 + (x >> 2) + xx] = old_modes[yy * 2 + xx];
+            }
+        }
+        let chroma = self.choose_chroma(x, y, 8, modes[0], refs);
+        let chroma_sse = chroma.as_ref().map_or(0, |c| c.sse);
+        if let Some(ch) = &chroma {
+            for comp in &ch.comps {
+                for blk in comp {
+                    total_abs += blk.levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
+                }
+            }
+        }
+        let sse = total_sse + chroma_sse;
+        let cost = lambda.mul_add(4.0 + total_mode_bits + total_abs as f64, sse as f64);
+        Some(NxNBest {
+            modes,
+            mpm,
+            mpm_idx,
+            luma_levels,
+            luma_recon,
+            chroma,
+            cost,
+            sse,
+        })
+    }
+
     // ---- inter prediction: motion compensation, merge/AMVP, search ----
 
     /// Copy a rectangle of a reference plane with an integer-pel offset,
@@ -664,6 +979,14 @@ impl Pic<'_> {
     }
 
     fn luma_sad_motion(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> u32 {
+        if self.weights.is_none() {
+            if motion.flags == 1 {
+                return self.luma_sad_single_fast(0, motion.ref_idx[0], x, y, n, motion.mv[0]);
+            }
+            if motion.flags == 2 {
+                return self.luma_sad_single_fast(1, motion.ref_idx[1], x, y, n, motion.mv[1]);
+            }
+        }
         let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
         let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
         let wm = self.mc_weights();
@@ -672,9 +995,88 @@ impl Pic<'_> {
         mc_enc::luma_sad(&self.src[0], x, y, n, &blk.luma)
     }
 
+    /// Luma SAD for one single-list MV without the `predict_block` temporary
+    /// vectors, chroma machinery or thread-local scratch. Full-pel interior
+    /// vectors compare directly against the reference plane; sub-pel vectors
+    /// use the decoder's own `interp_luma` kernel, either straight on the
+    /// reference plane when the 7-tap footprint is inside it or on a clamped
+    /// stack footprint near the picture edge. Default (unweighted) streams
+    /// take this path for nearly every motion-search trial.
+    fn luma_sad_single_fast(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
+        let rp = if l == 0 {
+            &self.refs_l0[ref_idx as usize].planes[0]
+        } else {
+            &self.refs_l1[ref_idx as usize].planes[0]
+        };
+        let src = &self.src[0];
+        let xi = (self.gx0 + x) as i32 + (mv[0] >> 2);
+        let yi = (self.gy0 + y) as i32 + (mv[1] >> 2);
+        let fx = (mv[0] & 3) as usize;
+        let fy = (mv[1] & 3) as usize;
+        let mut sad = 0u32;
+        if fx == 0 && fy == 0 && xi >= 0 && yi >= 0 && xi as usize + n <= rp.width && yi as usize + n <= rp.height {
+            let xr = xi as usize;
+            let yr = yi as usize;
+            for yy in 0..n {
+                let srow = (y + yy) * src.stride + x;
+                let rrow = (yr + yy) * rp.stride + xr;
+                for xx in 0..n {
+                    sad += u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx]));
+                }
+            }
+            return sad;
+        }
+        let mut out = [0u16; 1024];
+        let mut tmp = [0i16; 1408];
+        let mut dst = [0i16; 1024];
+        let fw = n + 7;
+        if xi >= 3 && yi >= 3 && xi as usize + n + 4 <= rp.width && yi as usize + n + 4 <= rp.height {
+            let off = (yi as usize - 3) * rp.stride + (xi as usize - 3);
+            accel::mc::interp_luma(
+                &rp.data[off..],
+                rp.stride,
+                fx,
+                fy,
+                n,
+                n,
+                self.bd_y,
+                &mut dst[..n * n],
+                &mut tmp[..n * (n + 7)],
+                accel::mc::Out::Uni { pic: &mut out[..n * n], stride: n },
+            );
+        } else {
+            let mut pad = [0u16; 1600];
+            let fh = n + 7;
+            accel::pixel::pad_footprint(&mut pad, &rp.data, rp.stride, rp.width, rp.height, xi - 3, yi - 3, fw, fh);
+            accel::mc::interp_luma(
+                &pad,
+                fw,
+                fx,
+                fy,
+                n,
+                n,
+                self.bd_y,
+                &mut dst[..n * n],
+                &mut tmp[..n * (n + 7)],
+                accel::mc::Out::Uni { pic: &mut out[..n * n], stride: n },
+            );
+        }
+        for yy in 0..n {
+            let srow = (y + yy) * src.stride + x;
+            let prow = yy * n;
+            for xx in 0..n {
+                sad += u32::from(src.data[srow + xx].abs_diff(out[prow + xx]));
+            }
+        }
+        sad
+    }
+
     /// Luma SAD of a single-list motion vector (used by the search; any
     /// quarter-luma-sample vector is evaluated with the decoder's filters).
     fn luma_sad_single(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
+        if self.weights.is_none() {
+            return self.luma_sad_single_fast(l, ref_idx, x, y, n, mv);
+        }
         let motion = if l == 0 {
             MotionEnc {
                 flags: 1,
@@ -947,7 +1349,7 @@ impl Pic<'_> {
     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
     fn eval_inter(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64) -> InterEval {
-        let lambda = 0.3 * ((self.h.qp as f64 - 12.0) / 3.0).exp2();
+        let lambda = enc_lambda(self.h.qp);
         let preds = self.motion_predict(x, y, n, &motion);
         // Prediction SSE (used when the residual quantises to zero).
         let src0 = &self.src[0];
@@ -982,7 +1384,7 @@ impl Pic<'_> {
                 residual[yy * n + xx] = i32::from(src0.data[(y + yy) * src0.stride + x + xx]) - i32::from(preds.luma[yy * n + xx]);
             }
         }
-        let (luma_levels, luma_recon, luma_sse) = self.quant_recon(&residual, &preds.luma, n, self.qp_dequant_y, self.bd_y, 0, x, y);
+        let (luma_levels, luma_recon, luma_sse) = self.quant_recon(&residual, &preds.luma, n, self.qp_dequant_y, self.bd_y, 0, x, y, TransformKind::Dct);
         let mut total_abs: i64 = luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
         let mut sse = luma_sse;
         // Chroma residual, in the same block layout as intra.
@@ -999,7 +1401,7 @@ impl Pic<'_> {
                             r[yy * bp.n + xx] = i32::from(sp.data[(bp.y + yy) * sp.stride + bp.x + xx]) - i32::from(bp.data[yy * bp.n + xx]);
                         }
                     }
-                    let (levels, recon, bsse) = self.quant_recon(&r, &bp.data, bp.n, self.qp_dequant_c, self.bd_c, c, bp.x, bp.y);
+                    let (levels, recon, bsse) = self.quant_recon(&r, &bp.data, bp.n, self.qp_dequant_c, self.bd_c, c, bp.x, bp.y, TransformKind::Dct);
                     total_abs += levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                     sse += bsse;
                     blocks.push(ChromaBlock {
@@ -1203,7 +1605,7 @@ impl Pic<'_> {
         let mut refs = RefSamples::new();
         let (luma_mode, luma_levels, luma_recon, luma_sse) = self.choose_luma(x, y, n, &mut refs);
         let chroma = self.choose_chroma(x, y, n, luma_mode, &mut refs);
-        let lambda = 0.3 * ((self.h.qp as f64 - 12.0) / 3.0).exp2();
+        let lambda = enc_lambda(self.h.qp);
         let mut intra_abs: i64 = luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
         if let Some(ch) = &chroma {
             for comp in &ch.comps {
@@ -1213,7 +1615,19 @@ impl Pic<'_> {
             }
         }
         let chroma_sse = chroma.as_ref().map_or(0, |c| c.sse);
-        let intra_cost = lambda.mul_add(4.0 + intra_abs as f64, (luma_sse + chroma_sse) as f64);
+        let mut intra_cost = lambda.mul_add(4.0 + intra_abs as f64, (luma_sse + chroma_sse) as f64);
+        // Intra NxN is only available at the minimum CU size. x265 spends
+        // most of its intra bits on such 4x4 partitions, so evaluate them for
+        // 4:2:0/4:0:0 whenever the leaf is chosen.
+        let mut nxn: Option<NxNBest> = None;
+        if log2cb == MIN_CB_LOG2 && (self.h.chroma_format_idc == 1 || self.h.chroma_format_idc == 0) {
+            if let Some(candidate) = self.choose_intra_nxn(x, y, &mut refs) {
+                if candidate.cost < intra_cost {
+                    intra_cost = candidate.cost;
+                    nxn = Some(candidate);
+                }
+            }
+        }
         if self.slice_kind != SliceKind::I {
             if let Some(ev) = self.choose_inter(x, y, n) {
                 if ev.cost <= intra_cost {
@@ -1221,6 +1635,10 @@ impl Pic<'_> {
                     return;
                 }
             }
+        }
+        if let Some(candidate) = nxn {
+            self.emit_intra_nxn(x, y, log2cb, depth, &candidate);
+            return;
         }
         self.emit_intra(x, y, log2cb, depth, luma_mode, &luma_levels, &luma_recon, chroma);
     }
@@ -1309,6 +1727,128 @@ impl Pic<'_> {
         let id = self.next_cu_id;
         self.next_cu_id += 1;
         crate::pic::PicState::fill4(&mut self.cu_id4, self.w4, x, y, n, n, id);
+    }
+
+    /// Emit an NxN intra CU: four 4x4 luma prediction blocks with their own
+    /// modes (each a DST-VII transform), one chroma prediction mode, and the
+    /// forced transform split into four 4x4 luma TUs. For 4:2:0 the single
+    /// 4x4 chroma TU of each component is coded with the fourth luma TU, after
+    /// the chroma CBF flags at the 8x8 root.
+    fn emit_intra_nxn(&mut self, x: usize, y: usize, log2cb: usize, depth: u8, best: &NxNBest) {
+        debug_assert_eq!(log2cb, MIN_CB_LOG2);
+        let n = 1usize << log2cb;
+        if self.slice_kind != SliceKind::I {
+            let cond_l = x > 0 && self.skip4[(y >> 2) * self.w4 + ((x - 1) >> 2)];
+            let cond_a = y > 0 && self.skip4[((y - 1) >> 2) * self.w4 + (x >> 2)];
+            self.cab.bin(CTX_CU_SKIP + usize::from(cond_l) + usize::from(cond_a), 0);
+            self.cab.bin(CTX_PRED_MODE, 1);
+        }
+        // part_mode: 0 = NxN for an intra CU at MinCbSizeY.
+        self.cab.bin(CTX_PART_MODE, 0);
+        // All prev_intra_luma_pred_flag bins come before any mode itself.
+        for j in 0..4 {
+            self.cab.bin(CTX_PREV_INTRA_LUMA_PRED, u8::from(best.mpm_idx[j].is_some()));
+        }
+        for j in 0..4 {
+            let mode = best.modes[j];
+            if let Some(idx) = best.mpm_idx[j] {
+                for _ in 0..idx.min(2) {
+                    self.cab.bypass(1);
+                }
+                if idx < 2 {
+                    self.cab.bypass(0);
+                }
+            } else {
+                let mut sorted = best.mpm[j];
+                sorted.sort_unstable();
+                let mut raw = None;
+                for r in 0..32u8 {
+                    let mut m = r;
+                    for &cm in &sorted {
+                        if m >= cm {
+                            m += 1;
+                        }
+                    }
+                    if m == mode {
+                        raw = Some(r);
+                        break;
+                    }
+                }
+                let raw = raw.ok_or_else(|| crate::Error::invalid("encoder: mode not representable as rem_intra_luma_pred_mode")).unwrap_or(0);
+                self.cab.bypass_bits(5, u32::from(raw));
+            }
+        }
+        if let Some(ch) = &best.chroma {
+            if ch.icpm == 4 {
+                self.cab.bin(CTX_INTRA_CHROMA_PRED_MODE, 0);
+            } else {
+                self.cab.bin(CTX_INTRA_CHROMA_PRED_MODE, 1);
+                self.cab.bypass_bits(2, u32::from(ch.icpm));
+            }
+        }
+        let fmt = self.h.chroma_format_idc;
+        let chroma_sse = best.chroma.as_ref().map_or(0, |c| c.sse);
+        self.sse += chroma_sse;
+        // Transform tree, root (8x8): chroma CBFs only; the split itself is
+        // implied by intra NxN, so no split_transform_flag is coded.
+        if let Some(ch) = &best.chroma {
+            for ci in 0..2 {
+                let nz = !ch.comps[ci][0].levels.iter().all(|&l| l == 0);
+                self.cab.bin(CTX_CBF_CHROMA, u8::from(nz));
+            }
+        }
+        for p in 0..4 {
+            let levels = &best.luma_levels[p];
+            let luma_cbf = !levels.iter().all(|&l| l == 0);
+            self.cab.bin(CTX_CBF_LUMA, u8::from(luma_cbf));
+            if luma_cbf {
+                encode_residual_block(&mut self.cab, levels, 2, 0, best.modes[p], fmt);
+            }
+            if p == 3 {
+                if let Some(ch) = &best.chroma {
+                    for (ci, comp) in ch.comps.iter().enumerate() {
+                        let blk = &comp[0];
+                        if !blk.levels.iter().all(|&l| l == 0) {
+                            encode_residual_block(&mut self.cab, &blk.levels, 2, ci + 1, ch.mode, fmt);
+                        }
+                    }
+                }
+            }
+        }
+        // Commit reconstruction and per-4x4 coding state.
+        for p in 0..4 {
+            let xp = x + (p & 1) * 4;
+            let yp = y + (p >> 1) * 4;
+            let recon = &best.luma_recon[p];
+            let pl = &mut self.recon[0];
+            for yy in 0..4 {
+                pl.data[(yp + yy) * pl.stride + xp..(yp + yy) * pl.stride + xp + 4].copy_from_slice(&recon[yy * 4..(yy + 1) * 4]);
+            }
+        }
+        if let Some(ch) = &best.chroma {
+            for (ci, comp) in ch.comps.iter().enumerate() {
+                let c = ci + 1;
+                for blk in comp {
+                    let pl = &mut self.recon[c];
+                    for yy in 0..blk.n {
+                        pl.data[(blk.y + yy) * pl.stride + blk.x..(blk.y + yy) * pl.stride + blk.x + blk.n].copy_from_slice(&blk.recon[yy * blk.n..(yy + 1) * blk.n]);
+                    }
+                }
+            }
+        }
+        let id = self.next_cu_id;
+        self.next_cu_id += 1;
+        crate::pic::PicState::fill4(&mut self.depth4, self.w4, x, y, n, n, depth);
+        crate::pic::PicState::fill4(&mut self.pred4, self.w4, x, y, n, n, 0u8);
+        crate::pic::PicState::fill4(&mut self.skip4, self.w4, x, y, n, n, false);
+        crate::pic::PicState::fill4(&mut self.cu_id4, self.w4, x, y, n, n, id);
+        for p in 0..4 {
+            let xp = x + (p & 1) * 4;
+            let yp = y + (p >> 1) * 4;
+            crate::pic::PicState::fill4(&mut self.mode4, self.w4, xp, yp, 4, 4, best.modes[p]);
+            let nz = u8::from(best.luma_levels[p].iter().any(|&l| l != 0));
+            crate::pic::PicState::fill4(&mut self.nz4, self.w4, xp, yp, 4, 4, nz);
+        }
     }
 
     /// Transform-tree syntax for one intra CU (one TU per CU, depth 0) and
@@ -1608,8 +2148,8 @@ impl Pic<'_> {
         // A strong local edge inside the block is the thing a large DCT
         // cannot represent cheaply (ringing around the discontinuity). Flat
         // or gently varying blocks (the mean activity test) stay whole.
-        let edge_threshold = (12 + self.h.qp / 2) as u64;
-        let mean_threshold = if size == 32 { 14.0 * qscale } else { 20.0 * qscale };
+        let edge_threshold = ((12 + self.h.qp / 2) as f64 * SPLIT_SCALE) as u64;
+        let mean_threshold = if size == 32 { 14.0 * qscale * SPLIT_SCALE } else { 20.0 * qscale * SPLIT_SCALE };
         max_diff > edge_threshold || activity > mean_threshold
     }
 
@@ -1977,7 +2517,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         }
     }
     let mut maps: Option<DecisionMaps> = None;
-    if h.sao {
+    let result = if h.sao {
         let mut raw_recon = alloc_tile_planes(h, h.coded_width, h.coded_height);
         let mut raw_field = MotionField::default();
         encode_picture_pass(h, src, &mut raw_recon, spec, &mut raw_field, None, &tile_id, &slice_addr, &mut maps)?;
@@ -1996,7 +2536,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         let mut deblocked = raw_recon.clone();
         let mut scratch = Vec::new();
         super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
-        let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps);
+        let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr);
         let nal = encode_picture_pass(h, src, recon, spec, field, Some(&chosen), &tile_id, &slice_addr, &mut maps)?;
         let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
         let info = super::filter_enc::EncFilterInfo {
@@ -2030,7 +2570,8 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         let mut scratch = Vec::new();
         super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
         Ok(nal)
-    }
+    };
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

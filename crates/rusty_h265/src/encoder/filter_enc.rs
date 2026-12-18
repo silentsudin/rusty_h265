@@ -353,10 +353,10 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
 
 /// Best legal candidate for a component free to choose off, band, or edge.
 #[allow(clippy::too_many_arguments)]
-fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>) -> SaoParams {
+fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>) -> (SaoParams, u64) {
     let base_sse = region_sse(src, rec, x0, y0, x1, y1);
     if base_sse == 0 {
-        return SaoParams::default();
+        return (SaoParams::default(), 0);
     }
     let (band_sse, band) = best_band(src, rec, x0, y0, x1, y1, bit_depth, cmax);
     let mut best_sse = base_sse;
@@ -366,7 +366,7 @@ fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
         best = band;
     }
     if best_sse == 0 {
-        return best;
+        return (best, base_sse);
     }
     for aux in 0..4u8 {
         let (sse, offset) = edge_candidate(src, rec, x0, y0, x1, y1, aux, bit_depth, cmax, ctx);
@@ -375,7 +375,110 @@ fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
             best = SaoParams { type_idx: 2, aux, offset };
         }
     }
-    best
+    (best, base_sse - best_sse)
+}
+
+/// Approximate SAO syntax bits for one component's parameters (bypass bins,
+/// plus the context bins for the type flags). Used to trade SAO distortion
+/// against the rate its offsets and band/edge index actually cost.
+fn component_bits(params: &SaoParams, c: usize, bit_depth: u8) -> f64 {
+    if params.type_idx == 0 {
+        // Y and Cb always code their `sao_type_idx` bin; Cr inherits Cb's
+        // type and codes nothing when Cb is off.
+        return if c < 2 { 1.5 } else { 0.0 };
+    }
+    let cmax = (1u32 << (bit_depth.min(10) - 5)) - 1;
+    let mut bits = 0.0;
+    if c < 2 {
+        bits += 1.5;
+        if params.type_idx == 2 {
+            bits += 1.0;
+        }
+    }
+    for &o in &params.offset {
+        let a = u32::from(o.unsigned_abs()).min(cmax);
+        bits += f64::from(a) + if a < cmax { 1.0 } else { 0.0 };
+        if params.type_idx == 1 && o != 0 {
+            bits += 1.0; // band sign bin
+        }
+    }
+    if params.type_idx == 1 {
+        bits += 5.0;
+    } else if c < 2 {
+        bits += 2.0;
+    }
+    bits
+}
+
+fn chroma_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bd: u8, cmax: i32, ctx: &EdgeCtx<'_>, cb: &SaoParams) -> (SaoParams, u64) {
+    match cb.type_idx {
+        0 => (SaoParams::default(), 0),
+        1 => {
+            let base = region_sse(src, rec, x0, y0, x1, y1);
+            let (sse, band) = best_band(src, rec, x0, y0, x1, y1, bd, cmax);
+            (band, base.saturating_sub(sse))
+        }
+        _ => {
+            let base = region_sse(src, rec, x0, y0, x1, y1);
+            let (sse, offset) = edge_candidate(src, rec, x0, y0, x1, y1, cb.aux, bd, cmax, ctx);
+            (SaoParams { type_idx: 2, aux: cb.aux, offset }, base.saturating_sub(sse))
+        }
+    }
+}
+
+/// SSE of applying an arbitrary legal parameter set to one component's CTB.
+/// Used by the merge post-pass: candidate parameter sets come from the left
+/// or upper CTB, so their distortion must be evaluated on this CTB rather
+/// than inherited from the region they were chosen for.
+fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, params: &SaoParams, bit_depth: u8, ctx: &EdgeCtx<'_>) -> u64 {
+    if params.type_idx == 0 {
+        return region_sse(src, rec, x0, y0, x1, y1);
+    }
+    let max = (1i32 << bit_depth) - 1;
+    let (sstride, rstride) = (src.stride, rec.stride);
+    let mut sse = 0u64;
+    if params.type_idx == 1 {
+        let shift = u32::from(bit_depth - 5);
+        for y in y0..y1 {
+            let srow = y * sstride;
+            let rrow = y * rstride;
+            for x in x0..x1 {
+                let r = i32::from(rec.data[rrow + x]);
+                let b = (r >> shift) as usize;
+                let k = (b + 32 - (params.aux as usize & 31)) & 31;
+                let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
+                let d = i64::from(i32::from(src.data[srow + x]) - f);
+                sse += (d * d) as u64;
+            }
+        }
+    } else {
+        let (da, db) = edge_dirs(params.aux);
+        let (pw, ph) = (rec.width, rec.height);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let s = i32::from(src.data[y * sstride + x]);
+                let v = i32::from(rec.data[y * rstride + x]);
+                let mut vf = v;
+                let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                if ax >= 0 && ay >= 0 && bx >= 0 && by >= 0 && ax < pw as i32 && ay < ph as i32 && bx < pw as i32 && by < ph as i32 {
+                    let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                    if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
+                        let a = i32::from(rec.data[ay * rstride + ax]);
+                        let b = i32::from(rec.data[by * rstride + bx]);
+                        let e = 2 + (v - a).signum() + (v - b).signum();
+                        let k = EDGE_CATEGORY[e as usize];
+                        if k != 0 {
+                            vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
+                        }
+                    }
+                }
+                let d = i64::from(s - vf);
+                sse += (d * d) as u64;
+            }
+        }
+    }
+    sse
 }
 
 /// Choose per-CTU SAO parameters for source vs already-deblocked reconstructed
@@ -387,7 +490,7 @@ fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
 /// non-negative, 3/4 non-positive, because the syntax codes only magnitudes).
 /// `Cr` gets the same type as `Cb`, and for edge offset the same class; band
 /// `aux` is chosen independently for `Cr` (the syntax codes it separately).
-pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps) -> Vec<[SaoParams; 3]> {
+pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32]) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
     let ctb_h = sps.pic_height_in_ctbs as usize;
@@ -405,10 +508,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         let rx = rs % ctb_w;
         let ry = rs / ctb_w;
         let mut chosen = [SaoParams::default(); 3];
-        for c in 0..3usize {
-            if c > 0 && !chroma {
-                break;
-            }
+        let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
             let (sx, sy) = if c == 0 {
                 (0usize, 0usize)
             } else {
@@ -416,43 +516,101 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
             };
             let srcp = &src[c];
             if srcp.width == 0 || srcp.height == 0 {
-                continue;
+                return None;
             }
             let x0 = (rx * ctb_size) >> sx;
             let y0 = (ry * ctb_size) >> sy;
             let x1 = (((rx + 1) * ctb_size) >> sx).min(srcp.width);
             let y1 = (((ry + 1) * ctb_size) >> sy).min(srcp.height);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
+            (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+        };
+        let ctx = EdgeCtx {
+            tile_ids: tile_ids.as_deref(),
+            ctb_w,
+            sx: if chroma { (sps.sub_width_c >> 1) as usize } else { 0 },
+            sy: if chroma { (sps.sub_height_c >> 1) as usize } else { 0 },
+        };
+        let bd_y = sps.bit_depth_luma;
+        let cmax_y = (1i32 << (bd_y.min(10) - 5)) - 1;
+        // Luma: include the syntax cost of the chosen type/offsets in the
+        // decision instead of always taking the minimum-SSE candidate.
+        if let Some((x0, y0, x1, y1)) = bounds(0) {
+            let (params, gain) = choose_component(&src[0], &deblocked[0], x0, y0, x1, y1, bd_y, cmax_y, &ctx);
+            if gain as f64 > lambda * component_bits(&params, 0, bd_y) {
+                chosen[0] = params;
             }
-            let bd = if c == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
-            let cmax = (1i32 << (bd.min(10) - 5)) - 1;
-            let recp = &deblocked[c];
-            let ctx = EdgeCtx {
-                tile_ids: tile_ids.as_deref(),
-                ctb_w,
-                sx,
-                sy,
-            };
-            if c < 2 {
-                chosen[c] = choose_component(srcp, recp, x0, y0, x1, y1, bd, cmax, &ctx);
-            } else {
-                // Cr inherits Cb's type (and edge class); band aux is its own.
-                match chosen[1].type_idx {
-                    0 => {}
-                    1 => {
-                        let (_, band) = best_band(srcp, recp, x0, y0, x1, y1, bd, cmax);
-                        chosen[2] = band;
-                    }
-                    _ => {
-                        let aux = chosen[1].aux;
-                        let (_, offset) = edge_candidate(srcp, recp, x0, y0, x1, y1, aux, bd, cmax, &ctx);
-                        chosen[2] = SaoParams { type_idx: 2, aux, offset };
-                    }
+        }
+        if chroma {
+            let bd_c = sps.bit_depth_chroma;
+            let cmax_c = (1i32 << (bd_c.min(10) - 5)) - 1;
+            if let (Some((x0, y0, x1, y1)), Some((x2, y2, x3, y3))) = (bounds(1), bounds(2)) {
+                let (cb, cb_gain) = choose_component(&src[1], &deblocked[1], x0, y0, x1, y1, bd_c, cmax_c, &ctx);
+                let (cr, cr_gain) = chroma_component(&src[2], &deblocked[2], x2, y2, x3, y3, bd_c, cmax_c, &ctx, &cb);
+                let gain = cb_gain + cr_gain;
+                let bits = component_bits(&cb, 1, bd_c) + component_bits(&cr, 2, bd_c);
+                if gain as f64 > lambda * bits {
+                    chosen[1] = cb;
+                    chosen[2] = cr;
                 }
             }
         }
-        out[rs] = chosen;
+        // Merge post-pass over the RD cost including SAO syntax bits. Try the
+        // locally selected parameters, the left CTB's final parameters
+        // (merge_left: one bin) and the upper CTB's (merge_up: two bins).
+        // Reusing a neighbour's parameters avoids four offsets + band/edge
+        // index per component, which dominated our SAO bit cost; x265 merges
+        // nearly every CTB this way.
+        let left_ok = rx > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - 1])) && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
+        let up_ok =
+            ry > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - ctb_w])) && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
+        let mut candidates: Vec<[SaoParams; 3]> = Vec::with_capacity(3);
+        candidates.push(chosen);
+        if left_ok {
+            candidates.push(out[rs - 1]);
+        }
+        if up_ok {
+            candidates.push(out[rs - ctb_w]);
+        }
+        let sse_for = |cand: &[SaoParams; 3]| -> u64 {
+            let mut total = 0u64;
+            if let Some((x0, y0, x1, y1)) = bounds(0) {
+                total += component_params_sse(&src[0], &deblocked[0], x0, y0, x1, y1, &cand[0], bd_y, &ctx);
+            }
+            if chroma {
+                let bd_c = sps.bit_depth_chroma;
+                if let (Some((x0, y0, x1, y1)), Some((x2, y2, x3, y3))) = (bounds(1), bounds(2)) {
+                    total += component_params_sse(&src[1], &deblocked[1], x0, y0, x1, y1, &cand[1], bd_c, &ctx);
+                    total += component_params_sse(&src[2], &deblocked[2], x2, y2, x3, y3, &cand[2], bd_c, &ctx);
+                }
+            }
+            total
+        };
+        let syntax_bits = |cand: &[SaoParams; 3]| -> f64 {
+            let bd_c = sps.bit_depth_chroma;
+            if left_ok && cand == &out[rs - 1] {
+                return 1.0;
+            }
+            if up_ok && cand == &out[rs - ctb_w] {
+                return f64::from(left_ok) + 1.0;
+            }
+            let mut bits = f64::from(left_ok) + f64::from(up_ok);
+            bits += component_bits(&cand[0], 0, bd_y);
+            if chroma {
+                bits += component_bits(&cand[1], 1, bd_c);
+                bits += component_bits(&cand[2], 2, bd_c);
+            }
+            bits
+        };
+        let mut best_rd = f64::INFINITY;
+        let mut best_cand = out[rs];
+        for cand in &candidates {
+            let rd = sse_for(cand) as f64 + lambda * syntax_bits(cand);
+            if rd < best_rd {
+                best_rd = rd;
+                best_cand = *cand;
+            }
+        }
+        out[rs] = best_cand;
     }
     out
 }
@@ -958,7 +1116,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1020,7 +1178,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1081,7 +1239,7 @@ mod tests {
                         }
                     }
                 }
-                let sel = select_sao(&src, &deblocked, &sps, &pps);
+                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
                 assert_eq!(sel.len(), 2);
                 for p in &sel {
                     assert_legal_sao(p, cf, bd, bd);
