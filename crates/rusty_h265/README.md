@@ -142,7 +142,10 @@ defaults (M3 Max): all-intra 1 thread 1,029,438 B / 49.69 dB / 18.3 s, 8
 threads 2.69 s, 4x4 tiles 8 threads 1.79 s; P-only 773,743 B / 50.13 dB /
 33.7 s; B(2) 805,604 B / 50.08 dB / 41.5 s (4x4 tiles + 8 threads 5.17 s).
 Disabling deblocking/SAO restores the earlier ~9 s single-thread all-intra
-speed.
+speed. Against stock x265 4.1 preset medium on the same clip, x265 is 3.5x
+faster all-intra and 31-35x faster P/B single-threaded at equal PSNR, with
+12-17% smaller files; at equal bitrate its PSNR lead is +1.6 to +3.2 dB. See
+the root README for the full comparison tables and methodology.
 
 ## Performance
 

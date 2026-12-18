@@ -519,6 +519,63 @@ PCM or encoder-side long-term references, P-only chains are sequential, and
 B pictures are encoded in parallel only in constant-QP mode. It is a capable
 dependency-free encoder, not an x265 replacement.
 
+### Compared with stock x265 4.1
+
+Same 1280x720 30-frame `testsrc2` clip, QP 26, M3 Max release build, against
+x265 4.1+1 (`/opt/local/bin/x265`, 8-bit build, preset `medium`, GOP matched:
+all-intra `--keyint 1 --bframes 0`; P `--keyint 30 --bframes 0`; B
+`--keyint 30 --bframes 2 --b-adapt 0 --no-b-pyramid`; `--no-scenecut
+--no-open-gop`; 1T = `--pools 1 --frame-threads 1 --lookahead-threads 1`,
+8T = `--pools 8 --frame-threads 8`). PSNR is ffmpeg's average over Y/U/V after
+decoding both arms. Times are wall-clock; x265 is the median of 2-3 runs, ours
+is one run.
+
+At the same nominal QP 26 - not equal quality, because x265 applies its usual
+internal offsets (average QP 23.0 for intra, 26.0 P, 27.2 B) and our quantiser
+is different:
+
+| mode | ours 1T | x265 1T | ours 8T (4x4 tiles) | x265 8T |
+|---|---|---|---|---|
+| all-intra | 1,029,438 B, 49.69 dB, 18.16 s | 993,564 B, 52.28 dB, 5.21 s | 1,053,965 B, 49.68 dB, 1.63 s | 993,564 B, 52.28 dB, 0.82 s |
+| P-only, GOP 30 | 773,743 B, 50.13 dB, 33.76 s | 514,809 B, 47.54 dB, 0.99 s | 798,606 B, 50.08 dB, 5.61 s | 514,809 B, 47.54 dB, 0.44 s |
+| B, GOP 30, 2 B | 805,604 B, 50.08 dB, 41.31 s | 508,130 B, 46.19 dB, 1.11 s | 830,806 B, 50.05 dB, 5.12 s | 508,130 B, 46.19 dB, 0.26 s |
+
+Equal-quality comparison, interpolating x265's single-thread QP sweep
+(18..32) to our PSNR:
+
+| mode | our PSNR | x265 QP at same PSNR | x265 bytes at same PSNR | size vs ours | x265 1T time | speed |
+|---|---|---|---|---|---|---|
+| all-intra | 49.69 dB | ~28.5 | 869,911 B | **15.5% smaller** | 5.16 s | **3.5x faster** |
+| P-only | 50.13 dB | ~23.2 | 642,291 B | **17.0% smaller** | 1.09 s | **31.1x faster** |
+| B, 2 B | 50.08 dB | ~21.8 | 709,473 B | **11.9% smaller** | 1.17 s | **35.2x faster** |
+
+At equal output size, x265's PSNR advantage is **+3.24 dB** (all-intra),
+**+2.53 dB** (P-only) and **+1.64 dB** (B). On 8 threads our best times use
+4x4 tiles (sizes above), while x265 uses frame threads + WPP with no tile
+compression loss: x265 is **2.0x** faster all-intra, **12.8x** faster P-only
+and **19.7x** faster B at QP 26. All-intra is our closest mode because x265's
+intra RDO is itself expensive (~5.2 s for 30 frames on one thread here; its
+`fast`/`medium`/`slow` presets all took 5.1-6.8 s); inter is where the gap is
+largest. Stock x265's default uncapped thread pool may be faster still.
+
+Rate control, same B(2) GOP and 1 thread, target 2500 kbit/s over the 1 s clip:
+
+| arm | actual bitrate | PSNR | time |
+|---|---|---|---|
+| ours single-pass ABR (`--qp 38 --bitrate 2500`) | 2,462 kbit/s (-1.5%) | 39.04 dB | 41.62 s |
+| ours two-pass ABR (`--two-pass`) | 2,497 kbit/s (-0.1%) | 39.14 dB | 83.20 s |
+| ours two-pass CBR (`--two-pass --cbr`) | 2,446 kbit/s (-2.2%) | 38.97 dB | 83.39 s |
+| x265 single-pass ABR | 2,473 kbit/s (-1.1%) | 42.14 dB | 0.89 s |
+| x265 two-pass ABR (`--pass 1/2`) | 2,475 kbit/s (-1.0%) | 42.36 dB | 1.77 s |
+
+Our two-pass controller hits the target more tightly than x265's on this
+short clip, but x265 is **+3.1-3.2 dB** at the same rate and ~47x faster. Our
+single-pass result depends on the starting `--qp` (starting at 26 overshoots
+to 2,911 kbit/s, +16.4%); the `--qp 38` row is the settled configuration used
+in the CLI example above. x265's `veryslow` B preset trades speed for
+compression further (460,768 B, 48.94 dB at QP 26, 14.84 s on 1T), so `medium`
+is not the strongest x265 setting.
+
 ## Architecture
 
 ```text
