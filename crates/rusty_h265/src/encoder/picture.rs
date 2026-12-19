@@ -1061,8 +1061,11 @@ impl Pic<'_> {
                     }
                     let sp = &self.src[c];
                     for yy in 0..nc {
+                        let sr = (yc + yy) * sp.stride + xb;
+                        let srow = &sp.data[sr..sr + nc];
+                        let prow = &pred[yy * nc..(yy + 1) * nc];
                         for xx in 0..nc {
-                            sad += (i32::from(sp.data[(yc + yy) * sp.stride + xb + xx]) - i32::from(pred[yy * nc + xx])).unsigned_abs();
+                            sad += (i32::from(srow[xx]) - i32::from(prow[xx])).unsigned_abs();
                         }
                     }
                 }
@@ -1090,13 +1093,19 @@ impl Pic<'_> {
                     }
                     let sp = &self.src[c];
                     for yy in 0..nc {
+                        let sr = (yc + yy) * sp.stride + xb;
+                        let srow = &sp.data[sr..sr + nc];
+                        let prow = &pred[yy * nc..(yy + 1) * nc];
+                        let rrow = &mut residual[yy * nc..(yy + 1) * nc];
                         for xx in 0..nc {
-                            residual[yy * nc + xx] = i32::from(sp.data[(yc + yy) * sp.stride + xb + xx]) - i32::from(pred[yy * nc + xx]);
+                            rrow[xx] = i32::from(srow[xx]) - i32::from(prow[xx]);
                         }
                     }
                     let sse = Self::quant_recon(residual, pred, nc, self.qp_dequant_c, self.bd_c, c, xb, yc, TransformKind::Dct, levels_scratch, recon_scratch);
                     total_sse += sse;
-                    total_abs += levels_scratch.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
+                    for &l in levels_scratch.iter() {
+                        total_abs += i64::from(l.abs());
+                    }
                     if subs == 2 && sub == 0 {
                         // The lower 4:2:2 chroma block predicts from the
                         // reconstructed upper one: stage the upper block in

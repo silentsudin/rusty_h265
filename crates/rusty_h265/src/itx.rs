@@ -45,6 +45,30 @@ pub fn dequant(coeffs: &mut [i32], n: usize, nz_w: usize, nz_h: usize, qp: i32, 
     let bd_shift = bit_depth as i32 + log2n - 5;
     let scale = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
     let add = 1i64 << (bd_shift - 1);
+    // Encoder dequantization always uses the flat weight 16. When the worst
+    // case `COEFF_MIN * 16 * scale + add` fits in i32, the whole product and
+    // arithmetic shift are exact in 32-bit arithmetic; this covers every
+    // 8-bit QP in the supported benchmark sweep and avoids i64 multiplies.
+    if m.is_none() {
+        let bound = (COEFF_MIN as i64).unsigned_abs() as i64 * 16 * i64::from(scale) + add;
+        if bound <= i64::from(i32::MAX) {
+            let scale32 = scale;
+            let add32 = add as i32;
+            let shift = bd_shift as u32;
+            for y in 0..nz_h {
+                for x in 0..nz_w {
+                    let i = y * n + x;
+                    let c = coeffs[i];
+                    if c == 0 {
+                        continue;
+                    }
+                    let v = c.wrapping_mul(16).wrapping_mul(scale32).wrapping_add(add32).wrapping_shr(shift);
+                    coeffs[i] = v.clamp(COEFF_MIN, COEFF_MAX);
+                }
+            }
+            return;
+        }
+    }
     for y in 0..nz_h {
         for x in 0..nz_w {
             let i = y * n + x;

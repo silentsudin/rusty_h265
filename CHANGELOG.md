@@ -263,6 +263,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   compiler can drop per-sample bounds checks and repeated stride arithmetic.
   All streams remain byte-identical; A/B versus round 28 takes QP26 1T P-only
   from 1.15 to 1.13 s and B(2) from 1.39 to 1.35-1.36 s.
+- **Round-30 dequant i32 path and chroma row slices (bit-exact):** when the
+  encoder's flat-weight (16) dequantization product provably fits in i32
+  (all 8-bit QPs in the benchmark sweep and lower), `itx::dequant` uses an
+  i32 multiply/shift fast path; otherwise it keeps the i64 path. The chroma
+  mode-search SAD and residual loops in `choose_chroma` now use row slices.
+  Streams remain byte-identical; all-intra 1T A/B improves from about 2.07 to
+  2.04 s while P/B stay within run-to-run noise (1.13-1.14 s / 1.34-1.36 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
