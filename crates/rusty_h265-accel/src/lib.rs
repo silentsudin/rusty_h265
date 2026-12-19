@@ -38,6 +38,7 @@ pub mod itx;
 pub mod mc;
 pub mod pixel;
 pub mod sao;
+pub mod sao_stats;
 
 /// The widest instruction set this build may use at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

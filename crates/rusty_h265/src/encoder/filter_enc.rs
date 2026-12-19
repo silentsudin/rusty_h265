@@ -12,6 +12,7 @@ use crate::filters::{apply_filters_raw, boundary_strength, edge_allowed};
 use crate::frame::Plane;
 use crate::pic::{Cell, CtbFilterParams, Motion, PicState, SaoParams, SeqTables, PRED_INTER, PRED_INTRA};
 use crate::ps::{Pps, Sps, TileLayout};
+use rusty_h265_accel as accel;
 
 /// One leaf coding unit's decision as the loop filters see it, replicated over
 /// the 4×4 blocks the CU covers.
@@ -429,7 +430,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
 /// keeps its own counts/sums/sumsq in raster order, and selection keeps the
 /// lowest-aux tie-break, so the result matches four separate calls.
 #[allow(clippy::too_many_arguments)]
-fn best_edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, edge_aux: u8, _bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, base_total: u64) -> (u64, SaoParams, u64) {
+fn best_edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, edge_aux: u8, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, base_total: u64) -> (u64, SaoParams, u64) {
     let aux_n = (edge_aux as usize).min(4);
     let dirs: [((i32, i32), (i32, i32)); 4] = std::array::from_fn(|a| edge_dirs(a as u8));
     let (pw, ph) = (rec.width, rec.height);
@@ -438,7 +439,15 @@ fn best_edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize
     let mut sums = [[0i64; 4]; 4];
     let mut sumsq = [[0i64; 4]; 4];
     let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
-    if interior {
+    if interior && bit_depth <= 8 {
+        for a in 0..aux_n {
+            let (da, db) = dirs[a];
+            let stats = accel::sao_stats::edge_stats_8bit(&src.data, src.stride, &rec.data, rec.stride, rec.width, rec.height, x0, y0, x1, y1, da, db);
+            counts[a] = stats.count;
+            sums[a] = stats.sum;
+            sumsq[a] = stats.sumsq;
+        }
+    } else if interior {
         let offsets: [(isize, isize); 4] = std::array::from_fn(|a| {
             let (da, db) = dirs[a];
             (da.1 as isize * rstride as isize + da.0 as isize, db.1 as isize * rstride as isize + db.0 as isize)
