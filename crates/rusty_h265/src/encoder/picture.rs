@@ -761,6 +761,33 @@ impl Pic<'_> {
             table
         });
         let norms_u = &norms_all[log2n as usize];
+        if N == 8 {
+            let mut coef = [0i32; 64];
+            if accel::fdct::fdct8(res, &mut coef[..]) {
+                let num_shift = log2n + 18;
+                let qoff = QUANT_OFFSET_PERMILLE;
+                for k in 0..8 {
+                    for l in 0..8 {
+                        let f = coef[k * 8 + l];
+                        let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                        let num = i64::from(f).wrapping_shl(num_shift);
+                        let bias = denom.wrapping_mul(qoff) / 1000;
+                        let c = if num >= 0 {
+                            num.wrapping_add(bias) / denom
+                        } else {
+                            -((num.wrapping_neg().wrapping_add(bias)) / denom)
+                        };
+                        let q = c.clamp(-32768, 32767) as i32;
+                        levels[k * 8 + l] = q;
+                        if q != 0 {
+                            nz_w = nz_w.max(l + 1);
+                            nz_h = nz_h.max(k + 1);
+                        }
+                    }
+                }
+                return (nz_w, nz_h);
+            }
+        }
         // `itx::inverse_transform` applies T^T d T with shifts 7 and 20-bd;
         // dequant supplies 16*scale/2^(bd+log2n-5), so the round trip is
         // r' = c * scale / 2^(log2n+18) * (T^T c T); with T T^T diagonal

@@ -397,6 +397,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   avoids over-reading the row. Streams are byte-identical; A/B QP26 1T gives
   another consistent ~0.5-1% (P about 0.92 s, B about 1.10-1.11 s,
   all-intra about 1.70-1.71 s).
+- **Round-57 NEON 8x8 forward DCT (bit-exact):** new `accel::fdct::fdct8`
+  evaluates the encoder's 8x8 forward DCT with NEON: the same 8-point
+  butterfly (sym/anti, four-lane even recursion and the four odd cosine
+  contractions) runs on four columns at a time, with a transpose between the
+  two passes; `forward_quant::<8>` dispatches to it for DCT blocks and keeps
+  the exact integer quantiser. Streams are byte-identical; A/B QP26 1T is
+  slightly faster on P (about 0.92 s) and B (about 1.10-1.11 s), all-intra
+  unchanged.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

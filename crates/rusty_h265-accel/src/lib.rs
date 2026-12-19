@@ -32,6 +32,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod deblock;
+pub mod fdct;
 pub mod intra;
 pub mod itx;
 pub mod mc;
