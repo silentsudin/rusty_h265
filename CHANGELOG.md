@@ -300,6 +300,11 @@ All notable changes to `rusty_h265` are documented here. The format follows
   offset, and `luma_sad_single_coarse` takes row slices before stepping by the
   subsample factor. Streams are byte-identical; A/B QP26 1T is P-only
   1.05 -> 1.04 s, B(2) 1.27 -> 1.26 s and all-intra 1.80 -> 1.79 s.
+- **Round-36 inter residual-extraction row slices (bit-exact):** the luma and
+  chroma residual/SAD accumulation loops in `eval_inter` now use contiguous
+  row slices instead of per-pixel stride arithmetic. Streams are
+  byte-identical; A/B QP26 1T moves P-only 1.04 -> 1.01 s and B(2)
+  1.26 -> 1.22 s (all-intra unchanged at 1.79 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

@@ -1817,9 +1817,13 @@ impl Pic<'_> {
         let mut recon_buf = [0u16; 1024];
         let residual = &mut residual_buf[..n * n];
         for yy in 0..n {
+            let sr = (y + yy) * src0.stride + x;
+            let srow = &src0.data[sr..sr + n];
+            let prow = &preds.luma[yy * n..(yy + 1) * n];
+            let rrow = &mut residual[yy * n..(yy + 1) * n];
             for xx in 0..n {
-                let d = i32::from(src0.data[(y + yy) * src0.stride + x + xx]) - i32::from(preds.luma[yy * n + xx]);
-                residual[yy * n + xx] = d;
+                let d = i32::from(srow[xx]) - i32::from(prow[xx]);
+                rrow[xx] = d;
                 pred_sse += (d * d) as u64;
             }
         }
@@ -1850,9 +1854,13 @@ impl Pic<'_> {
                 for bp in plist {
                     let area = bp.n * bp.n;
                     for yy in 0..bp.n {
+                        let sr = (bp.y + yy) * sp.stride + bp.x;
+                        let srow = &sp.data[sr..sr + bp.n];
+                        let prow = &bp.data[yy * bp.n..(yy + 1) * bp.n];
+                        let rrow = &mut residual_buf[yy * bp.n..(yy + 1) * bp.n];
                         for xx in 0..bp.n {
-                            let d = i32::from(sp.data[(bp.y + yy) * sp.stride + bp.x + xx]) - i32::from(bp.data[yy * bp.n + xx]);
-                            residual_buf[yy * bp.n + xx] = d;
+                            let d = i32::from(srow[xx]) - i32::from(prow[xx]);
+                            rrow[xx] = d;
                             pred_sse += (d * d) as u64;
                         }
                     }
