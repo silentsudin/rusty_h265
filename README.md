@@ -617,7 +617,10 @@ can vectorise the 8-bit widening and 10/12-bit loads; A/B 1T P/B QP26 times
 drop by about 2% (1.26 -> 1.23 s and 1.46 -> 1.44 s), streams unchanged.
 Round 18 caches the `SeqTables` z-scan/tile-id tables per worker thread across
 the filter passes and pictures (validated by `SeqTables::matches`, rebuilt on
-geometry change), giving another ~1% on 1T P/B with identical streams. See
+geometry change), giving another ~1% on 1T P/B with identical streams.
+Round 28 uses a branch-free row-slice u32 scan for the 8-bit `want_split`
+quadtree activity probe (10/12-bit keeps i64), bit-exact and about 1.5-2%
+faster on 1T P/B (1.17 -> 1.15 s, 1.41 -> 1.39 s). See
 `target/bench/r19_ts1` and `r19_ts8` for the round-19 testsrc2 sweeps
 (P-only 1T updated by `r22_p1edge` after the round-22 one-edge-class SAO
 change), `r7_rc` for the rate-control suite; `final_mandel_*`

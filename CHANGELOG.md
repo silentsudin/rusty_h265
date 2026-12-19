@@ -251,6 +251,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   (`target/bench/r22_p1edge`); tiled P, B streams and all-intra are unchanged.
   Adding intra-skip 1.2 to the mix measured +0.82% BD with only ~1% more
   speed, so it was not adopted.
+- **Round-28 8-bit quadtree split-activity scan (bit-exact):** `want_split`
+  now uses a row-slice u32 accumulator with the per-pixel horizontal/vertical
+  branches hoisted out of the inner loop when the source is 8-bit (10/12-bit
+  keeps the i64 path). Split decisions and all streams are byte-identical;
+  A/B 1T QP26 times fall from 1.17 to 1.15 s (P) and 1.41 to 1.39 s (B),
+  with all-intra unchanged within noise.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

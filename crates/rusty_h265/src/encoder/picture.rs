@@ -2697,20 +2697,61 @@ impl Pic<'_> {
         let mut sum = 0u64;
         let mut count = 0u64;
         let mut max_diff = 0u64;
-        for y in y0..y0 + size {
-            for x in x0..x0 + size {
-                let c = i64::from(plane.data[y * stride + x]);
-                if x + 1 < x0 + size {
-                    let d = c.abs_diff(i64::from(plane.data[y * stride + x + 1]));
-                    sum += d;
-                    max_diff = max_diff.max(d);
-                    count += 1;
+        let x1 = x0 + size;
+        let y1 = y0 + size;
+        if self.h.bit_depth_luma <= 8 {
+            // 8-bit fast path: every difference is at most 255 and a block
+            // contributes at most 2*1024*255 < 2^19, so u32 accumulation is
+            // exact. Row slices let the compiler drop repeated bounds checks.
+            let mut sum32 = 0u32;
+            let mut count32 = 0u32;
+            let mut max32 = 0u32;
+            for y in y0..y1 {
+                let row = &plane.data[y * stride..y * stride + x1];
+                let cur = &row[x0..x1];
+                let next_row = if y + 1 < y1 { Some(&plane.data[(y + 1) * stride + x0..(y + 1) * stride + x1]) } else { None };
+                if let Some(nr) = next_row {
+                    for x in 0..size - 1 {
+                        let c = u32::from(cur[x]);
+                        let dh = c.abs_diff(u32::from(cur[x + 1]));
+                        let dv = c.abs_diff(u32::from(nr[x]));
+                        sum32 += dh + dv;
+                        max32 = max32.max(dh).max(dv);
+                        count32 += 2;
+                    }
+                    let c = u32::from(cur[size - 1]);
+                    let dv = c.abs_diff(u32::from(nr[size - 1]));
+                    sum32 += dv;
+                    max32 = max32.max(dv);
+                    count32 += 1;
+                } else {
+                    for x in 0..size - 1 {
+                        let dh = u32::from(cur[x]).abs_diff(u32::from(cur[x + 1]));
+                        sum32 += dh;
+                        max32 = max32.max(dh);
+                        count32 += 1;
+                    }
                 }
-                if y + 1 < y0 + size {
-                    let d = c.abs_diff(i64::from(plane.data[(y + 1) * stride + x]));
-                    sum += d;
-                    max_diff = max_diff.max(d);
-                    count += 1;
+            }
+            sum = u64::from(sum32);
+            count = u64::from(count32);
+            max_diff = u64::from(max32);
+        } else {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = i64::from(plane.data[y * stride + x]);
+                    if x + 1 < x1 {
+                        let d = c.abs_diff(i64::from(plane.data[y * stride + x + 1]));
+                        sum += d;
+                        max_diff = max_diff.max(d);
+                        count += 1;
+                    }
+                    if y + 1 < y1 {
+                        let d = c.abs_diff(i64::from(plane.data[(y + 1) * stride + x]));
+                        sum += d;
+                        max_diff = max_diff.max(d);
+                        count += 1;
+                    }
                 }
             }
         }
