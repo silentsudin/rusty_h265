@@ -950,8 +950,10 @@ fn build_planes(h: &EncoderHeaders, yuv: &[u8]) -> Result<[Plane; 3]> {
                 return Err(crate::Error::invalid("encoder: short input frame"));
             }
             for y in 0..ph {
-                for x in 0..pw {
-                    pl.data[y * pl.stride + x] = u16::from(yuv[pos + y * pw + x]);
+                let src_row = &yuv[pos + y * pw..pos + y * pw + pw];
+                let dst_row = &mut pl.data[y * pl.stride..y * pl.stride + pw];
+                for (dst, &s) in dst_row.iter_mut().zip(src_row) {
+                    *dst = u16::from(s);
                 }
             }
             pos += count;
@@ -960,9 +962,10 @@ fn build_planes(h: &EncoderHeaders, yuv: &[u8]) -> Result<[Plane; 3]> {
                 return Err(crate::Error::invalid("encoder: short input frame"));
             }
             for y in 0..ph {
-                for x in 0..pw {
-                    let k = pos + 2 * (y * pw + x);
-                    pl.data[y * pl.stride + x] = u16::from_le_bytes([yuv[k], yuv[k + 1]]);
+                let src_row = &yuv[pos + y * pw * 2..pos + y * pw * 2 + pw * 2];
+                let dst_row = &mut pl.data[y * pl.stride..y * pl.stride + pw];
+                for (dst, chunk) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
+                    *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
                 }
             }
             pos += count * 2;

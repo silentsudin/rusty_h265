@@ -224,6 +224,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   all-zero-quant and inverse-transform paths, avoiding a per-sample reload of
   the source plane; streams are byte-identical and testsrc2 QP26 times move
   only within run-to-run noise (P1/B1 ~1.46 s, AI1 ~2.18 s).
+- **Round-17 slice-based input frame conversion (bit-exact):** `build_planes`
+  now converts each input row with slice iterators (`zip` / `chunks_exact`)
+  instead of nested indexed loops, letting the compiler vectorise the
+  8-bit-to-u16 widening and 10/12-bit little-endian loads. A/B runs against
+  round 16 show 1T P-only QP26 1.26-1.27 s -> 1.23 s and B(2) 1.46-1.47 s ->
+  1.43-1.44 s with byte-identical streams.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

@@ -611,7 +611,10 @@ from 1.196 s to 0.761 s. Round 15 skips the forward transform in
 the prediction itself and every level is zero), which is bit-exact and cut
 testsrc2 QP26 1T times by about 9-10% and 8T B to 0.694 s. Round 16 computes
 the reconstruction SSE as `residual + pred - recon` instead of reloading the
-source plane (bit-exact; no measurable timing change beyond noise). See
+source plane (bit-exact; no measurable timing change beyond noise). Round 17
+rewrites `build_planes` row conversion with slice iterators so the compiler
+can vectorise the 8-bit widening and 10/12-bit loads; A/B 1T P/B QP26 times
+drop by about 2% (1.26 -> 1.23 s and 1.46 -> 1.44 s), streams unchanged. See
 `target/bench/r15_ts1` and `r15_ts8` for the round-15 testsrc2 sweeps,
 `r7_rc` for the rate-control suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
