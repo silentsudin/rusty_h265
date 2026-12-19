@@ -305,6 +305,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   row slices instead of per-pixel stride arithmetic. Streams are
   byte-identical; A/B QP26 1T moves P-only 1.04 -> 1.01 s and B(2)
   1.26 -> 1.22 s (all-intra unchanged at 1.79 s).
+- **Round-37 branchless row-slice i32 dequant (bit-exact):** the i32 dequant
+  fast path now iterates rows as mutable slices and drops the zero-skip
+  branch: for a zero coefficient `(0 + add) >> shift` is zero because
+  `add = 1 << (shift-1)` and `shift >= 1`, so branchless evaluation leaves
+  zeros unchanged. Streams are byte-identical; A/B QP26 1T moves P-only
+  1.01 -> 0.98-0.99 s, B(2) 1.22 -> 1.18-1.19 s and all-intra
+  1.80 -> 1.77 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

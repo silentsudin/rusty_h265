@@ -55,15 +55,13 @@ pub fn dequant(coeffs: &mut [i32], n: usize, nz_w: usize, nz_h: usize, qp: i32, 
             let scale32 = scale;
             let add32 = add as i32;
             let shift = bd_shift as u32;
-            for y in 0..nz_h {
-                for x in 0..nz_w {
-                    let i = y * n + x;
-                    let c = coeffs[i];
-                    if c == 0 {
-                        continue;
-                    }
-                    let v = c.wrapping_mul(16).wrapping_mul(scale32).wrapping_add(add32).wrapping_shr(shift);
-                    coeffs[i] = v.clamp(COEFF_MIN, COEFF_MAX);
+            // A zero coefficient would compute (0 + add) >> shift == 0 because
+            // add == 1 << (shift - 1) and shift >= 1, so the branch can be
+            // dropped and zero inputs stay zero.
+            for row in coeffs[..nz_h * n].chunks_mut(n).take(nz_h) {
+                for c in &mut row[..nz_w] {
+                    let v = (*c).wrapping_mul(16).wrapping_mul(scale32).wrapping_add(add32).wrapping_shr(shift);
+                    *c = v.clamp(COEFF_MIN, COEFF_MAX);
                 }
             }
             return;
