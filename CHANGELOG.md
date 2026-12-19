@@ -186,6 +186,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   per-band sums/sums-of-squares in i32 for 8-bit input (bounded by 1024
   samples × 255² per CTB), removing 64-bit multiply/add from the per-sample
   pass while keeping the i64 result and every stream byte-identical.
+- **Round-9 fused inter prediction SSE and stack reference lists (bit-exact):**
+  the prediction SSE used when residuals quantise to zero is accumulated in
+  the residual-extraction loops for luma and both chroma components instead
+  of walking source/prediction twice per RD trial; motion prediction uses
+  fixed stack reference slices instead of two heap `Vec`s per trial.
+  testsrc2 QP26 times are 2.472/1.428/1.640 s at 1T and
+  0.316/1.152/1.213 s at 8T (AI/P/B); all outputs are bit-identical.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

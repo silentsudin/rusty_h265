@@ -1302,12 +1302,25 @@ impl Pic<'_> {
     }
 
     fn motion_predict_weighted(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, weights: Option<&McWeights<'_>>) -> PredSet {
-        let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
-        let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        // Reference count is at most four; use stack slices instead of two
+        // heap Vecs per prediction trial. The dummy entry is never read when
+        // a list is unused.
+        let dummy0: &[Plane; 3] = self.refs_l0.first().map_or(self.src, |r| &r.planes);
+        let dummy1: &[Plane; 3] = self.refs_l1.first().map_or(dummy0, |r| &r.planes);
+        let mut l0 = [dummy0; 4];
+        let mut l1 = [dummy1; 4];
+        for (slot, r) in l0.iter_mut().zip(self.refs_l0.iter()) {
+            *slot = &r.planes;
+        }
+        for (slot, r) in l1.iter_mut().zip(self.refs_l1.iter()) {
+            *slot = &r.planes;
+        }
+        let n0 = if motion.flags & 1 != 0 { self.refs_l0.len() } else { 0 };
+        let n1 = if motion.flags & 2 != 0 { self.refs_l1.len() } else { 0 };
         // Motion compensation samples the full reference picture: a tile's
         // local (x, y) is offset by the tile origin (`gx0`, `gy0`) there.
         let (gx, gy) = (self.gx0 + x, self.gy0 + y);
-        let blk = mc_enc::predict_block(&l0, &l1, *motion, weights, gx, gy, n, self.h.chroma_format_idc, self.bd_y, self.bd_c);
+        let blk = mc_enc::predict_block(&l0[..n0], &l1[..n1], *motion, weights, gx, gy, n, self.h.chroma_format_idc, self.bd_y, self.bd_c);
         let (sx, sy, _) = self.chroma_geo(n);
         let (ox, oy) = (self.gx0 >> sx, self.gy0 >> sy);
         let cb = blk.cb.into_iter().map(|(x, y, n, data)| ChromaPred { x: x - ox, y: y - oy, n, data }).collect();
@@ -1329,11 +1342,21 @@ impl Pic<'_> {
                 return mc_enc::luma_predict_sad(&self.src[0], [Some(r0), Some(r1)], motion, x, y, n, self.bd_y);
             }
         }
-        let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
-        let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
+        let dummy0: &[Plane; 3] = self.refs_l0.first().map_or(self.src, |r| &r.planes);
+        let dummy1: &[Plane; 3] = self.refs_l1.first().map_or(dummy0, |r| &r.planes);
+        let mut l0 = [dummy0; 4];
+        let mut l1 = [dummy1; 4];
+        for (slot, r) in l0.iter_mut().zip(self.refs_l0.iter()) {
+            *slot = &r.planes;
+        }
+        for (slot, r) in l1.iter_mut().zip(self.refs_l1.iter()) {
+            *slot = &r.planes;
+        }
+        let n0 = if motion.flags & 1 != 0 { self.refs_l0.len() } else { 0 };
+        let n1 = if motion.flags & 2 != 0 { self.refs_l1.len() } else { 0 };
         let wm = self.mc_weights();
         let (gx, gy) = (self.gx0 + x, self.gy0 + y);
-        let blk = mc_enc::predict_block(&l0, &l1, *motion, wm.as_ref(), gx, gy, n, 0, self.bd_y, self.bd_c);
+        let blk = mc_enc::predict_block(&l0[..n0], &l1[..n1], *motion, wm.as_ref(), gx, gy, n, 0, self.bd_y, self.bd_c);
         mc_enc::luma_sad(&self.src[0], x, y, n, &blk.luma)
     }
 
@@ -1734,32 +1757,15 @@ impl Pic<'_> {
     fn eval_inter(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64) -> InterEval {
         let lambda = self.lambda();
         let preds = self.motion_predict(x, y, n, &motion);
-        // Prediction SSE (used when the residual quantises to zero).
+        // Prediction SSE (used when the residual quantises to zero) is
+        // accumulated in the residual-extraction loops below: the previous
+        // code walked source and prediction a second time just to sum d*d for
+        // luma and both chroma components on every RD trial.
         let src0 = &self.src[0];
         let mut pred_sse = 0u64;
-        for yy in 0..n {
-            for xx in 0..n {
-                let d = i32::from(src0.data[(y + yy) * src0.stride + x + xx]) - i32::from(preds.luma[yy * n + xx]);
-                pred_sse += (d * d) as u64;
-            }
-        }
         let (sx, sy, subs) = self.chroma_geo(n);
         let nc = n >> sx;
         let xb = x >> sx;
-        if self.chroma {
-            for (ci, c) in (1..3usize).enumerate() {
-                let plist = if ci == 0 { &preds.cb } else { &preds.cr };
-                let sp = &self.src[c];
-                for bp in plist {
-                    for yy in 0..bp.n {
-                        for xx in 0..bp.n {
-                            let d = i32::from(sp.data[(bp.y + yy) * sp.stride + bp.x + xx]) - i32::from(bp.data[yy * bp.n + xx]);
-                            pred_sse += (d * d) as u64;
-                        }
-                    }
-                }
-            }
-        }
         // Luma residual. One stack residual/levels/recon scratch set is reused
         // for luma and every chroma block; only the candidate's final blocks
         // are copied into owned `Vec`s.
@@ -1769,7 +1775,9 @@ impl Pic<'_> {
         let residual = &mut residual_buf[..n * n];
         for yy in 0..n {
             for xx in 0..n {
-                residual[yy * n + xx] = i32::from(src0.data[(y + yy) * src0.stride + x + xx]) - i32::from(preds.luma[yy * n + xx]);
+                let d = i32::from(src0.data[(y + yy) * src0.stride + x + xx]) - i32::from(preds.luma[yy * n + xx]);
+                residual[yy * n + xx] = d;
+                pred_sse += (d * d) as u64;
             }
         }
         let luma_sse = self.quant_recon(
@@ -1800,7 +1808,9 @@ impl Pic<'_> {
                     let area = bp.n * bp.n;
                     for yy in 0..bp.n {
                         for xx in 0..bp.n {
-                            residual_buf[yy * bp.n + xx] = i32::from(sp.data[(bp.y + yy) * sp.stride + bp.x + xx]) - i32::from(bp.data[yy * bp.n + xx]);
+                            let d = i32::from(sp.data[(bp.y + yy) * sp.stride + bp.x + xx]) - i32::from(bp.data[yy * bp.n + xx]);
+                            residual_buf[yy * bp.n + xx] = d;
+                            pred_sse += (d * d) as u64;
                         }
                     }
                     let bsse = self.quant_recon(
