@@ -67,6 +67,7 @@ fn cfg(w: usize, h: usize, chroma: u8, bit_depth: u8, qp: i32) -> EncoderConfig 
         loop_filter: false,
         sao: false,
         tiles: 1,
+        tile_rows: 0,
         two_pass: false,
         cbr: false,
     }

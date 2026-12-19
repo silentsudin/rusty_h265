@@ -79,11 +79,15 @@ pub struct EncoderConfig {
     /// Enable encoder-side SAO (default true). SAO parameters are selected per
     /// CTU and applied to the final reconstruction/reference picture.
     pub sao: bool,
-    /// Encoder tile grid: 1 (default) disables tiles; N > 1 splits the picture
-    /// into N x N independently CABAC-coded tiles encoded in parallel when
-    /// `threads > 1`, and decodable in parallel by the decoder. The bitstream
-    /// is identical for every thread count (the tile layout is explicit).
+    /// Encoder tile columns: 1 (default) disables tiles; N > 1 splits the
+    /// picture into independently CABAC-coded tiles encoded in parallel when
+    /// `threads > 1`, and decodable in parallel by the decoder. With
+    /// `tile_rows == 0` the grid is N x N; otherwise it is N x `tile_rows`.
+    /// The bitstream is identical for every worker count (the tile layout is
+    /// explicit).
     pub tiles: u32,
+    /// Encoder tile rows; 0 (default) mirrors `tiles` for a square grid.
+    pub tile_rows: u32,
     /// Use a two-pass rate-control analysis before the final encode when
     /// `bitrate_kbps > 0` (default false). Frames are buffered until `finish`.
     pub two_pass: bool,
@@ -112,6 +116,7 @@ impl Default for EncoderConfig {
             loop_filter: true,
             sao: true,
             tiles: 1,
+            tile_rows: 0,
             two_pass: false,
             cbr: false,
         }
@@ -162,12 +167,25 @@ pub(crate) struct EncoderHeaders {
     pub weighted_pred: bool,
     /// In-loop deblocking enabled in the slice header.
     pub loop_filter: bool,
-    /// Tile grid: 1 = disabled, N > 1 = N x N uniform tiles.
+    /// Tile columns: 1 = disabled, N > 1 = N x `tile_rows_eff()` uniform tiles.
     pub tiles: u32,
+    /// Tile rows; 0 mirrors `tiles` for a square grid.
+    pub tile_rows: u32,
     /// References per list signalled as PPS defaults.
     pub refs: u32,
     /// Encoder worker budget (used for tile parallelism inside a picture).
     pub threads: u32,
+}
+
+impl EncoderHeaders {
+    /// Effective tile-row count: `tile_rows == 0` mirrors the column count.
+    pub(crate) fn tile_rows_eff(&self) -> u32 {
+        if self.tile_rows == 0 {
+            self.tiles.max(1)
+        } else {
+            self.tile_rows
+        }
+    }
 }
 
 impl EncoderConfig {
@@ -210,6 +228,7 @@ impl EncoderConfig {
             weighted_pred: inter && self.weighted_pred,
             loop_filter: self.loop_filter,
             tiles: self.tiles.max(1),
+            tile_rows: self.tile_rows,
             refs: if inter { self.refs.max(1) } else { 1 },
             threads: self.threads.max(1),
         }
@@ -248,15 +267,19 @@ impl EncoderConfig {
         if !(1..=4).contains(&self.refs) {
             return Err(crate::Error::invalid("encoder: refs must be in 1..=4"));
         }
-        if !(1..=4).contains(&self.tiles) {
-            return Err(crate::Error::invalid("encoder: tiles must be in 1..=4 (tiles=1 disables tiles)"));
+        if !(1..=8).contains(&self.tiles) {
+            return Err(crate::Error::invalid("encoder: tile columns must be in 1..=8 (tiles=1 disables tiles)"));
+        }
+        if !(0..=8).contains(&self.tile_rows) {
+            return Err(crate::Error::invalid("encoder: tile rows must be in 0..=8 (0 mirrors --tiles)"));
         }
         let ctb_w = (self.width.div_ceil(8) * 8).div_ceil(32);
         let ctb_h = (self.height.div_ceil(8) * 8).div_ceil(32);
-        if self.tiles > 1 && (self.tiles as usize > ctb_w || self.tiles as usize > ctb_h) {
+        let rows = if self.tile_rows == 0 { self.tiles } else { self.tile_rows };
+        if (self.tiles as usize > ctb_w || rows as usize > ctb_h) && (self.tiles > 1 || rows > 1) {
             return Err(crate::Error::unsupported(format!(
                 "encoder: a {}x{} tile grid needs at least {}x{} CTBs, but the coded picture has {ctb_w}x{ctb_h}",
-                self.tiles, self.tiles, self.tiles, self.tiles
+                self.tiles, rows, self.tiles, rows
             )));
         }
         if self.b_frames > 0 && self.intra_period < self.b_frames + 2 {

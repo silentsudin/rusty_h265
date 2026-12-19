@@ -20,6 +20,9 @@ pub(crate) struct CabacEncoder {
     buffered_byte: u8,
     num_buffered_bytes: u32,
     out: Vec<u8>,
+    /// When false, every coding call is a cheap no-op. Used by the SAO
+    /// analysis pass, whose bitstream is discarded.
+    pub(crate) active: bool,
 }
 
 impl CabacEncoder {
@@ -36,6 +39,7 @@ impl CabacEncoder {
             buffered_byte: 0xff,
             num_buffered_bytes: 0,
             out: Vec::new(),
+            active: true,
         }
     }
 
@@ -70,6 +74,9 @@ impl CabacEncoder {
     #[inline]
     pub(crate) fn bin(&mut self, ctx_idx: usize, bin: u8) {
         debug_assert!(bin <= 1);
+        if !self.active {
+            return;
+        }
         let ctx_idx = ctx_idx & (crate::cabac::CTX_PAD - 1);
         let mstate = self.ctx.0[ctx_idx];
         let p = (mstate >> 1) as usize;
@@ -109,6 +116,9 @@ impl CabacEncoder {
     #[inline]
     pub(crate) fn bypass(&mut self, bin: u8) {
         debug_assert!(bin <= 1);
+        if !self.active {
+            return;
+        }
         self.low <<= 1;
         if bin != 0 {
             self.low = self.low.wrapping_add(self.range);
@@ -122,6 +132,9 @@ impl CabacEncoder {
     /// `n` equiprobable bins, MSB first (`n <= 32`).
     #[inline]
     pub(crate) fn bypass_bits(&mut self, n: u32, value: u32) {
+        if !self.active {
+            return;
+        }
         let mut left = n;
         while left > 8 {
             left -= 8;
@@ -145,6 +158,9 @@ impl CabacEncoder {
     /// Encode the terminate bin. `end == true` ends the slice segment; the
     /// picture encoder calls this once after the last CTU.
     pub(crate) fn terminate(&mut self) {
+        if !self.active {
+            return;
+        }
         self.range -= 2;
         self.low = self.low.wrapping_add(self.range);
         self.low <<= 7;
@@ -158,6 +174,9 @@ impl CabacEncoder {
     /// Encode a terminate bin of 0: the slice/CTU continues. The picture
     /// encoder emits one after every CTU except the last.
     pub(crate) fn terminate_zero(&mut self) {
+        if !self.active {
+            return;
+        }
         self.range -= 2;
         if self.range < 256 {
             self.low <<= 1;
@@ -173,6 +192,9 @@ impl CabacEncoder {
     /// final partial byte and trailing zero bits. The byte stream starts at
     /// the first byte after the byte-aligned slice header.
     pub(crate) fn finish(mut self) -> Vec<u8> {
+        if !self.active {
+            return Vec::new();
+        }
         // Round the discarded low byte up before flushing: `low >> 8` is the
         // code value we emit, and truncating instead of rounding can land the
         // decode just below a terminate-bin threshold (the last interval is

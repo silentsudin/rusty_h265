@@ -126,6 +126,7 @@ def raw_high_detail(raw: Path) -> bool:
 
 def our_args(bin_path: str, raw: Path, out: Path, mode: str, qp: int, threads: int, tiles: int | None, extra=()):
     ip, bf = OUR_MODE[mode]
+    tile_rows = 0
     if tiles is None:
         if threads <= 1:
             tiles = 1
@@ -138,19 +139,24 @@ def our_args(bin_path: str, raw: Path, out: Path, mode: str, qp: int, threads: i
             # costs more than its parallelism gains on this clip.
             tiles = 1
         elif mode == "P":
-            # Low-detail P-only: 3x3 tiles plus three full inter trials per
-            # leaf measure +0.88% BD-rate (inside the 1% budget) and cut 8T
-            # time by about 28% versus 2x2 tiles.
-            tiles = 3
+            # Low-detail P-only: 4x2 rectangular tiles give eight workers
+            # exactly one tile each and, with the early temporal-skip split
+            # exit, measure +0.63% BD-rate (inside the 1% budget) while
+            # improving 8T time over the older 3x3 grid.
+            tiles = 4
+            tile_rows = 2
         else:
             # Low-detail all-intra: 2x2 tiles stay well inside the target.
             tiles = 2
+    tile_args = ["--tiles", str(tiles)]
+    if tile_rows:
+        tile_args += ["--tile-rows", str(tile_rows)]
     # x265 preset medium uses up to 3 reference pictures per list; our
     # encoder is given up to 4 (the thorough high-detail profile uses all 4,
     # low-detail B streams cap back to one reference).
     return [bin_path, str(raw), str(out), "--width", str(W), "--height", str(H), "--qp", str(qp),
             "--intra-period", str(ip), "--b-frames", str(bf), "--threads", str(threads),
-            "--refs", "4", "--tiles", str(tiles), *extra]
+            "--refs", "4", *tile_args, *extra]
 
 
 def x265_args(bin_path: str, raw: Path, out: Path, mode: str, qp: int, threads: int, preset: str, extra=()):

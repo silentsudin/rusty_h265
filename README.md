@@ -286,8 +286,9 @@ On the encoding side (see [Encoding](#encoding)):
 - **Loop filters:** in-loop deblocking and sample-adaptive offset (SAO), using
   the decoder's exact kernels and boundary-strength state; SAO is selected per
   CTU against the source in a deterministic two-pass picture encode.
-- **Tiles and threading:** uniform N x N tile grids (`tiles` 1..=4), encoded
-  as independent slice segments in parallel worker threads; frame-level
+- **Tiles and threading:** uniform tile grids (`tiles` columns 1..=8, optional
+  `tile_rows` rows 1..=8; `tile_rows = 0` gives the traditional N x N grid),
+  encoded as independent slice segments in parallel worker threads; frame-level
   threading also parallelises independent all-intra frames and B pictures.
   Output is bit-identical for every thread count.
 - **Rate control:** constant QP, feedback ABR, two-pass ABR and CBR/VBV rate
@@ -427,9 +428,11 @@ per CTU against the source in a first encoding pass and signalled in a second;
 the first pass's leaf decisions and reconstruction are cached and replayed for
 the SAO pass, and SAO parameters are RD-selected with left/up merge reuse. Rate control offers
 constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a picture
-into an N x N grid of independently CABAC-coded slices encoded in parallel;
-frame-level threading additionally parallelises independent all-intra frames
-and B pictures (constant-QP paths). Supported input formats are 4:0:0, 4:2:0,
+into a `tiles` x `tile_rows` grid (or N x N when `tile_rows = 0`) of
+independently CABAC-coded slices encoded in parallel; frame-level threading
+additionally parallelises independent all-intra frames and B pictures
+(constant-QP paths). On low-detail P-only 8-thread encodes the benchmark uses
+a 4x2 grid, which gives each worker one tile. Supported input formats are 4:0:0, 4:2:0,
 4:2:2 and 4:4:4 at 8, 10 and 12 bits. Dimensions that are not multiples of 8
 are edge-padded and cropped back with the SPS conformance window (4:2:0
 requires even width and height, 4:2:2 an even width; 4:4:4/4:0:0 accept any
@@ -472,6 +475,7 @@ cfg.intra_period = 30;
 cfg.b_frames = 2;          // requires intra_period >= b_frames + 2
 cfg.refs = 2;              // references per list, 1..=4
 cfg.tiles = 2;             // 2x2 tile grid, one slice NAL per tile
+cfg.tile_rows = 0;         // 0 mirrors `tiles`; set e.g. 2 for a 4x2 grid
 cfg.bitrate_kbps = 2500;   // 0 = constant QP; >0 = RC (see two_pass/cbr)
 cfg.threads = 8;           // tiles, all-intra frames and B pictures run in parallel
 let stream = encode_all(&cfg, &frames)?;   // frames: raw planar YUV bytes
@@ -493,8 +497,8 @@ enc.finish(&mut out)?;
 `bitrate_kbps` (default 0 = constant QP), `threads` (default 1), `refs`
 (default 1, 1..=4), `weighted_pred` (default false), `temporal_mvp` (default
 true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
-1..=4, uniform N x N grid), `two_pass` (default false) and `cbr` (default
-false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
+1..=8 columns), `tile_rows` (default 0 = mirror `tiles`, 1..=8 rows),
+`two_pass` (default false) and `cbr` (default false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
 the raw byte size of one input frame. On low-detail 8-bit 4:2:0 B streams the
 encoder internally caps the B reference lists (and their anchors) to one
 reference even when `refs` is larger; the benchmark harness passes `--refs 4`

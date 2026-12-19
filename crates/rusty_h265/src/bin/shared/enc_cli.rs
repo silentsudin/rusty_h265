@@ -23,7 +23,8 @@ fn usage(prog: &str) {
     eprintln!("  --[no-]tmvp               temporal motion vector prediction (default on)");
     eprintln!("  --[no-]loop-filter        encoder deblocking filter (default on)");
     eprintln!("  --[no-]sao                encoder sample-adaptive offset (default on)");
-    eprintln!("  --tiles N                 N x N tile grid, N=1 off (default 1); with --threads N tiles encode in parallel");
+    eprintln!("  --tiles N                 tile columns, N=1 off (default 1); with --threads N tiles encode in parallel");
+    eprintln!("  --tile-rows N             tile rows (default 0 = same as --tiles, a square grid)");
     eprintln!("  --two-pass                two-pass rate-control analysis (requires --bitrate)");
     eprintln!("  --cbr                     CBR/VBV rate control (requires --bitrate)");
     eprintln!("  --help                    this text");
@@ -86,6 +87,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut loop_filter = true;
     let mut sao = true;
     let mut tiles: u32 = 1;
+    let mut tile_rows: u32 = 0;
     let mut two_pass = false;
     let mut cbr = false;
     let mut help = false;
@@ -210,7 +212,16 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
                 tiles = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
                     Some(n) => n,
                     None => {
-                        eprintln!("--tiles: expected an integer 1..=4");
+                        eprintln!("--tiles: expected an integer 1..=8");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--tile-rows" => {
+                tile_rows = match take_value(&mut i, inline).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("--tile-rows: expected an integer 0..=8");
                         std::process::exit(2);
                     }
                 };
@@ -284,6 +295,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         loop_filter,
         sao,
         tiles,
+        tile_rows,
         two_pass,
         cbr,
     };

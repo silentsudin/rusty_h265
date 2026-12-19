@@ -8,6 +8,27 @@ All notable changes to `rusty_h265` are documented here. The format follows
 
 ### Added
 
+- **Rectangular tiles and faster low-detail split decisions.**
+  - `EncoderConfig::tile_rows` (CLI `--tile-rows N`) adds a rectangular
+    `tiles` x `tile_rows` uniform grid; the default `0` mirrors `tiles`, so
+    existing N x N streams are unchanged. Column/row counts are validated
+    against the coded CTB grid and the bitstream is deterministic across
+    worker counts.
+  - Inter CUs now take an early temporal-skip split exit: when a 16x16-or-
+    larger block's best merge candidate is already near zero-residual, it is
+    coded as one skip CU instead of recursively splitting into small CUs.
+    The thresholds are P `0.2` and B `0.1` mean luma SAD per sample and are
+    disabled for the thorough high-detail profile. On the 720p testsrc2
+    QP22..30 sweep this improves BD-rate: P-only 1T +0.29% -> -0.11%,
+    B(2) 1T +0.94% -> +0.66%.
+  - The benchmark's low-detail P-only 8T policy moves from 3x3 to a 4x2
+    grid (one tile per worker), measuring +0.63% BD-rate with lower 8T
+    encode time than the old grid.
+  - **Bit-exact speed:** the discarded SAO analysis pass now runs the
+    arithmetic coder in a no-op mode (leaf decisions and reconstruction are
+    still collected), avoiding useless CABAC byte generation. Encoder
+    streams are unchanged; typical gain is a few percent on SAO-enabled
+    pictures.
 - **Encoder extensions: sub-pel/multi-ref/weighted/TMVP inter, in-loop
   deblocking + SAO, tiled within-picture encoding and two-pass/CBR rate
   control.** The pure-Rust encoder (`rusty_h265::encoder`) now supports:
@@ -24,7 +45,8 @@ All notable changes to `rusty_h265` are documented here. The format follows
     Loop filtering across tile/slice boundaries is signalled through the PPS
     and slice headers. Encoder reconstruction remains bit-identical to decoder
     output for I/P/B, every format/bit depth, tile grids and filter settings.
-  - **Encoded tiles (`tiles` 1..=4)**: an N x N uniform grid, one independent
+  - **Encoded tiles (`tiles` 1..=8, optional `tile_rows` 1..=8)**: a
+    rectangular uniform grid (N x N when `tile_rows = 0`), one independent
     slice segment (NAL) per tile with `slice_segment_address`; tiles are
     encoded in parallel worker threads and work on non-multiple-of-32 coded
     sizes including partial edge CTBs. Intra/MV prediction treats tile
