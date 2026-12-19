@@ -519,7 +519,7 @@ high-detail and B streams):
 |---|---|---|---|
 | all-intra, 1 thread | 870,330 | 49.83 dB | 2.60 s |
 | all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.33 s |
-| P-only, GOP 30, 1 thread | 617,822 | 50.35 dB | 1.72 s |
+| P-only, GOP 30, 1 thread | 625,111 | 50.03 dB | 1.59 s |
 | P-only, GOP 30, 8 threads (2x2 tiles) | 630,083 | 50.09 dB | 1.22 s |
 | B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.83 s |
 | B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 595,974 | 49.23 dB | 1.40 s |
@@ -545,9 +545,13 @@ five full RD candidates, four references and skip intra trials in inter leaves.
 In low-detail, B-free streams the policy is tighter still: all-intra uses one
 full luma RD candidate and two SAO edge classes; P-only uses two full inter
 candidates, an earlier merge/skip exit (`1.0` SAD per pixel) and two SAO edge
-classes. These are gated on the B-free stream, so B streams and P anchors in B
-streams keep the three-candidate/four-class policy and their rate-distortion
-result. Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille
+classes. Single-slice low-detail P streams (`tiles == 1`) spend their measured
+BD-rate headroom on speed: one full inter candidate, merge/skip exit `2.0`,
+and an intra-skip threshold of `1.0` level per pixel instead of the default
+`0.15`. Tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings, because
+tile boundaries already consume the compression margin. These policies are
+gated on the B-free stream, so B streams and P anchors in B streams keep the
+three-candidate/four-class policy and their rate-distortion result. Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille
 quantiser rounding offset and a `1.5x` intra lambda. On low-detail 8-bit 4:2:0
 B streams the B reference lists and their anchors are capped to one reference.
 The SAO pass replays cached leaf decisions and reconstruction instead of
@@ -581,10 +585,14 @@ and merge re-evaluation with interior-CTB fast paths plus a shared base SSE.
 Round 5 added an NEON 8x8 transpose inside the transposed-angular kernel,
 linear-time top-k selection for intra candidate ranking (instead of a full
 sort), and per-size cached DCT row norms. All of these are bit-exact to the
-round-4 stream. See `target/bench/r4_ts1` and `r4_ts8` for the round-4 testsrc2 P/B (and
-all-intra 8T) sweeps, `r5_ai1b` for the clean round-5 all-intra 1T sweep,
-and `r4_rc` for the rate-control suite; `final_mandel_*` holds the identical
-mandelbrot rate-distortion rows (round-4 wall times were measured directly).
+round-4 stream. Round 6 adds the single-slice low-detail P speed policy
+described above (tiled 8T P, B and all-intra streams remain unchanged). See
+`target/bench/r4_ts1` and `r4_ts8` for the testsrc2 B (and all-intra 8T)
+sweeps, `r5_ai1b` for the clean all-intra 1T sweep, `r6_p1_combo` for the
+single-slice P-only 1T sweep (the hardcoded policy produces the identical
+bitstream), and `r4_rc` for the rate-control suite; `final_mandel_*` holds the
+identical mandelbrot rate-distortion rows (round-4 wall times were measured
+directly).
 
 Multi-reference B streams declare `MaxNumReorderPics` as
 `max(b_frames, refs)` so the decoder holds the `refs` lookahead anchors until
@@ -627,7 +635,7 @@ overlapping PSNR range). Negative BD-rate is better.
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
 | testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2595 / 5290 | 334 / 804 |
-| testsrc2 | P-only GOP30 | **-3.62%** | +0.07% | 1724 / 995 | 1222 / 421 |
+| testsrc2 | P-only GOP30 | **-0.23%** | +0.07% | 1590 / 1004 | 1222 / 421 |
 | testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1831 / 1028 | 1398 / 227 |
 | mandelbrot | all-intra | +0.86% | +0.86% | 3570 / 6444 | 550 / 982 |
 | mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3810 / 1096 | 3780 / 363 |
@@ -641,10 +649,10 @@ thread counts**: 2.595 s vs x265's 5.219 s at equal PSNR (2.01x faster) at 1T,
 and 0.334 s vs 0.791 s (2.37x faster) at 8T. The mandelbrot all-intra path is
 about 1.8x faster than x265 at both thread counts. The **overall "2x faster at
 1T and 8T across all modes" target is still not met**: on testsrc2, P-only and
-B are 1.64x slower at 1T (equal-PSNR x265 times 1.049/1.115 s vs our
-1.724/1.831 s); at 8T the compression-preserving tile grid leaves P-only 2.73x
-slower (1.222 vs 0.448 s) and B 5.87x slower (1.398 vs 0.238 s; x265's 8T WPP
-is very strong here). On the high-detail mandelbrot clip the thorough policy
+B are 1.48x and 1.64x slower at 1T (equal-PSNR x265 times 1.072/1.115 s vs
+our 1.590/1.831 s); at 8T the compression-preserving tile grid leaves P-only
+2.73x slower (1.222 vs 0.448 s) and B 5.87x slower (1.398 vs 0.238 s; x265's
+8T WPP is very strong here). On the high-detail mandelbrot clip the thorough policy
 keeps P/B 3.5-12x slower than x265, since speed is deliberately traded for the
 +0.86%/-0.32%/-1.23% rate-distortion result. Faster 4x4-tile 8T
 configurations exist (`--tiles 4`); a 3x3-tile P-only 8T experiment measured

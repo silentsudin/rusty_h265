@@ -169,6 +169,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   1T drops to 2.595 s (2.01x faster than x265 at equal PSNR); 8T remains
   2.37x faster. P/B outputs are unchanged. A 3x3-tile P-only 8T option was
   measured at +1.17% BD-rate and rejected to keep the 1% compression budget.
+- **Round-6 single-slice P speed policy:** low-detail single-slice (`tiles=1`)
+  P streams use one full inter candidate, merge/skip exit `2.0` and an
+  intra-skip threshold of `1.0` level/pixel; tiled 8T P keeps two candidates /
+  `1.0` / `0.15`. testsrc2 P-only 1T BD-rate moves from -3.62% to -0.23%
+  (still within 1% of x265) and QP26 time drops to 1.590 s; tiled 8T P, B and
+  all-intra bitstreams are unchanged.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
