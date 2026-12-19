@@ -2133,14 +2133,15 @@ unsafe fn split_grad_8bit_neon(src: &[u16], stride: usize, x0: usize, y0: usize,
     let base = src.as_ptr();
     let mut sumv = vdupq_n_u32(0);
     let mut maxv = vdupq_n_u16(0);
-    let mut sum_tail = 0u32;
-    let mut max_tail = 0u16;
-    let hchunks = (size - 1) / 8;
-    let vchunks = size / 8;
+    let chunks = size / 8;
+    let vchunks = chunks;
+    let tail = size - 8;
     for y in 0..size {
         let cur = unsafe { base.add((y0 + y) * stride + x0) };
         let mut row_max = vdupq_n_u16(0);
-        for c in 0..hchunks {
+        // Full 8-sample horizontal chunks whose shifted load stays in the
+        // block: x = 0 .. size-16, each reading cur[x..x+8] and cur[x+1..x+9].
+        for c in 0..chunks - 1 {
             let idx = c * 8;
             let a = unsafe { vld1q_u16(cur.add(idx)) };
             let b = unsafe { vld1q_u16(cur.add(idx + 1)) };
@@ -2148,10 +2149,15 @@ unsafe fn split_grad_8bit_neon(src: &[u16], stride: usize, x0: usize, y0: usize,
             sumv = vpadalq_u16(sumv, d);
             row_max = vmaxq_u16(row_max, d);
         }
-        for i in hchunks * 8..size - 1 {
-            let d = unsafe { *cur.add(i) }.abs_diff(unsafe { *cur.add(i + 1) });
-            sum_tail += u32::from(d);
-            max_tail = max_tail.max(d);
+        // Final horizontal chunk: 7 differences cur[size-8..size-2] against
+        // cur[size-7..size-1]. Load the last 8 samples once, shift lanes by
+        // one with `vextq_u16`, and zero the don't-care lane 7.
+        {
+            let a = unsafe { vld1q_u16(cur.add(tail)) };
+            let b = vextq_u16(a, a, 1);
+            let d = vsetq_lane_u16::<7>(0, vabdq_u16(a, b));
+            sumv = vpadalq_u16(sumv, d);
+            row_max = vmaxq_u16(row_max, d);
         }
         if y + 1 < size {
             let nr = unsafe { base.add((y0 + y + 1) * stride + x0) };
@@ -2165,13 +2171,13 @@ unsafe fn split_grad_8bit_neon(src: &[u16], stride: usize, x0: usize, y0: usize,
             }
         }
         let rmax = vmaxvq_u16(row_max);
-        if u32::from(rmax) > threshold || u32::from(max_tail) > threshold {
+        if u32::from(rmax) > threshold {
             return (0, 0, 0, true);
         }
         maxv = vmaxq_u16(maxv, row_max);
     }
-    let sum = vaddvq_u32(sumv) + sum_tail;
-    let max = u32::from(vmaxvq_u16(maxv)).max(u32::from(max_tail));
+    let sum = vaddvq_u32(sumv);
+    let max = u32::from(vmaxvq_u16(maxv));
     (sum, (2 * size * (size - 1)) as u32, max, false)
 }
 

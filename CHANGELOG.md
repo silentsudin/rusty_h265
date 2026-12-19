@@ -389,6 +389,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   at 8T. All-intra is 2.93x (1T) and 3.32x (8T) faster than equal-PSNR x265;
   P-only 1T is 1.07x faster, B(2) 1T is 1.04x slower, and at 8T P-only/B are
   1.27x/2.16x slower.
+- **Round-51 NEON horizontal-tail scan for the split test (bit-exact):** the
+  `split_grad_8bit` NEON path now also handles the final 7 horizontal
+  differences of each row (the previous scalar tail) by loading the last 8
+  samples once, shifting lanes with `vextq_u16` and zeroing the don't-care
+  lane 7. This removes the scalar tail for every block size including 8x8 and
+  avoids over-reading the row. Streams are byte-identical; A/B QP26 1T gives
+  another consistent ~0.5-1% (P about 0.92 s, B about 1.10-1.11 s,
+  all-intra about 1.70-1.71 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
