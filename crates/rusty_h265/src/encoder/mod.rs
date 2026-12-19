@@ -712,6 +712,8 @@ impl Encoder {
             (self.config.refs.max(1), 1)
         };
         let jobs = plan_gop(frames.len(), self.config.b_frames as usize, refs_p, refs_b);
+        type EncodedAnchor = (Vec<u8>, [Plane; 3], picture::MotionField, usize);
+        type AnchorOverlap = (Vec<Result<Vec<Vec<u8>>>>, Option<Result<EncodedAnchor>>);
         let threads = self.config.threads.max(1) as usize;
         let parallel_b = threads > 1 && self.config.bitrate_kbps == 0;
         let mut dpb: Vec<picture::RefPic> = Vec::new();
@@ -733,7 +735,14 @@ impl Encoder {
                 let workers = threads.min(run.len()).max(1);
                 let chunk = run.len().div_ceil(workers);
                 let lives: Vec<Vec<usize>> = (pos..end).map(|i| live_displays(&jobs, i)).collect();
-                let results: Vec<Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
+                // Eight-thread streams have spare workers here: a run of
+                // B pictures is only two frames, while the next anchor only
+                // depends on already-decoded references. Encode that anchor
+                // on the calling thread while the B workers run, then emit
+                // it after the B run (the same decoding order as the
+                // sequential path, so the bitstream is unchanged).
+                let overlap = end < jobs.len() && jobs[end].kind != headers::SliceKind::B && threads > workers;
+                let (results, anchor_result): AnchorOverlap = std::thread::scope(|scope| {
                     // Spawn all B-picture workers before joining any (see
                     // encode_all_intra_chunk).
                     #[allow(clippy::needless_collect)]
@@ -774,19 +783,70 @@ impl Encoder {
                             })
                         })
                         .collect();
-                    handles
+                    let anchor_result = if overlap {
+                        let j = &jobs[end];
+                        let qp = match j.kind {
+                            headers::SliceKind::I => (self.headers.qp + I_QP_OFFSET).clamp(0, 51),
+                            headers::SliceKind::B => unreachable!("overlap waits for a non-B anchor"),
+                            headers::SliceKind::P => self.headers.qp,
+                        };
+                        let ah = EncoderHeaders { qp, ..self.headers.clone() };
+                        Some((|| -> Result<EncodedAnchor> {
+                            let src = build_planes(&ah, &frames[j.display])?;
+                            let mut recon = alloc_recon(&ah);
+                            let l0: Vec<&picture::RefPic> =
+                                j.l0.iter()
+                                    .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference")))
+                                    .collect::<Result<_>>()?;
+                            let l1: Vec<&picture::RefPic> =
+                                j.l1.iter()
+                                    .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L1 reference")))
+                                    .collect::<Result<_>>()?;
+                            let live_disp = live_displays(&jobs, end);
+                            let live: Vec<&picture::RefPic> = live_disp.iter().filter_map(|d| dpb.iter().find(|r| r.poc == *d as i32)).collect();
+                            let spec = picture::SliceSpec {
+                                kind: j.kind,
+                                poc: j.display as i32,
+                                l0: &l0,
+                                l1: &l1,
+                                live: &live,
+                                collocated_from_l0: true,
+                                collocated_ref_idx: 0,
+                                weights: None,
+                            };
+                            let mut field = picture::MotionField::default();
+                            let nal = picture::encode_picture_tracked(&ah, &src, &mut recon, spec, &mut field)?;
+                            Ok((nal, recon, field, j.display))
+                        })())
+                    } else {
+                        None
+                    };
+                    let results = handles
                         .into_iter()
                         .map(|h| h.join().unwrap_or_else(|_| Err(crate::Error::invalid("encoder worker panicked"))))
-                        .collect()
+                        .collect();
+                    (results, anchor_result)
                 });
                 for r in results {
                     for nal in r? {
                         Self::append_nal(out, &nal);
                     }
                 }
-                let after = live_displays(&jobs, end);
-                dpb.retain(|r| after.contains(&(r.poc as usize)));
-                pos = end;
+                if let Some(ares) = anchor_result {
+                    let (nal, recon, field, display) = ares?;
+                    Self::append_nal(out, &nal);
+                    let next_pos = end + 1;
+                    let after = live_displays(&jobs, next_pos);
+                    if after.contains(&display) {
+                        dpb.push(picture::RefPic::new(recon, display as i32, field));
+                    }
+                    dpb.retain(|r| after.contains(&(r.poc as usize)));
+                    pos = next_pos;
+                } else {
+                    let after = live_displays(&jobs, end);
+                    dpb.retain(|r| after.contains(&(r.poc as usize)));
+                    pos = end;
+                }
                 continue;
             }
             // Anchor or sequential B (rate control / single-threaded).

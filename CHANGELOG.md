@@ -206,6 +206,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   multiply/add in the per-sample SAO loops; 10/12-bit streams keep the i64
   path. All outputs are byte-identical; `target/bench/r11_pb1` confirms
   unchanged P/B BD-rates (-0.23% / +0.94% at 1T).
+- **Round-12 B 8T anchor overlap:** while the two B pictures of a run are
+  encoded on worker threads, the calling thread now encodes the next P anchor
+  (which depends only on already-decoded references) and emits it after the
+  B run, preserving decoding order and the exact bitstream. testsrc2 B(2) 8T
+  QP26 time drops from 1.196 s to 0.761 s (equal-PSNR x265 3.28x slower
+  instead of 5.16x), BD-rate unchanged at +0.96%; single-thread streams are
+  untouched.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
