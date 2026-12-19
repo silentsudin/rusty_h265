@@ -193,6 +193,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   fixed stack reference slices instead of two heap `Vec`s per trial.
   testsrc2 QP26 times are 2.472/1.428/1.640 s at 1T and
   0.316/1.152/1.213 s at 8T (AI/P/B); all outputs are bit-identical.
+- **Round-10 3x3-tile P-only 8T policy:** low-detail P-only 8T streams now
+  default to a 3x3 tile grid and three full inter trials per leaf (one more
+  than 2x2 tiled P). testsrc2 P-only 8T BD-rate is +0.88% (inside the 1%
+  budget; two trials measured +1.17%) and QP26 time drops from 1.15 s to
+  0.83 s, so equal-PSNR x265 is 1.90x faster than our encoder instead of
+  2.63x. The benchmark harness selects this grid automatically; all-intra
+  keeps 2x2 tiles and B keeps `tiles=1` parallel pictures.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

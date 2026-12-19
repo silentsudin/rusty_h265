@@ -520,7 +520,7 @@ high-detail and B streams):
 | all-intra, 1 thread | 870,330 | 49.83 dB | 2.47 s |
 | all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.32 s |
 | P-only, GOP 30, 1 thread | 625,111 | 50.03 dB | 1.43 s |
-| P-only, GOP 30, 8 threads (2x2 tiles) | 630,083 | 50.09 dB | 1.15 s |
+| P-only, GOP 30, 8 threads (3x3 tiles) | 635,983 | 50.14 dB | 0.83 s |
 | B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.64 s |
 | B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 595,974 | 49.23 dB | 1.21 s |
 
@@ -548,8 +548,9 @@ candidates, an earlier merge/skip exit (`1.0` SAD per pixel) and two SAO edge
 classes. Single-slice low-detail P streams (`tiles == 1`) spend their measured
 BD-rate headroom on speed: one full inter candidate, merge/skip exit `2.0`,
 and an intra-skip threshold of `1.0` level per pixel instead of the default
-`0.15`. Tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings, because
-tile boundaries already consume the compression margin. These policies are
+`0.15`. 2x2-tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings;
+3x3- and 4x4-tiled P use three full inter candidates (same `1.0` / `0.15`
+exits) to recover most of the tile-boundary RD loss. These policies are
 gated on the B-free stream, so B streams and P anchors in B streams keep the
 three-candidate/four-class policy and their rate-distortion result. Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille
 quantiser rounding offset and a `1.5x` intra lambda. On low-detail 8-bit 4:2:0
@@ -596,8 +597,12 @@ that accumulates per-band statistics in 32-bit integers (bounded by 1024
 samples per CTB) instead of 64-bit. Round 9 fuses the prediction-SSE
 accumulation into the residual-extraction loops of each inter RD trial (luma
 and both chroma components) and replaces the per-trial reference-list `Vec`s
-with stack slices, again bit-exact. See `target/bench/r9_ts1` and `r9_ts8`
-for the testsrc2 sweeps and `r7_rc` for the rate-control suite; `final_mandel_*`
+with stack slices, again bit-exact. Round 10 adopts a 3x3 tile grid for
+low-detail P-only 8T streams with three full inter trials per leaf (the extra
+trial recovers most of the tile-boundary RD loss): +0.88% BD-rate, inside the
+1% budget, and 0.83 s versus 1.15 s for 2x2 tiles. See `target/bench/r9_ts1`
+and `r10_ts8b` for the testsrc2 sweeps and `r7_rc` for the rate-control
+suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).
 
@@ -632,18 +637,19 @@ PSNR is ffmpeg's average over Y/U/V after decoding both arms; times are wall
 clock and vary by a few percent run to run on the M3 Max. The harness passes
 `--refs 4` to our encoder (the thorough high-detail profile uses all four;
 x265 medium uses three references). For 8T it selects compression-preserving
-tile grids: 2x2 tiles for low-detail AI/P, `tiles=1` for high-detail and all B
-streams (parallel B frames still use the worker pool). Full per-QP rows and
-raw JSON are under `target/bench/r9_ts1` and `r9_ts8` for testsrc2 and
+tile grids: 2x2 tiles for low-detail all-intra, 3x3 tiles for low-detail
+P-only, and `tiles=1` for high-detail and all B streams (parallel B frames
+still use the worker pool). Full per-QP rows and
+raw JSON are under `target/bench/r9_ts1` and `r10_ts8b` for testsrc2 and
 `target/bench/final_mandel_1t` / `final_mandel_8t` for mandelbrot (5-point QP
 sweeps 22..30; BD-rate integrates log rate piecewise-linearly over the
 overlapping PSNR range). Negative BD-rate is better.
 
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
-| testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2472 / 5142 | 316 / 792 |
-| testsrc2 | P-only GOP30 | **-0.23%** | +0.07% | 1428 / 952 | 1152 / 410 |
-| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1640 / 998 | 1213 / 223 |
+| testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2472 / 5142 | 299 / 785 |
+| testsrc2 | P-only GOP30 | **-0.23%** | +0.88% | 1428 / 952 | 829 / 407 |
+| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1640 / 998 | 1196 / 223 |
 | mandelbrot | all-intra | +0.86% | +0.86% | 3270 / 6444 | 510 / 982 |
 | mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3620 / 1096 | 3640 / 363 |
 | mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 4670 / 1124 | 2620 / 225 |
@@ -653,19 +659,20 @@ clip/mode/thread-count combination (and better on 7 of 12 entries). The 1T
 time improvement since the first encoder is now large (18.3/33.7/41.5 s to
 2.47/1.43/1.64 s on testsrc2). **All-intra now meets the 2x target at both
 thread counts**: 2.472 s vs x265's 5.065 s at equal PSNR (2.05x faster) at 1T,
-and 0.316 s vs 0.773 s (2.45x faster) at 8T; the mandelbrot all-intra path is
+and 0.299 s vs 0.778 s (2.60x faster) at 8T; the mandelbrot all-intra path is
 about 1.9-2.0x faster. The **overall "2x faster at 1T and 8T across all modes"
 target is still not met**: on testsrc2, P-only and B are 1.43x and 1.53x
 slower at 1T (equal-PSNR x265 times 1.001/1.075 s vs our 1.428/1.640 s); at 8T
-the compression-preserving tile grid leaves P-only 2.63x slower (1.152 vs
-0.438 s) and B 5.20x slower (1.213 vs 0.233 s; x265's 8T WPP is very strong
-here). On the high-detail mandelbrot clip the thorough policy keeps P/B
-3.3-11.6x slower than x265, since speed is deliberately traded for the
-+0.86%/-0.32%/-1.23% rate-distortion result. Faster 4x4-tile 8T
-configurations exist (`--tiles 4`); a 3x3-tile P-only 8T experiment measured
-+1.17% BD-rate (outside the 1% budget) and was not adopted. The remaining open
-work is encoder inter speed, tile-aware rate distortion, and the single-pass
-rate-control gap.
+the 3x3-tile P policy leaves P-only 1.90x slower (0.829 vs 0.438 s), and B
+(parallel B pictures, no tiles) is 5.16x slower (1.196 vs 0.232 s; x265's 8T
+WPP is very strong here). On the high-detail mandelbrot clip the thorough
+policy keeps P/B 3.3-11.6x slower than x265, since speed is deliberately
+traded for the +0.86%/-0.32%/-1.23% rate-distortion result. Faster 4x4-tile
+8T configurations exist (`--tiles 4`); a 3x3-tile P-only 8T grid with only
+two trials measured +1.17% BD-rate (outside budget) — adding a third trial
+brought it to +0.88%, which is why that grid is now the harness default for
+P-only 8T. The remaining open work is single-thread inter speed, B 8T
+parallelism, and the single-pass rate-control gap.
 
 
 ## Architecture

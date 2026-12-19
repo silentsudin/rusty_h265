@@ -2070,11 +2070,14 @@ impl Pic<'_> {
         let top = if self.high_detail {
             5
         } else if self.slice_kind == SliceKind::P && self.h.max_num_reorder_pics == 0 {
-            // One full trial on the single-slice low-detail P path; tiled P
-            // keeps two because its RD margin is already spent on tile
-            // boundaries.
+            // One full trial on the single-slice low-detail P path; 2x2
+            // tiled P keeps two because its RD margin is spent on tile
+            // boundaries. A 3x3/4x4 grid gets a third trial to recover the
+            // tile-boundary RD loss while still cutting per-tile work.
             if self.h.tiles == 1 {
                 1
+            } else if self.h.tiles >= 3 {
+                INTER_TOP
             } else {
                 2
             }
