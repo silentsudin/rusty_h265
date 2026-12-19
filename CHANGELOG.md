@@ -283,6 +283,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   and `emit_inter`, now use contiguous row slices instead of per-pixel
   stride/bounds arithmetic. Streams are byte-identical; A/B QP26 1T takes
   P-only 1.10 -> 1.05 s, B(2) 1.33 -> 1.27 s and all-intra 2.02 -> 1.83 s.
+- **Round-33 quantized-bounds tracking and intra NxN row slices (bit-exact):**
+  `forward_quant` now returns the last non-zero row/column as it quantises,
+  removing the separate N x N scan in `quant_recon`. The 4x4 luma residual
+  loops in `choose_intra_nxn` and the top-reference copies in `gather_refs`
+  use row slices. Streams are byte-identical; A/B QP26 1T is B(2)
+  1.28 -> 1.26 s and all-intra 1.82 -> 1.80 s (P-only unchanged at 1.05 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

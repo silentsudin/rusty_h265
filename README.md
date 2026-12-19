@@ -630,7 +630,9 @@ lets the 8-bit split probe stop a row early once its edge threshold is
 exceeded, all bit-exact (1T P/B/AI about 1.10 / 1.32 / 2.02 s). Round 32
 turns the luma mode-search SAD/residual loops and the luma reconstruction
 commit into row-slice copies, again bit-exact: 1T P/B/AI fall to about
-1.05 / 1.27 / 1.83 s. See
+1.05 / 1.27 / 1.83 s. Round 33 tracks the quantized non-zero bounds inside
+`forward_quant` and slices the intra NxN residual and reference-gather copies,
+bit-exact (about 1.05 / 1.26 / 1.80 s). See
 `target/bench/r19_ts1` and `r19_ts8` for the round-19 testsrc2 sweeps
 (P-only 1T updated by `r22_p1edge` after the round-22 one-edge-class SAO
 change), `r7_rc` for the rate-control suite; `final_mandel_*`

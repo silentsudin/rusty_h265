@@ -605,14 +605,12 @@ impl Pic<'_> {
             }
         }
         if a_top {
-            for k in 0..n {
-                refs.top[k] = plane.data[(yb - 1) * plane.stride + xb + k];
-            }
+            let tr = (yb - 1) * plane.stride + xb;
+            refs.top[..n].copy_from_slice(&plane.data[tr..tr + n]);
         }
         if tr_count > 0 {
-            for k in 0..tr_count {
-                refs.top[n + k] = plane.data[(yb - 1) * plane.stride + xb + n + k];
-            }
+            let tr = (yb - 1) * plane.stride + xb + n;
+            refs.top[n..n + tr_count].copy_from_slice(&plane.data[tr..tr + tr_count]);
         }
         if a_corner {
             refs.corner = plane.data[(yb - 1) * plane.stride + xb - 1];
@@ -693,7 +691,9 @@ impl Pic<'_> {
     /// This is exact integer arithmetic (i64 accumulators) and produces the
     /// same coefficients as the dense `T r T^T` product, with ~3x fewer
     /// multiplies.
-    fn forward_quant(res: &[i32], n: usize, q_dequant: i32, kind: TransformKind, tmp: &mut [i32], levels: &mut [i32]) {
+    fn forward_quant(res: &[i32], n: usize, q_dequant: i32, kind: TransformKind, tmp: &mut [i32], levels: &mut [i32]) -> (usize, usize) {
+        let mut nz_w = 0usize;
+        let mut nz_h = 0usize;
         if kind == TransformKind::Dst {
             debug_assert_eq!(n, 4, "only the 4x4 intra luma transform uses DST");
             let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
@@ -723,10 +723,15 @@ impl Pic<'_> {
                     }
                     let denom = scale.wrapping_mul(norms[k]).wrapping_mul(norms[l]);
                     let c = round_div(i64::from(sum).wrapping_shl(20), denom);
-                    levels[k * 4 + l] = c.clamp(-32768, 32767) as i32;
+                    let q = c.clamp(-32768, 32767) as i32;
+                    levels[k * 4 + l] = q;
+                    if q != 0 {
+                        nz_w = nz_w.max(l + 1);
+                        nz_h = nz_h.max(k + 1);
+                    }
                 }
             }
-            return;
+            return (nz_w, nz_h);
         }
         let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
         let log2n = n.trailing_zeros();
@@ -786,9 +791,15 @@ impl Pic<'_> {
                 } else {
                     -((num.wrapping_neg().wrapping_add(bias)) / denom)
                 };
-                levels[k * n + l] = c.clamp(-32768, 32767) as i32;
+                let q = c.clamp(-32768, 32767) as i32;
+                levels[k * n + l] = q;
+                if q != 0 {
+                    nz_w = nz_w.max(l + 1);
+                    nz_h = nz_h.max(k + 1);
+                }
             }
         }
+        (nz_w, nz_h)
     }
 
     /// Quantise a residual block and reconstruct it against `src`, writing
@@ -844,21 +855,11 @@ impl Pic<'_> {
             return 0;
         }
         let mut tmp = [0i32; NN];
-        Self::forward_quant(residual, N, q_dequant, kind, &mut tmp, &mut levels_out[..NN]);
+        let (nz_w, nz_h) = Self::forward_quant(residual, N, q_dequant, kind, &mut tmp, &mut levels_out[..NN]);
         let max = (1i32 << bit_depth) - 1;
         // Last non-zero row/column: the decoder's dequant and inverse
-        // transform are sparse over that rectangle (§8.6.3/§8.6.4). Inter
-        // residuals and high-QP blocks are frequently all-zero or DC-only.
-        let mut nz_w = 0usize;
-        let mut nz_h = 0usize;
-        for y in 0..N {
-            for x in 0..N {
-                if levels_out[y * N + x] != 0 {
-                    nz_w = nz_w.max(x + 1);
-                    nz_h = nz_h.max(y + 1);
-                }
-            }
-        }
+        // transform are sparse over that rectangle (§8.6.3/§8.6.4); the
+        // quantiser already tracked the bounds while writing levels.
         let mut sse = 0u64;
         let _ = (src_plane, px, py);
         if nz_w == 0 {
@@ -1226,8 +1227,12 @@ impl Pic<'_> {
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
                 let sp = &self.src[0];
                 for yy in 0..4 {
+                    let sr = (yp + yy) * sp.stride + xp;
+                    let srow = &sp.data[sr..sr + 4];
+                    let prow = &pred[yy * 4..(yy + 1) * 4];
+                    let rrow = &mut res4[yy * 4..(yy + 1) * 4];
                     for xx in 0..4 {
-                        res4[yy * 4 + xx] = i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx]);
+                        rrow[xx] = i32::from(srow[xx]) - i32::from(prow[xx]);
                     }
                 }
                 ranked[ranked_len] = (satd4(&res4), mode);
@@ -1244,8 +1249,12 @@ impl Pic<'_> {
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
                 let sp = &self.src[0];
                 for yy in 0..4 {
+                    let sr = (yp + yy) * sp.stride + xp;
+                    let srow = &sp.data[sr..sr + 4];
+                    let prow = &pred[yy * 4..(yy + 1) * 4];
+                    let rrow = &mut residual[yy * 4..(yy + 1) * 4];
                     for xx in 0..4 {
-                        residual[yy * 4 + xx] = i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx]);
+                        rrow[xx] = i32::from(srow[xx]) - i32::from(prow[xx]);
                     }
                 }
                 let sse = Self::quant_recon(&residual, &pred, 4, self.qp_dequant_y, self.bd_y, 0, xp, yp, TransformKind::Dst, levels_scratch, recon_scratch);
