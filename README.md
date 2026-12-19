@@ -645,8 +645,8 @@ gain).
 See
 `target/bench/r40_ts1` and `r40_ts8` for the round-40 testsrc2 sweeps
 (after the round-20–39 speed work; P-only 1T updated by the round-41
-`r41_pskip22` sweep, 8T P/AI timing updated by the round-42 A/B), `r7_rc`
-for the rate-control suite;
+`r41_pskip22` sweep, 8T P/AI timing updated by the round-42/43 tile-parallel
+SAO A/B), `r7_rc` for the rate-control suite;
 `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).

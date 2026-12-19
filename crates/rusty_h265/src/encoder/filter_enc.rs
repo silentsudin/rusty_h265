@@ -777,31 +777,40 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                 let chunk = tiles.len().div_ceil(nthreads);
                 let compute_ref = &compute;
                 let results: Vec<Vec<SaoTileResult>> = std::thread::scope(|scope| {
-                    let handles = tiles.chunks(chunk).map(|chunk| {
-                        scope.spawn(move || {
-                            let mut res = Vec::with_capacity(chunk.len());
-                            for &(tx0, ty0, tx1, ty1) in chunk {
-                                let tw = tx1 - tx0;
-                                let th = ty1 - ty0;
-                                let mut local = vec![[SaoParams::default(); 3]; tw * th];
-                                for ly in 0..th {
-                                    for lx in 0..tw {
-                                        let rx = tx0 + lx;
-                                        let ry = ty0 + ly;
-                                        let rs = ry * ctb_w + rx;
-                                        let l_ok = lx > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
-                                        let u_ok = ly > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
-                                        let left = if l_ok { Some(local[ly * tw + lx - 1]) } else { None };
-                                        let up = if u_ok { Some(local[(ly - 1) * tw + lx]) } else { None };
-                                        local[ly * tw + lx] = compute_ref(rx, ry, left, up);
+                    // Collect every handle before joining: with a lazy
+                    // `handles.map(join)` iterator each worker would only be
+                    // spawned after the previous one finished, serialising
+                    // the tile selection. Clippy's `needless_collect` does
+                    // not see the scoped-thread spawn side effect.
+                    #[allow(clippy::needless_collect)]
+                    let handles: Vec<_> = tiles
+                        .chunks(chunk)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut res = Vec::with_capacity(chunk.len());
+                                for &(tx0, ty0, tx1, ty1) in chunk {
+                                    let tw = tx1 - tx0;
+                                    let th = ty1 - ty0;
+                                    let mut local = vec![[SaoParams::default(); 3]; tw * th];
+                                    for ly in 0..th {
+                                        for lx in 0..tw {
+                                            let rx = tx0 + lx;
+                                            let ry = ty0 + ly;
+                                            let rs = ry * ctb_w + rx;
+                                            let l_ok = lx > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
+                                            let u_ok = ly > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
+                                            let left = if l_ok { Some(local[ly * tw + lx - 1]) } else { None };
+                                            let up = if u_ok { Some(local[(ly - 1) * tw + lx]) } else { None };
+                                            local[ly * tw + lx] = compute_ref(rx, ry, left, up);
+                                        }
                                     }
+                                    res.push((tx0, ty0, tw, th, local));
                                 }
-                                res.push((tx0, ty0, tw, th, local));
-                            }
-                            res
+                                res
+                            })
                         })
-                    });
-                    handles.map(|h| h.join().expect("SAO tile worker panicked")).collect()
+                        .collect();
+                    handles.into_iter().map(|h| h.join().expect("SAO tile worker panicked")).collect()
                 });
                 for chunk in results {
                     for (tx0, ty0, tw, th, local) in chunk {

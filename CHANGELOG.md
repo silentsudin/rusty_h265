@@ -346,6 +346,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   (P8 `c74d49e3…`, AI8 `6505f8bd…`); A/B QP26 8T moves P-only 0.67 -> 0.55 s
   (~18% faster) and all-intra 0.24 -> 0.22-0.23 s, while 1T and B streams
   are unchanged (B runs tile-free so this path is not used).
+- **Round-43 fix: keep scoped SAO workers concurrent (bit-exact):** the
+  round-42 clippy cleanup turned the collected spawn handles into a lazy
+  iterator, so `handles.map(join)` spawned one worker, joined it, then spawned
+  the next — silently serialising the per-tile SAO selection and giving back
+  the P8 gain (0.67 s again). The handles are again collected before any join
+  (with a documented `#[allow(clippy::needless_collect)]`), restoring
+  P-only 8T to about 0.55 s and all-intra 8T to about 0.22 s with identical
+  streams.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
