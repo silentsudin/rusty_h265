@@ -312,6 +312,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   zeros unchanged. Streams are byte-identical; A/B QP26 1T moves P-only
   1.01 -> 0.98-0.99 s, B(2) 1.22 -> 1.18-1.19 s and all-intra
   1.80 -> 1.77 s.
+- **Round-38 const-specialized forward quantiser (bit-exact):**
+  `forward_quant` is now generic over the transform size `N`, so its DCT
+  loops, norm indices, shift counts and quantisation bounds are compile-time
+  constants for each of 4/8/16/32 instead of runtime parameters. Streams are
+  byte-identical; A/B QP26 1T moves P-only 0.98 -> 0.95-0.96 s, B(2)
+  1.18 -> 1.15-1.17 s and all-intra 1.77 -> 1.74-1.75 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

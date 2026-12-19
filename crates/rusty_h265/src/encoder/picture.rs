@@ -695,11 +695,11 @@ impl Pic<'_> {
     /// This is exact integer arithmetic (i64 accumulators) and produces the
     /// same coefficients as the dense `T r T^T` product, with ~3x fewer
     /// multiplies.
-    fn forward_quant(res: &[i32], n: usize, q_dequant: i32, kind: TransformKind, tmp: &mut [i32], levels: &mut [i32]) -> (usize, usize) {
+    fn forward_quant<const N: usize>(res: &[i32], q_dequant: i32, kind: TransformKind, tmp: &mut [i32], levels: &mut [i32]) -> (usize, usize) {
         let mut nz_w = 0usize;
         let mut nz_h = 0usize;
         if kind == TransformKind::Dst {
-            debug_assert_eq!(n, 4, "only the 4x4 intra luma transform uses DST");
+            debug_assert_eq!(N, 4, "only the 4x4 intra luma transform uses DST");
             let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
             let mut norms = [0i64; 4];
             for k in 0..4 {
@@ -738,7 +738,7 @@ impl Pic<'_> {
             return (nz_w, nz_h);
         }
         let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
-        let log2n = n.trailing_zeros();
+        let log2n = N.trailing_zeros();
         // `DCT32` row norms over this transform's `n` columns: row 0 is
         // 4096*n, the AC rows are close to 4096*n/2 but not exactly equal
         // (the table is a sampled 32-point matrix), and using the exact norm
@@ -772,21 +772,21 @@ impl Pic<'_> {
         // reads contiguous input.
         let mut col = [0i32; 32];
         let mut out = [0i32; 32];
-        for x in 0..n {
-            for y in 0..n {
-                col[y] = res[y * n + x];
+        for x in 0..N {
+            for y in 0..N {
+                col[y] = res[y * N + x];
             }
-            forward_dct_1d(&col[..n], &mut out[..n], n);
-            for k in 0..n {
-                tmp[k * n + x] = out[k];
+            forward_dct_1d(&col[..N], &mut out[..N], N);
+            for k in 0..N {
+                tmp[k * N + x] = out[k];
             }
         }
         // Stage 2: F[k][l] = sum_x tmp[k][x] * T[l][x] (rows of tmp), then
         // quantise each coefficient.
         let qoff = QUANT_OFFSET_PERMILLE;
-        for k in 0..n {
-            forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n);
-            for l in 0..n {
+        for k in 0..N {
+            forward_dct_1d(&tmp[k * N..k * N + N], &mut out[..N], N);
+            for l in 0..N {
                 let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                 let num = i64::from(out[l]).wrapping_shl(num_shift);
                 let bias = denom.wrapping_mul(qoff) / 1000;
@@ -796,7 +796,7 @@ impl Pic<'_> {
                     -((num.wrapping_neg().wrapping_add(bias)) / denom)
                 };
                 let q = c.clamp(-32768, 32767) as i32;
-                levels[k * n + l] = q;
+                levels[k * N + l] = q;
                 if q != 0 {
                     nz_w = nz_w.max(l + 1);
                     nz_h = nz_h.max(k + 1);
@@ -859,7 +859,7 @@ impl Pic<'_> {
             return 0;
         }
         let mut tmp = [0i32; NN];
-        let (nz_w, nz_h) = Self::forward_quant(residual, N, q_dequant, kind, &mut tmp, &mut levels_out[..NN]);
+        let (nz_w, nz_h) = Self::forward_quant::<N>(residual, q_dequant, kind, &mut tmp, &mut levels_out[..NN]);
         let max = (1i32 << bit_depth) - 1;
         // Last non-zero row/column: the decoder's dequant and inverse
         // transform are sparse over that rectangle (§8.6.3/§8.6.4); the
