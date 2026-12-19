@@ -231,17 +231,43 @@ fn best_band(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usiz
     let mut count = [0u32; 32];
     let mut sum = [0i64; 32];
     let mut sumsq = [0i64; 32];
-    for y in y0..y1 {
-        let srow = y * src.stride;
-        let rrow = y * rec.stride;
-        for x in x0..x1 {
-            let r = i32::from(rec.data[rrow + x]);
-            let s = i32::from(src.data[srow + x]);
-            let b = (r >> shift) as usize;
-            let d = i64::from(s - r);
-            count[b] += 1;
-            sum[b] += d;
-            sumsq[b] += d * d;
+    if bit_depth <= 8 {
+        // 8-bit: |d| <= 255 and at most 1024 samples per CTB, so each band's
+        // sum fits i32 and sumsq fits i32 (66M). The 32-bit accumulation is
+        // exactly equal to the i64 form but avoids 64-bit multiply/add in the
+        // per-sample statistics pass.
+        let mut sum32 = [0i32; 32];
+        let mut sumsq32 = [0i32; 32];
+        for y in y0..y1 {
+            let srow = y * src.stride;
+            let rrow = y * rec.stride;
+            for x in x0..x1 {
+                let r = i32::from(rec.data[rrow + x]);
+                let s = i32::from(src.data[srow + x]);
+                let b = (r >> shift) as usize;
+                let d = s - r;
+                count[b] += 1;
+                sum32[b] += d;
+                sumsq32[b] += d * d;
+            }
+        }
+        for b in 0..32 {
+            sum[b] = i64::from(sum32[b]);
+            sumsq[b] = i64::from(sumsq32[b]);
+        }
+    } else {
+        for y in y0..y1 {
+            let srow = y * src.stride;
+            let rrow = y * rec.stride;
+            for x in x0..x1 {
+                let r = i32::from(rec.data[rrow + x]);
+                let s = i32::from(src.data[srow + x]);
+                let b = (r >> shift) as usize;
+                let d = i64::from(s - r);
+                count[b] += 1;
+                sum[b] += d;
+                sumsq[b] += d * d;
+            }
         }
     }
     let mut off = [0i32; 32];

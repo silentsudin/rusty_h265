@@ -591,7 +591,9 @@ inter candidate ranking (fixed stack arrays for merge/ranked/approx/best
 lists), adds an allocation-free luma-only SAD for bi-predicted merge
 candidates (no chroma prediction or `McBlock` vectors), and adds a NEON
 `avg_block` kernel for full-pel bi-prediction; all round-7 streams are
-bit-exact to round 6. See `target/bench/r7_ts1` and `r7_ts8` for the
+bit-exact to round 6. Round 8 adds a bit-exact 8-bit SAO best-band fast path
+that accumulates per-band statistics in 32-bit integers (bounded by 1024
+samples per CTB) instead of 64-bit. See `target/bench/r7_ts1` and `r7_ts8` for the
 testsrc2 sweeps and `r7_rc` for the rate-control suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).

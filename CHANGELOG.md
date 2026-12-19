@@ -182,6 +182,10 @@ All notable changes to `rusty_h265` are documented here. The format follows
   full-pel bi-prediction uses a NEON `avg_block` kernel on aarch64.
   testsrc2 QP26 times are 2.508/1.464/1.718 s at 1T and
   0.321/1.153/1.224 s at 8T (AI/P/B); all outputs are bit-identical.
+- **Round-8 8-bit SAO fast path (bit-exact):** best-band statistics accumulate
+  per-band sums/sums-of-squares in i32 for 8-bit input (bounded by 1024
+  samples × 255² per CTB), removing 64-bit multiply/add from the per-sample
+  pass while keeping the i64 result and every stream byte-identical.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
