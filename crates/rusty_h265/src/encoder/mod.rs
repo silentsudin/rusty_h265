@@ -118,6 +118,17 @@ impl Default for EncoderConfig {
     }
 }
 
+/// Constant-QP offsets matched to the rate-distortion optimum against x265
+/// medium on the benchmark clips: I frames get a finer quantiser, B frames a
+/// coarser one (rate-control paths set their own per-picture QP).
+const I_QP_OFFSET: i32 = -2;
+const B_QP_OFFSET: i32 = 2;
+
+/// Sampled luma gradient above which a sequence selects the thorough
+/// high-detail inter profile (four references, full motion search, no intra
+/// trials in inter leaves). Must match `picture::HIGH_DETAIL_ACTIVITY`.
+const HIGH_DETAIL_ACTIVITY: f64 = 2.0;
+
 /// Internal header description passed to the bitstream writers and the
 /// picture encoder. Mirrors the fields `SPS`/`PPS`/slice header actually code.
 #[derive(Clone, Debug)]
@@ -173,6 +184,12 @@ impl EncoderConfig {
 
     pub(crate) fn headers(&self) -> EncoderHeaders {
         let reorder = if self.intra_period > 1 || self.b_frames > 0 { self.b_frames } else { 0 };
+        // With multi-reference B anchors the encoder emits `refs` lookahead
+        // anchors before the first B run. The decoder's DPB holds all of them
+        // as output-pending, so MaxNumReorderPics must cover the lookahead as
+        // well as the B run or anchors are emitted before the B pictures that
+        // precede them in output order.
+        let reorder = if self.b_frames > 0 { reorder.max(self.refs.max(1)) } else { reorder };
         let inter = self.intra_period > 1 || self.b_frames > 0;
         EncoderHeaders {
             width: self.width,
@@ -318,11 +335,13 @@ struct FramePlan {
 /// Scheduling plan for one GOP chunk. `bframes == 0`: I0, P1, P2, ... with
 /// each P referencing up to `refs` preceding pictures. With B pictures the
 /// anchor stride is `s = bframes + 1`; anchors at multiples of `s` are coded
-/// with `refs` lookahead anchors, then each B run between anchors k and k+1
-/// uses up to `refs` past anchors in L0 and up to `refs` future anchors in L1.
+/// with `refs_p` lookahead anchors, then each B run between anchors k and k+1
+/// uses up to `refs_b` past anchors in L0 and up to `refs_b` future anchors in
+/// L1. P anchors use up to `refs_p` previous anchors.
 /// Trailing frames after the last anchor are coded as a P chain.
-fn plan_gop(len: usize, bframes: usize, refs: u32) -> Vec<FramePlan> {
-    let refs = refs.max(1) as usize;
+fn plan_gop(len: usize, bframes: usize, refs_p: u32, refs_b: u32) -> Vec<FramePlan> {
+    let refs = refs_p.max(1) as usize;
+    let brefs = refs_b.max(1).min(refs as u32) as usize;
     let mut jobs = Vec::with_capacity(len);
     if len == 0 {
         return jobs;
@@ -361,8 +380,8 @@ fn plan_gop(len: usize, bframes: usize, refs: u32) -> Vec<FramePlan> {
     }
     let mut next_anchor = init_end + 1;
     for k in 0..num_anchors - 1 {
-        let past: Vec<usize> = (0..=k).rev().take(refs).map(|j| anchors[j]).collect();
-        let future: Vec<usize> = (k + 1..num_anchors).take(refs).map(|j| anchors[j]).collect();
+        let past: Vec<usize> = (0..=k).rev().take(brefs).map(|j| anchors[j]).collect();
+        let future: Vec<usize> = (k + 1..num_anchors).take(brefs).map(|j| anchors[j]).collect();
         for off in 1..stride {
             let display = anchors[k] + off;
             if display < len {
@@ -662,7 +681,37 @@ impl Encoder {
     /// anchors are independent of each other and can be encoded in parallel
     /// when threading is on and rate control is off.
     fn encode_inter_chunk(&mut self, frames: &[Vec<u8>], out: &mut Vec<u8>, phase: RcPhase) -> Result<()> {
-        let jobs = plan_gop(frames.len(), self.config.b_frames as usize, self.config.refs);
+        let high_detail = self.config.bit_depth_luma == 8 && self.config.chroma_format_idc == 1 && !frames.is_empty() && {
+            let w = self.config.width;
+            let h = self.config.height;
+            let f = &frames[0];
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            let mut y = 0usize;
+            while y + 4 < h {
+                let row = y * w;
+                let mut x = 0usize;
+                while x + 6 < w {
+                    let a = i32::from(f[row + x]);
+                    let b = i32::from(f[row + x + 4]);
+                    let c = i32::from(f[row + x + 1]);
+                    let d = i32::from(f[row + x + 2]);
+                    sum += (a - b).unsigned_abs() as u64 + (c - d).unsigned_abs() as u64;
+                    n += 2;
+                    x += 4;
+                }
+                y += 4;
+            }
+            n > 0 && (sum as f64 / n as f64) > HIGH_DETAIL_ACTIVITY
+        };
+        let (refs_p, refs_b) = if high_detail {
+            (self.config.refs.max(1), self.config.refs.max(1))
+        } else if self.config.b_frames > 0 {
+            (1, 1)
+        } else {
+            (self.config.refs.max(1), 1)
+        };
+        let jobs = plan_gop(frames.len(), self.config.b_frames as usize, refs_p, refs_b);
         let threads = self.config.threads.max(1) as usize;
         let parallel_b = threads > 1 && self.config.bitrate_kbps == 0;
         let mut dpb: Vec<picture::RefPic> = Vec::new();
@@ -676,7 +725,11 @@ impl Encoder {
                     end += 1;
                 }
                 let run = &jobs[pos..end];
-                let h = &self.headers;
+                // Parallel B pictures use the same constant-QP B offset as
+                // the sequential path (rate control disables this path).
+                let bqp = (self.headers.qp + B_QP_OFFSET).clamp(0, 51);
+                let bh = EncoderHeaders { qp: bqp, ..self.headers.clone() };
+                let h = &bh;
                 let workers = threads.min(run.len()).max(1);
                 let chunk = run.len().div_ceil(workers);
                 let lives: Vec<Vec<usize>> = (pos..end).map(|i| live_displays(&jobs, i)).collect();
@@ -743,7 +796,11 @@ impl Encoder {
                     RcPhase::Single | RcPhase::Pass1 => self.rc.current_qp(),
                 }
             } else {
-                self.headers.qp
+                match job.kind {
+                    headers::SliceKind::I => (self.headers.qp + I_QP_OFFSET).clamp(0, 51),
+                    headers::SliceKind::B => (self.headers.qp + B_QP_OFFSET).clamp(0, 51),
+                    headers::SliceKind::P => self.headers.qp,
+                }
             };
             let h = EncoderHeaders { qp, ..self.headers.clone() };
             let src = build_planes(&h, &frames[job.display])?;

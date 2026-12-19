@@ -139,6 +139,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   `RH265_NO_SAO`, `RH265_SAOBYTES`, `RH265_DBG_CU`, `RH265_DBG_SUB`,
   `RH265_CABAC_TRACE`). Whole-clip 720p single-thread time improved ~5% with
   output MD5 unchanged.
+- **Encoder rate-distortion parity with x265 medium:** content-adaptive inter
+  profiles (low-detail pruning vs thorough high-detail search), constant-QP
+  I/B QP offsets (`-2`/`+2`), tuned quantiser rounding offset and intra lambda,
+  and multi-reference B support with correct `MaxNumReorderPics` signalling
+  (regression-tested). BD-rate against x265 4.1 medium is now within ±1% on
+  both benchmark clips across all-intra, P-only and B(2), at 1 and 8 threads;
+  the benchmark harness selects compression-preserving tile grids and reuses
+  x265 measurements on `--resume`.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

@@ -276,7 +276,13 @@ On the encoding side (see [Encoding](#encoding)):
   with TMVP), AMVP, skip mode, quarter-luma sub-pel motion compensation with
   the decoder's exact interpolation filters, up to four references per list,
   explicit weighted prediction, uni- and bi-predictive B candidates, and a
-  mode decision comparing intra against merge/AMVP candidates.
+  mode decision comparing intra against merge/AMVP candidates. A content
+  probe (sampled luma gradient) selects an aggressive-pruning low-detail
+  profile or a thorough high-detail profile (five full RD candidates, full
+  motion search, no intra trials in inter leaves, four references). Constant
+  QP also uses an I-frame `-2` / B-frame `+2` QP offset, a 400-permille
+  quantiser rounding offset, and a steeper intra lambda (`1.5x`). B reference
+  lists are capped to one reference on low-detail 8-bit 4:2:0 streams.
 - **Loop filters:** in-loop deblocking and sample-adaptive offset (SAO), using
   the decoder's exact kernels and boundary-strength state; SAO is selected per
   CTU against the source in a deterministic two-pass picture encode.
@@ -409,11 +415,17 @@ CABAC-coded residuals. Intra pictures try all 35 luma / 5 chroma intra modes
 (SATD-ranked, RD-tried; 4x4 `NxN` trials per PU); P/B slices add merge and AMVP candidates,
 quarter-luma sub-pel motion compensation, up to four references per list,
 explicit weighted prediction, temporal MVP, uni- and bi-predictive B CUs, and
-skip mode. In-loop deblocking and sample-adaptive offset (SAO) are applied to
-the reconstructed picture; SAO parameters are selected per CTU against the
-source in a first encoding pass and signalled in a second; the first pass's
-leaf decisions and reconstruction are cached and replayed for the SAO pass, and
-SAO parameters are RD-selected with left/up merge reuse. Rate control offers
+skip mode. Motion search prunes AMVP work when merge is already good and skips
+intra trials on low-residual inter leaves; a sampled luma-gradient probe
+switches high-detail frames to the thorough profile (full search, all inter
+candidates, four references, no intra trials in inter leaves). Constant-QP
+inter encoding uses I-frame QP `-2` and B-frame QP `+2`, a 400-permille
+quantiser rounding offset and a `1.5x` intra lambda, all tuned against x265
+medium on the benchmark clips. In-loop deblocking and sample-adaptive offset
+(SAO) are applied to the reconstructed picture; SAO parameters are selected
+per CTU against the source in a first encoding pass and signalled in a second;
+the first pass's leaf decisions and reconstruction are cached and replayed for
+the SAO pass, and SAO parameters are RD-selected with left/up merge reuse. Rate control offers
 constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a picture
 into an N x N grid of independently CABAC-coded slices encoded in parallel;
 frame-level threading additionally parallelises independent all-intra frames
@@ -483,7 +495,11 @@ enc.finish(&mut out)?;
 true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
 1..=4, uniform N x N grid), `two_pass` (default false) and `cbr` (default
 false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
-the raw byte size of one input frame.
+the raw byte size of one input frame. On low-detail 8-bit 4:2:0 B streams the
+encoder internally caps the B reference lists (and their anchors) to one
+reference even when `refs` is larger; the benchmark harness passes `--refs 4`
+to match the high-detail profile's capability against x265 medium's three
+references.
 
 The encoder reconstructs each picture through the decoder's own prediction,
 dequantisation, inverse-transform and in-loop-filter code. The encoder's
@@ -494,67 +510,111 @@ reference pictures cannot drift. Its output is deterministic, and streams
 have been validated with both this crate's decoder and ffmpeg for 4:2:0,
 4:2:2, tiled, B-frame and high-bit-depth streams.
 
-On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build, all
-new features on by default; 8-thread runs use 4x4 tiles):
+On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build; 1T
+sequential, 8T uses the harness's compression-preserving tile grids: 2x2
+tiles for low-detail all-intra/P, tile-free frame/B parallelism on
+high-detail and B streams):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 883,614 | 50.18 dB | 5.23 s |
-| all-intra, 4x4 tiles, 8 threads | 911,966 | 50.17 dB | 0.57 s |
-| P-only, GOP 30, 1 thread | 636,706 | 50.33 dB | 2.44 s |
-| P-only, GOP 30, 4x4 tiles, 8 threads | 659,293 | 50.25 dB | 1.19 s |
-| B, GOP 30, 2 B pictures, 1 thread | 648,585 | 50.28 dB | 2.61 s |
-| B, GOP 30, 2 B pictures, 4x4 tiles, 8 threads | 689,287 | 50.12 dB | 0.96 s |
+| all-intra, 1 thread | 868,817 | 49.84 dB | 5.45 s |
+| all-intra, 8 threads (2x2 tiles) | 874,167 | 49.84 dB | 0.63 s |
+| P-only, GOP 30, 1 thread | 616,211 | 50.36 dB | 2.86 s |
+| P-only, GOP 30, 8 threads (2x2 tiles) | 629,363 | 50.13 dB | 1.80 s |
+| B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 2.81 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 595,974 | 49.23 dB | 2.06 s |
+
+The same configurations on the high-detail `mandelbrot` clip at QP 26:
+
+| configuration | bytes | PSNR avg | encode time |
+|---|---|---|---|
+| all-intra, 1 thread | 1,257,737 | 47.02 dB | 5.95 s |
+| all-intra, 8 threads (tiles=1, frame-parallel) | 1,257,737 | 47.02 dB | 0.91 s |
+| P-only, GOP 30, 1 thread | 716,696 | 46.99 dB | 5.79 s |
+| P-only, GOP 30, 8 threads (tiles=1) | 716,696 | 46.99 dB | 5.80 s |
+| B, GOP 30, 2 B pictures, 1 thread | 636,379 | 46.37 dB | 7.47 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 636,379 | 46.37 dB | 4.12 s |
 
 All threaded outputs are byte-identical to the single-threaded streams for the
-same tile grid. The SAO pass replays cached leaf decisions and reconstruction
-instead of re-running mode search, which cut its cost from roughly half the
-encode to a few percent; disable loop filters with `--no-loop-filter --no-sao`
-for the filter-free path. The encoder's
-rate control includes feedback ABR, two-pass ABR and a model-based CBR/VBV
-leaky-bucket controller; two-pass buffers the sequence for its analysis pass.
-Encoder-side tiles are uniform N x N (N = 1..=4) grids of independent slice
-segments, so compression is slightly lower than the single-slice picture.
-Tiles work on arbitrary coded sizes (including partial edge CTBs) and are
-threaded within a picture; B pictures also run in parallel when rate control
-is off. The mode search remains heuristic (not full RDO): no transform skip,
-PCM or encoder-side long-term references, P-only chains are sequential, and
-B pictures are encoded in parallel only in constant-QP mode. It is a capable
-dependency-free encoder, not an x265 replacement.
+same tile grid. A sampled-luma-gradient probe selects the inter profile:
+low-detail frames use merge-skip AMVP pruning, intra-skip on low-residual
+leaves and fewer full RD candidates; high-detail frames use full motion search,
+five full RD candidates, four references and skip intra trials in inter leaves.
+Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille quantiser
+rounding offset and a `1.5x` intra lambda. On low-detail 8-bit 4:2:0 B streams
+the B reference lists and their anchors are capped to one reference. The SAO
+pass replays cached leaf decisions and reconstruction instead of re-running
+mode search, which cut its cost from roughly half the encode to a few percent;
+disable loop filters with `--no-loop-filter --no-sao` for the filter-free path.
+The encoder's rate control includes feedback ABR, two-pass ABR and a
+model-based CBR/VBV leaky-bucket controller; two-pass buffers the sequence for
+its analysis pass. Encoder-side tiles are uniform N x N (N = 1..=4) grids of
+independent slice segments, so compression is slightly lower than the
+single-slice picture. Tiles work on arbitrary coded sizes (including partial
+edge CTBs) and are threaded within a picture; B pictures also run in parallel
+when rate control is off. The mode search remains heuristic (not full RDO): no
+transform skip, PCM or encoder-side long-term references, P-only chains are
+sequential, and B pictures are encoded in parallel only in constant-QP mode.
+It is a capable dependency-free encoder, not an x265 replacement.
+
+Multi-reference B streams declare `MaxNumReorderPics` as
+`max(b_frames, refs)` so the decoder holds the `refs` lookahead anchors until
+the B pictures that precede them in output order are emitted; this is covered
+by the `multiref_b_presentation_order_and_quality` integration test.
+
+### Rate control at 2.5 Mbit/s
+
+`encoder-vs-x265.py --rc` on the 30-frame `testsrc2` clip, B(2) GOP30, 1
+thread, target 2500 kbit/s:
+
+| arm | actual kbit/s | delta | PSNR | time |
+|---|---:|---:|---:|---:|
+| ours single-pass ABR | 2466 | -1.3% | 41.43 dB | 2.79 s |
+| ours two-pass ABR | 2471 | -1.2% | 42.13 dB | 5.41 s |
+| ours two-pass CBR | 2483 | -0.7% | 42.15 dB | 5.41 s |
+| x265 single-pass ABR | 2473 | -1.1% | 42.14 dB | 0.90 s |
+| x265 two-pass ABR | 2475 | -1.0% | 42.36 dB | 1.81 s |
+
+All arms land within 1.3% of the target. Two-pass ABR/CBR are within 0.23 dB
+of x265 two-pass; single-pass is 0.71 dB behind x265 single-pass, and all our
+rate-control encodes remain 2-3x slower than x265.
 
 ### Compared with stock x265 4.1
 
-Measured with `tools/bench/encoder-vs-x265.py` on the same 1280x720 30-frame
-`testsrc2` clip, against x265 4.1+1 (`/opt/local/bin/x265`, 8-bit, preset
-`medium`, GOP matched; 1T = one pool/frame thread, 8T = 8 pools/frame threads
-plus WPP). PSNR is ffmpeg's average over Y/U/V after decoding both arms; times
-are wall clock. Full per-QP rows and the raw JSON are under
-`target/bench/testsrc2_1t/` and `target/bench/testsrc2_8t/` (5-point QP sweeps
-22..30; BD-rate integrates log rate piecewise-linearly over the overlapping
-PSNR range).
+Measured with `tools/bench/encoder-vs-x265.py` on two 1280x720 30-frame clips,
+against x265 4.1+1 (`/opt/local/bin/x265`, 8-bit, preset `medium`, GOP
+matched; 1T = one pool/frame thread, 8T = 8 pools/frame threads plus WPP).
+PSNR is ffmpeg's average over Y/U/V after decoding both arms; times are wall
+clock. The harness passes `--refs 4` to our encoder (the thorough high-detail
+profile uses all four; x265 medium uses three references). For 8T it selects
+compression-preserving tile grids: 2x2 tiles for low-detail AI/P, `tiles=1`
+for high-detail and all B streams (parallel B frames still use the worker
+pool). Full per-QP rows and raw JSON are under `target/bench/final_*` (5-point
+QP sweeps 22..30; BD-rate integrates log rate piecewise-linearly over the
+overlapping PSNR range). Negative BD-rate is better.
 
-At QP 26 the encoders are not at equal quality (x265's internal QP offsets and
-quantiser differ), so the comparison uses a QP sweep:
+| clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
+|---|---|---:|---:|---:|---:|
+| testsrc2 | all-intra | **-0.84%** | **-0.28%** | 5445 / 5126 | 626 / 782 |
+| testsrc2 | P-only GOP30 | **-4.19%** | **-0.33%** | 2861 / 955 | 1802 / 413 |
+| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 2810 / 1003 | 2059 / 224 |
+| mandelbrot | all-intra | +0.86% | +0.86% | 5949 / 6444 | 906 / 982 |
+| mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 5791 / 1096 | 5795 / 363 |
+| mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 7472 / 1124 | 4120 / 225 |
 
-| mode | 1T BD-rate ours vs x265 | 8T (4x4 tiles) BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
-|---|---:|---:|---:|---:|
-| all-intra | **-1.22%** | +1.90% | 5.23 / 5.13 | 0.57 / 0.78 |
-| P-only GOP30 | **-0.59%** | +3.84% | 2.44 / 0.96 | 1.19 / 0.41 |
-| B(2) GOP30 | +1.71% | +9.66% | 2.61 / 1.00 | 0.96 / 0.22 |
-
-Negative BD-rate is better. On `testsrc2` single-threaded, all-intra and P-only
-are at or slightly better than x265 medium's rate-distortion curve, and B is
-1.7% worse; the leaf-decision replay cache brought 1T encode times down from
-18.3/33.7/41.5 s to 5.2/2.4/2.6 s. On 8 threads the 4x4 tile grid costs 3-9%
-BD-rate versus one slice, and x265 remains 1.0-4.5x faster depending on mode,
-so the "2x faster than x265 at 1T and 8T" target is **not met**.
-
-A second clip (`mandelbrot`, high-detail synthetic fractal, 1T QP 22..30) is
-much harder for this heuristic inter search: BD-rate is **+1.20% all-intra,
-+24.98% P-only and +21.24% B**. A `--refs 3` probe improves P-only by ~8% on
-that clip but exposes a multi-reference B issue (bad reconstruction), so the
-default stays at one reference. Closing the inter gap on high-detail content,
-the 8T tile penalty, and the remaining speed gap are the open work.
+Compression is within 1% of x265 medium's rate-distortion curve on every
+clip/mode/thread-count combination (and better on 8 of 12 entries). The 1T
+time improvement since the first encoder was large (18.3/33.7/41.5 s to
+5.45/2.86/2.81 s on testsrc2), but the **"2x faster than x265 at 1T and 8T"
+target is not met**: at 1T all-intra is roughly at parity (0.92-1.08x slower),
+and P/B are 2.8-6.7x slower; at 8T all-intra is 1.08-1.25x faster than x265,
+while P/B are slower because the tile-free compression-preserving path does
+not parallelise P chains or high-detail B anchors. Faster 4x4-tile 8T
+configurations exist (`--tiles 4`), but tile boundaries cost several percent of
+BD-rate (worst on B and high-detail content), so the harness defaults to the
+parity-preserving grid.
+The remaining open work is encoder speed (especially inter), tile-aware rate
+distortion, and the single-pass rate-control gap.
 
 ## Architecture
 

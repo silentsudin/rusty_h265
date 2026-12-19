@@ -86,6 +86,26 @@ fn clip(w: usize, h: usize, chroma: u8, bit_depth: u8, n: usize) -> Vec<Vec<u8>>
     (0..n).map(|f| synth_frame(w, h, chroma, bit_depth, f)).collect()
 }
 
+/// High-detail pseudo-random 4:2:0 clip. Its sampled luma gradient exceeds
+/// the encoder's high-detail threshold, so the B-picture reference lists use
+/// the full configured multi-reference depth.
+fn detail_clip(w: usize, h: usize, n: usize) -> Vec<Vec<u8>> {
+    let mut frames = Vec::with_capacity(n);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..n {
+        let mut yuv = Vec::with_capacity(w * h * 3 / 2);
+        for _ in 0..w * h {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            yuv.push((state >> 24) as u8);
+        }
+        yuv.extend(std::iter::repeat_n(128u8, w * h / 2));
+        frames.push(yuv);
+    }
+    frames
+}
+
 struct Decoded {
     frames: Vec<Vec<u8>>,
     widths: Vec<usize>,
@@ -195,13 +215,42 @@ fn roundtrip_inter_p_and_b() {
     // 4:2:0 8/10-bit with P-only and with B pictures (reordered output).
     let p = roundtrip_inter(64, 48, 1, 8, 26, 10, 0, 8, 33.0);
     let b = roundtrip_inter(64, 48, 1, 10, 26, 10, 2, 10, 33.0);
-    let intra = encode_all(&cfg(64, 48, 1, 8, 26), &clip(64, 48, 1, 8, 8)).unwrap();
-    assert!(p.len() < intra.len(), "P-only stream {} should be smaller than all-intra {}", p.len(), intra.len());
+    // Constant-QP inter encodes the IDR anchor at QP-2 (24 here), so compare
+    // the P stream against all-intra at that anchor quality. The P pictures
+    // themselves use QP 26; matching references still beat intra at QP 24.
+    let intra_anchor = encode_all(&cfg(64, 48, 1, 8, 24), &clip(64, 48, 1, 8, 8)).unwrap();
+    assert!(
+        p.len() < intra_anchor.len(),
+        "P-only stream {} should be smaller than all-intra at the QP24 anchor {}",
+        p.len(),
+        intra_anchor.len()
+    );
     assert!(b.len() > 100);
     // 4:2:2 and 4:4:4 and monochrome inter paths.
     roundtrip_inter(64, 48, 2, 8, 26, 10, 2, 8, 32.0);
     roundtrip_inter(48, 32, 3, 12, 24, 8, 1, 7, 32.0);
     roundtrip_inter(48, 32, 0, 8, 24, 8, 1, 7, 32.0);
+}
+
+#[test]
+fn multiref_b_presentation_order_and_quality() {
+    // With four lookahead anchors and a B run of two, the encoder codes
+    // I0,P3,P6,P9,P12 before B1/B2. MaxNumReorderPics must cover the
+    // lookahead (not just b_frames), otherwise decoders emit P anchors before
+    // the B pictures that precede them in output order.
+    let (w, h, n) = (80, 64, 14);
+    let frames = detail_clip(w, h, n);
+    let mut c = cfg_inter(w, h, 1, 8, 26, 30, 2);
+    c.refs = 4;
+    let stream = encode_all(&c, &frames).expect("encode multi-ref B");
+    let d = decode_stream(&stream);
+    assert_eq!(d.taken_error, None, "decoder error: {:?}", d.taken_error);
+    assert_eq!(d.errors, 0);
+    assert_eq!(d.frames.len(), n, "decoded frame count");
+    for (i, got) in d.frames.iter().enumerate() {
+        let p = psnr(&frames[i], got, false, 255.0);
+        assert!(p > 25.0, "frame {i}: PSNR {p:.2} dB against its own source (wrong output order?)");
+    }
 }
 
 #[test]

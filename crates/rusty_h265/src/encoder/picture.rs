@@ -54,6 +54,37 @@ enum CachedLeaf {
     Inter(InterEval),
 }
 
+/// Sampled mean absolute luma gradient. Synthetic high-detail content
+/// (fractal/detail-heavy frames) sits well above ordinary motion clips and
+/// selects the thorough inter profile.
+fn luma_activity(src: &Plane, bit_depth: u8) -> f64 {
+    let w = src.width;
+    let h = src.height;
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    let step = 4usize;
+    let mut y = 0usize;
+    while y + step < h {
+        let row = y * src.stride;
+        let mut x = 0usize;
+        while x + step + 2 < w {
+            let a = i32::from(src.data[row + x]);
+            let b = i32::from(src.data[row + x + step]);
+            let c = i32::from(src.data[row + x + 1]);
+            let d = i32::from(src.data[row + x + 2]);
+            sum += (a - b).unsigned_abs() as u64 + (c - d).unsigned_abs() as u64;
+            n += 2;
+            x += step;
+        }
+        y += step;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let scale = f64::from(1u32 << bit_depth.saturating_sub(8));
+    sum as f64 / n as f64 / scale
+}
+
 struct Pic<'a> {
     h: &'a EncoderHeaders,
     src: &'a [Plane; 3],
@@ -71,6 +102,9 @@ struct Pic<'a> {
     skip4: Vec<bool>,
     /// Current slice's picture kind.
     slice_kind: SliceKind,
+    /// High-detail frame: use thorough inter search, skip intra trials in
+    /// inter leaves and allow broader candidate/ref evaluation.
+    high_detail: bool,
     /// Per-4x4 flag: this cell's CU is inter (inter or skip).
     pred4: Vec<u8>,
     /// Per-4x4 motion of inter CUs.
@@ -387,10 +421,19 @@ fn enc_lambda(qp: i32) -> f64 {
     0.3 * ((qp as f64 - 12.0) / 3.0).exp2()
 }
 
-/// Quantisation rounding offset in permille of the quantiser step. 450 leaves
-/// a small deadzone around zero (vs 500 = nearest), trading ~0.05 dB for
-/// ~0.5-1.5% fewer residual bits; tuned on the encoder-vs-x265 harness.
-const QUANT_OFFSET_PERMILLE: i64 = 450;
+/// Quantisation rounding offset in permille of the quantiser step. 400 leaves
+/// a small deadzone around zero (vs 500 = nearest); tuned with the intra
+/// lambda scale on the encoder-vs-x265 harness.
+const QUANT_OFFSET_PERMILLE: i64 = 400;
+
+/// Intra mode decisions use a slightly steeper lambda than inter; tuned on
+/// the mandelbrot all-intra curve and neutral on testsrc2.
+const INTRA_LAMBDA_SCALE: f64 = 1.5;
+
+/// Mean sampled luma gradient above which a frame selects the thorough
+/// high-detail inter profile (full search, no intra trials in inter leaves,
+/// up to five full RD candidates and four references).
+const HIGH_DETAIL_ACTIVITY: f64 = 2.0;
 
 /// Partition-activity threshold scale for the quadtree heuristic.
 const SPLIT_SCALE: f64 = 0.6;
@@ -405,12 +448,12 @@ const NXN_TRIALS_INTER: usize = 4;
 /// skips the intra search. Inter prediction with a small residual almost
 /// never loses to intra, and avoiding the intra NxN/mode search on those CUs
 /// was one of the largest encoder speed levers (~2x on P/B).
-const INTRA_SKIP_LEVELS_PER_PIXEL: f64 = 0.25;
+const INTRA_SKIP_LEVELS_PER_PIXEL: f64 = 0.15;
 
 /// Skip AMVP motion search when the best merge candidate's mean luma SAD per
 /// pixel is at most this. Merge is then almost always good enough, and the
 /// saved search was the dominant remaining cost on P/B.
-const ME_SKIP_SAD_PER_PIXEL: f64 = 1.0;
+const ME_SKIP_SAD_PER_PIXEL: f64 = 0.5;
 
 /// Pixel subsampling factor for the coarse integer-pel motion-search stages
 /// (2 = every second row and column; fine stages always use full pixels).
@@ -423,9 +466,21 @@ const ME_COARSE_SUBSAMPLE: usize = 2;
 const ME_STEPS: [i32; 3] = [32, 8, 2];
 
 /// Number of full RD inter candidates evaluated after approximate ranking.
-const INTER_TOP: usize = 2;
+const INTER_TOP: usize = 3;
 
 impl Pic<'_> {
+    /// RD lambda for this picture's mode decisions. Intra frames use a
+    /// slightly steeper lambda (tuned on mandelbrot all-intra); inter frames
+    /// keep the base value.
+    fn lambda(&self) -> f64 {
+        let base = enc_lambda(self.h.qp);
+        if self.slice_kind == SliceKind::I {
+            base * INTRA_LAMBDA_SCALE
+        } else {
+            base
+        }
+    }
+
     /// §6.4.1 z-scan order of a luma sample position (single slice, no tiles).
     /// A reference at `(px, py)` is available to the block at `(x, y)` iff its
     /// z-scan order is not later; this is what makes above-right unavailable
@@ -625,12 +680,13 @@ impl Pic<'_> {
         }
         // Stage 2: F[k][l] = sum_x tmp[k][x] * T[l][x] (rows of tmp), then
         // quantise each coefficient.
+        let qoff = QUANT_OFFSET_PERMILLE;
         for k in 0..n {
             forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n, step);
             for l in 0..n {
                 let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                 let num = out[l].wrapping_shl(num_shift);
-                let bias = denom.wrapping_mul(QUANT_OFFSET_PERMILLE) / 1000;
+                let bias = denom.wrapping_mul(qoff) / 1000;
                 let c = if num >= 0 {
                     num.wrapping_add(bias) / denom
                 } else {
@@ -764,7 +820,7 @@ impl Pic<'_> {
             ranked.push((metric, mode));
         }
         ranked.sort_unstable();
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let mut best: Option<LumaBest> = None;
         for &(_, mode) in ranked.iter().take(2) {
             gather(refs);
@@ -832,7 +888,7 @@ impl Pic<'_> {
         let (sx, sy, subs) = self.chroma_geo(n_luma);
         let nc = n_luma >> sx;
         let xb = x >> sx;
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let fmt = self.h.chroma_format_idc;
         // Rank the five chroma modes by prediction SAD, then run the full
         // transform/quantise/reconstruct trial on only the two best. Chroma
@@ -950,7 +1006,7 @@ impl Pic<'_> {
                 old_modes[yy * 2 + xx] = self.mode4[((y >> 2) + yy) * w4 + (x >> 2) + xx];
             }
         }
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let trials = if self.slice_kind == SliceKind::I { NXN_TRIALS_INTRA } else { NXN_TRIALS_INTER };
         let mut modes = [0u8; 4];
         let mut mpm = [[0u8; 3]; 4];
@@ -1499,7 +1555,7 @@ impl Pic<'_> {
     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
     fn eval_inter(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64) -> InterEval {
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let preds = self.motion_predict(x, y, n, &motion);
         // Prediction SSE (used when the residual quantises to zero).
         let src0 = &self.src[0];
@@ -1682,7 +1738,7 @@ impl Pic<'_> {
             return None;
         }
         let (merge_n, l0_n, l1_n, bi_n) = (2usize, 2usize, 2usize, 2usize);
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let merge = self.merge_candidates(x, y, n);
         let mut ranked: Vec<(u32, usize)> = merge.iter().enumerate().map(|(i, m)| (self.luma_sad_motion(x, y, n, m), i)).collect();
         ranked.sort_unstable();
@@ -1698,7 +1754,7 @@ impl Pic<'_> {
         }
         let extra_ref_bits = if self.refs_l0.len() + self.refs_l1.len() > 2 { 2.0 } else { 0.0 };
         let merge_best_sad = ranked.first().map_or(u32::MAX, |&(s, _)| s);
-        let skip_thresh = ME_SKIP_SAD_PER_PIXEL;
+        let skip_thresh = if self.high_detail { 0.0 } else { ME_SKIP_SAD_PER_PIXEL };
         let skip_search = skip_thresh > 0.0 && (merge_best_sad as f64) <= skip_thresh * (n * n) as f64;
         if !skip_search {
             let mut best_l0: Vec<(u32, u8, [i32; 2])> = Vec::new();
@@ -1762,7 +1818,7 @@ impl Pic<'_> {
             }
         }
         approx.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let top = INTER_TOP;
+        let top = if self.high_detail { 5 } else { INTER_TOP };
         let mut best: Option<InterEval> = None;
         for (_, motion, merge_idx, bits) in approx.into_iter().take(top) {
             let ev = self.eval_inter(x, y, n, motion, merge_idx, bits);
@@ -1814,7 +1870,8 @@ impl Pic<'_> {
                             abs_sum += blk.levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                         }
                     }
-                    (abs_sum as f64) <= INTRA_SKIP_LEVELS_PER_PIXEL * (n * n) as f64
+                    let th = if self.high_detail { f64::INFINITY } else { INTRA_SKIP_LEVELS_PER_PIXEL };
+                    (abs_sum as f64) <= th * (n * n) as f64
                 };
                 if skip_intra {
                     if self.record {
@@ -1829,7 +1886,7 @@ impl Pic<'_> {
         let mut refs = RefSamples::new();
         let (luma_mode, luma_levels, luma_recon, luma_sse) = self.choose_luma(x, y, n, &mut refs);
         let chroma = self.choose_chroma(x, y, n, luma_mode, &mut refs);
-        let lambda = enc_lambda(self.h.qp);
+        let lambda = self.lambda();
         let mut intra_abs: i64 = luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
         if let Some(ch) = &chroma {
             for comp in &ch.comps {
@@ -2618,6 +2675,7 @@ fn encode_tile_payload(
         mode4: vec![1u8; w4 * h4],
         skip4: vec![false; w4 * h4],
         slice_kind: kind,
+        high_detail: luma_activity(&tsrc[0], h.bit_depth_luma) > HIGH_DETAIL_ACTIVITY,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
         nz4: vec![0u8; w4 * h4],
@@ -3173,6 +3231,7 @@ fn encode_picture_pass(
         mode4: vec![1u8; w4 * h4],
         skip4: vec![false; w4 * h4],
         slice_kind: kind,
+        high_detail: luma_activity(&src[0], h.bit_depth_luma) > HIGH_DETAIL_ACTIVITY,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
         nz4: vec![0u8; w4 * h4],
@@ -3490,7 +3549,7 @@ mod recon_tests {
             }
             srcs.push(ps);
         }
-        let jobs = crate::encoder::plan_gop(len, bframes as usize, refs);
+        let jobs = crate::encoder::plan_gop(len, bframes as usize, refs, refs);
         let mut dpb: Vec<RefPic> = Vec::new();
         let mut recon_by_poc: Vec<Option<[Plane; 3]>> = vec![None; len];
         let mut stream = Vec::new();

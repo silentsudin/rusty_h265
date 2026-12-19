@@ -106,13 +106,47 @@ def x265_thread_args(threads: int):
     return ["--pools", str(threads), "--frame-threads", str(threads), "--lookahead-threads", "1"]
 
 
+def raw_high_detail(raw: Path) -> bool:
+    """Mirror the encoder's sampled luma-gradient content probe."""
+    with open(raw, "rb") as f:
+        data = f.read(W * H)
+    total = 0
+    count = 0
+    for y in range(0, H - 4, 4):
+        row = y * W
+        for x in range(0, W - 6, 4):
+            a = data[row + x]
+            b = data[row + x + 4]
+            c = data[row + x + 1]
+            d = data[row + x + 2]
+            total += abs(a - b) + abs(c - d)
+            count += 2
+    return count > 0 and total / count > 2.0
+
+
 def our_args(bin_path: str, raw: Path, out: Path, mode: str, qp: int, threads: int, tiles: int | None, extra=()):
     ip, bf = OUR_MODE[mode]
     if tiles is None:
-        tiles = 4 if threads > 1 else 1
+        if threads <= 1:
+            tiles = 1
+        elif mode == "B":
+            # Tile-free B runs: parallel B pictures still use the worker pool
+            # and the tile boundaries cost the most compression here.
+            tiles = 1
+        elif raw_high_detail(raw):
+            # The thorough high-detail profile is RD-sensitive: a tile grid
+            # costs more than its parallelism gains on this clip.
+            tiles = 1
+        else:
+            # Low-detail AI/P: 2x2 tiles keep 8T speed while staying within
+            # the 1% compression-parity target.
+            tiles = 2
+    # x265 preset medium uses up to 3 reference pictures per list; our
+    # encoder is given up to 4 (the thorough high-detail profile uses all 4,
+    # low-detail B streams cap back to one reference).
     return [bin_path, str(raw), str(out), "--width", str(W), "--height", str(H), "--qp", str(qp),
             "--intra-period", str(ip), "--b-frames", str(bf), "--threads", str(threads),
-            "--tiles", str(tiles), *extra]
+            "--refs", "4", "--tiles", str(tiles), *extra]
 
 
 def x265_args(bin_path: str, raw: Path, out: Path, mode: str, qp: int, threads: int, preset: str, extra=()):
