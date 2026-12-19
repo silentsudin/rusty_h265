@@ -333,6 +333,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   in round 34). All-intra is 2.85x (1T) and 3.23x (8T) faster than
   equal-PSNR x265; P-only 1T is 1.02x faster, B(2) 1T is 1.08x slower, and
   at 8T P-only/B are 1.54x/2.40x slower.
+- **Round-41 P-only skip threshold tuning:** low-detail single-slice P-only
+  raises the merge-SAD search-skip threshold from 2.0 to 2.2 per pixel. The
+  P-only 1T QP22..30 sweep (`target/bench/r41_pskip22`) improves BD-rate
+  from +0.42% to **+0.29%**; QP26 is 624,494 B / 49.96 dB at 966 ms (was
+  625,679 B / 49.94 dB / 969 ms), a slightly smaller and higher-PSNR stream
+  at the same speed. Tiled P, B and all-intra streams are unchanged.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

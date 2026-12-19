@@ -2041,7 +2041,9 @@ impl Pic<'_> {
             // tiled streams do not (2x2 tiles sit at +0.07%), so only the
             // single-slice path takes the earlier merge/skip exit.
             if self.h.tiles == 1 {
-                2.0
+                // 2.2 measured BD-rate +0.29% on the QP22..30 P-only sweep
+                // (better than 2.0's +0.42%) with the same runtime.
+                2.2
             } else {
                 1.0
             }

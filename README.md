@@ -519,7 +519,7 @@ high-detail and B streams):
 |---|---|---|---|
 | all-intra, 1 thread | 870,330 | 49.83 dB | 1.77 s |
 | all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.24 s |
-| P-only, GOP 30, 1 thread | 625,679 | 49.94 dB | 0.97 s |
+| P-only, GOP 30, 1 thread | 624,494 | 49.96 dB | 0.97 s |
 | P-only, GOP 30, 8 threads (3x3 tiles) | 635,983 | 50.14 dB | 0.67 s |
 | B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.15 s |
 | B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 595,974 | 49.23 dB | 0.56 s |
@@ -644,7 +644,8 @@ edge-class `signum` calls with branchless comparisons (bit-exact, small P/B
 gain).
 See
 `target/bench/r40_ts1` and `r40_ts8` for the round-40 testsrc2 sweeps
-(after the round-20–39 speed work), `r7_rc` for the rate-control suite;
+(after the round-20–39 speed work; P-only 1T updated by the round-41
+`r41_pskip22` sweep), `r7_rc` for the rate-control suite;
 `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).
@@ -691,7 +692,7 @@ overlapping PSNR range). Negative BD-rate is better.
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
 | testsrc2 | all-intra | **-0.62%** | **-0.23%** | 1765 / 5023 | 239 / 773 |
-| testsrc2 | P-only GOP30 | +0.42% | +0.88% | 969 / 989 | 674 / 437 |
+| testsrc2 | P-only GOP30 | +0.29% | +0.88% | 966 / 993 | 674 / 437 |
 | testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1151 / 1061 | 558 / 233 |
 | mandelbrot | all-intra | +0.86% | +0.86% | 3270 / 6444 | 510 / 982 |
 | mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3620 / 1096 | 3640 / 363 |
@@ -704,8 +705,8 @@ time improvement since the first encoder is now large (18.3/33.7/41.5 s to
 thread counts**: 1.765 s vs x265's 5.023 s at equal PSNR (2.85x faster) at 1T,
 and 0.239 s vs 0.773 s (3.23x faster) at 8T; the mandelbrot all-intra path is
 about 1.9-2.0x faster. The **overall "2x faster at 1T and 8T across all modes"
-target is still not met**: on testsrc2, P-only 1T is now 1.02x faster than
-equal-PSNR x265 (0.969 vs 0.989 s) while B is 1.08x slower (1.151 vs 1.061 s);
+target is still not met**: on testsrc2, P-only 1T is now 1.03x faster than
+equal-PSNR x265 (0.966 vs 0.993 s) while B is 1.08x slower (1.151 vs 1.061 s);
 at 8T the 3x3-tile P policy leaves P-only 1.54x slower (0.674 vs 0.437 s), and
 B (parallel B pictures with anchor overlap, no tiles) is 2.40x slower (0.558 vs
 0.233 s; x265's 8T WPP is very strong here). On the high-detail mandelbrot clip the thorough
