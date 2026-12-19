@@ -797,7 +797,6 @@ impl Pic<'_> {
     /// double-digit share of inter encode time in `malloc`/`memset` samples.
     #[allow(clippy::too_many_arguments)]
     fn quant_recon(
-        &self,
         residual: &[i32],
         pred: &[u16],
         n: usize,
@@ -811,17 +810,16 @@ impl Pic<'_> {
         recon_out: &mut [u16],
     ) -> u64 {
         match n {
-            4 => self.quant_recon_n::<4, 16>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
-            8 => self.quant_recon_n::<8, 64>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
-            16 => self.quant_recon_n::<16, 256>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
-            32 => self.quant_recon_n::<32, 1024>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
+            4 => Self::quant_recon_n::<4, 16>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
+            8 => Self::quant_recon_n::<8, 64>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
+            16 => Self::quant_recon_n::<16, 256>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
+            32 => Self::quant_recon_n::<32, 1024>(residual, pred, q_dequant, bit_depth, src_plane, px, py, kind, levels_out, recon_out),
             _ => unreachable!("transform size must be 4, 8, 16 or 32"),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn quant_recon_n<const N: usize, const NN: usize>(
-        &self,
         residual: &[i32],
         pred: &[u16],
         q_dequant: i32,
@@ -860,15 +858,14 @@ impl Pic<'_> {
             }
         }
         let mut sse = 0u64;
-        let plane = &self.src[src_plane];
+        let _ = (src_plane, px, py);
         if nz_w == 0 {
-            for y in 0..N {
-                for x in 0..N {
-                    let v = pred[y * N + x];
-                    recon_out[y * N + x] = v;
-                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]).wrapping_sub(i32::from(v));
-                    sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
-                }
+            // Every level quantised to zero: reconstruction is the prediction
+            // and the SSE is simply the residual energy already in `residual`.
+            for i in 0..NN {
+                recon_out[i] = pred[i];
+                let s = residual[i];
+                sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
             }
         } else {
             let mut d = [0i32; NN];
@@ -876,13 +873,14 @@ impl Pic<'_> {
             itx::dequant(&mut d[..NN], N, nz_w, nz_h, q_dequant, bit_depth, None);
             let mut itmp = [0i32; NN];
             itx::inverse_transform(&mut d[..NN], &mut itmp[..NN], N, nz_w, nz_h, bit_depth, kind);
-            for y in 0..N {
-                for x in 0..N {
-                    let v = (i32::from(pred[y * N + x]).wrapping_add(d[y * N + x])).clamp(0, max) as u16;
-                    recon_out[y * N + x] = v;
-                    let s = i32::from(plane.data[(py + y) * plane.stride + px + x]).wrapping_sub(i32::from(v));
-                    sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
-                }
+            // residual = src - pred, so src - recon = residual + pred - recon;
+            // this avoids reloading the source plane for every sample.
+            for i in 0..NN {
+                let p = pred[i];
+                let v = (i32::from(p).wrapping_add(d[i])).clamp(0, max) as u16;
+                recon_out[i] = v;
+                let s = residual[i].wrapping_add(i32::from(p)).wrapping_sub(i32::from(v));
+                sse = sse.wrapping_add((s.wrapping_mul(s)) as u64);
             }
         }
         sse
@@ -977,7 +975,7 @@ impl Pic<'_> {
                     residual[yy * n + xx] = i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx]);
                 }
             }
-            let sse = self.quant_recon(residual, pred, n, self.qp_dequant_y, self.bd_y, 0, x, y, TransformKind::Dct, levels_scratch, recon_scratch);
+            let sse = Self::quant_recon(residual, pred, n, self.qp_dequant_y, self.bd_y, 0, x, y, TransformKind::Dct, levels_scratch, recon_scratch);
             let sum_abs: i64 = levels_scratch.iter().map(|&l| i64::from(l.abs())).sum();
             let cost = lambda.mul_add(4.0 + sum_abs as f64, sse as f64);
             if best.as_ref().is_none_or(|b| cost < b.0) {
@@ -1096,7 +1094,7 @@ impl Pic<'_> {
                             residual[yy * nc + xx] = i32::from(sp.data[(yc + yy) * sp.stride + xb + xx]) - i32::from(pred[yy * nc + xx]);
                         }
                     }
-                    let sse = self.quant_recon(residual, pred, nc, self.qp_dequant_c, self.bd_c, c, xb, yc, TransformKind::Dct, levels_scratch, recon_scratch);
+                    let sse = Self::quant_recon(residual, pred, nc, self.qp_dequant_c, self.bd_c, c, xb, yc, TransformKind::Dct, levels_scratch, recon_scratch);
                     total_sse += sse;
                     total_abs += levels_scratch.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                     if subs == 2 && sub == 0 {
@@ -1228,7 +1226,7 @@ impl Pic<'_> {
                         residual[yy * 4 + xx] = i32::from(sp.data[(yp + yy) * sp.stride + xp + xx]) - i32::from(pred[yy * 4 + xx]);
                     }
                 }
-                let sse = self.quant_recon(&residual, &pred, 4, self.qp_dequant_y, self.bd_y, 0, xp, yp, TransformKind::Dst, levels_scratch, recon_scratch);
+                let sse = Self::quant_recon(&residual, &pred, 4, self.qp_dequant_y, self.bd_y, 0, xp, yp, TransformKind::Dst, levels_scratch, recon_scratch);
                 let sum_abs: i64 = levels_scratch.iter().map(|&l| i64::from(l.abs())).sum();
                 let idx = cand.iter().position(|&m| m == mode).map(|i| i as u8);
                 let mode_bits = if let Some(i) = idx { 1.5 + f64::from(i) } else { 6.0 };
@@ -1788,7 +1786,7 @@ impl Pic<'_> {
                 pred_sse += (d * d) as u64;
             }
         }
-        let luma_sse = self.quant_recon(
+        let luma_sse = Self::quant_recon(
             residual,
             &preds.luma,
             n,
@@ -1821,7 +1819,7 @@ impl Pic<'_> {
                             pred_sse += (d * d) as u64;
                         }
                     }
-                    let bsse = self.quant_recon(
+                    let bsse = Self::quant_recon(
                         &residual_buf[..area],
                         &bp.data,
                         bp.n,

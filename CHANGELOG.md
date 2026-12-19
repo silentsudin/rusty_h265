@@ -219,6 +219,11 @@ All notable changes to `rusty_h265` are documented here. The format follows
   1T encode times fall from 2.47/1.43/1.64 s to 2.21/1.28/1.49 s
   (AI/P/B), and 8T B falls to 0.694 s; all streams stay byte-identical
   (`target/bench/r15_ts1`, `r15_ts8`).
+- **Round-16 residual-domain reconstruction SSE (bit-exact):** `quant_recon`
+  now derives `src - recon` as `residual + pred - recon` in both the
+  all-zero-quant and inverse-transform paths, avoiding a per-sample reload of
+  the source plane; streams are byte-identical and testsrc2 QP26 times move
+  only within run-to-run noise (P1/B1 ~1.46 s, AI1 ~2.18 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

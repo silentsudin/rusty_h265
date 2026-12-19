@@ -609,7 +609,9 @@ after the B run (same decoding order and bitstream); 8T B QP26 time drops
 from 1.196 s to 0.761 s. Round 15 skips the forward transform in
 `quant_recon` for exactly all-zero residuals (the decoded reconstruction is
 the prediction itself and every level is zero), which is bit-exact and cut
-testsrc2 QP26 1T times by about 9-10% and 8T B to 0.694 s. See
+testsrc2 QP26 1T times by about 9-10% and 8T B to 0.694 s. Round 16 computes
+the reconstruction SSE as `residual + pred - recon` instead of reloading the
+source plane (bit-exact; no measurable timing change beyond noise). See
 `target/bench/r15_ts1` and `r15_ts8` for the round-15 testsrc2 sweeps,
 `r7_rc` for the rate-control suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
