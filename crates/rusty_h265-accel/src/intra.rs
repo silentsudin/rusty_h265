@@ -911,6 +911,113 @@ mod arm {
             }
         }
     }
+
+    /// NEON planar prediction, four samples per iteration (all block sizes
+    /// are multiples of four). The expression is the scalar one:
+    /// `((n-1-x)*left[y] + (x+1)*top[n] + (n-1-y)*top[x] + (y+1)*left[n] + n) >> (log2n + 1)`.
+    /// All terms fit in i32 at every supported bit depth.
+    ///
+    /// # Safety
+    /// `left` and `top` must have `n + 1` readable `i16`; `dst` an `n × n`
+    /// block at `dst_stride`.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn planar_neon(dst: *mut u16, dst_stride: usize, n: usize, left: *const i16, top: *const i16, log2n: u32) {
+        let tn = unsafe { *top.add(n) } as i32;
+        let ln = unsafe { *left.add(n) } as i32;
+        let mut r0 = [0i16; 32];
+        let mut r1 = [0i16; 32];
+        for x in 0..n {
+            r0[x] = (n - 1 - x) as i16;
+            r1[x] = (x + 1) as i16;
+        }
+        let sh = vdupq_n_s32(-(log2n as i32 + 1));
+        let tnv = vdupq_n_s32(tn);
+        for y in 0..n {
+            let l = unsafe { *left.add(y) } as i32;
+            let lv = vdupq_n_s32(l);
+            let k = (n - 1 - y) as i32;
+            let kv = vdupq_n_s32(k);
+            let c = vdupq_n_s32(((y + 1) as i32).wrapping_mul(ln).wrapping_add(n as i32));
+            let row = unsafe { dst.add(crate::at(y, dst_stride, 0)) };
+            let mut x = 0usize;
+            while x + 4 <= n {
+                // Four samples at a time: 4x4 and all larger blocks use the
+                // same loop, keeping the code small and the latency low.
+                let xv = unsafe { vld1_s16(r0.as_ptr().add(x)) };
+                let yv = unsafe { vld1_s16(r1.as_ptr().add(x)) };
+                let tv = unsafe { vld1_s16(top.add(x)) };
+                let x32 = vmovl_s16(xv);
+                let y32 = vmovl_s16(yv);
+                let t32 = vmovl_s16(tv);
+                let v = vaddq_s32(vaddq_s32(vmulq_s32(x32, lv), vmulq_s32(y32, tnv)), vaddq_s32(vmulq_s32(t32, kv), c));
+                let v = vshlq_s32(v, sh);
+                let packed = vmovn_s32(v);
+                unsafe { vst1_u16(row.add(x), vreinterpret_u16_s16(packed)) };
+                x += 4;
+            }
+        }
+    }
+
+    /// One 4-sample row of angular prediction for the 4x4 transposed path.
+    ///
+    /// # Safety
+    /// `src` must have at least 5 readable `i16`; `row` must have 4 writable
+    /// `u16`.
+    #[target_feature(enable = "neon")]
+    unsafe fn angular_row4_neon(row: *mut u16, src: *const i16, ifact: i32) {
+        let a = unsafe { vld1_s16(src) };
+        if ifact == 0 {
+            unsafe { vst1_u16(row, vreinterpret_u16_s16(a)) };
+            return;
+        }
+        let b = unsafe { vld1_s16(src.add(1)) };
+        let wa = vdup_n_s16((32 - ifact) as i16);
+        let wb = vdup_n_s16(ifact as i16);
+        let prod = vmlal_s16(vmull_s16(a, wa), b, wb);
+        let r = vshrn_n_s32::<5>(vaddq_s32(prod, vdupq_n_s32(16)));
+        unsafe { vst1_u16(row, vreinterpret_u16_s16(r)) };
+    }
+
+    /// NEON transposed angular prediction for modes below 18. The arithmetic
+    /// is the existing NEON row kernel; rows are written row-major into a
+    /// stack block and then transposed while copying to `dst`, which is what
+    /// the scalar column-major loop did one multiply-add at a time. For 4x4
+    /// the row kernel uses four-lane i16 arithmetic and the transpose is a
+    /// handful of scalar copies so no large scratch block has to be cleared.
+    ///
+    /// # Safety
+    /// As the SSE2 twin: `dst` is an n x n block at `dst_stride`, `refb`
+    /// covers the footprint the dispatcher proved, and `n` is 4..=32.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn angular_t_neon(dst: *mut u16, dst_stride: usize, n: usize, refb: *const i16, off: usize, angle: i32) {
+        if n == 4 {
+            let mut tmp = [0u16; 16];
+            for i in 0..4 {
+                let pos = ((i + 1) as i32).wrapping_mul(angle);
+                let iidx = pos >> 5;
+                let ifact = pos & 31;
+                let src = unsafe { refb.add(off.wrapping_add_signed(iidx as isize + 1)) };
+                unsafe { angular_row4_neon(tmp.as_mut_ptr().add(i * 4), src, ifact) };
+            }
+            for i in 0..4 {
+                for j in 0..4 {
+                    unsafe { *dst.add(j * dst_stride + i) = tmp[i * 4 + j] };
+                }
+            }
+            return;
+        }
+        // n >= 8: every row is written by angular_neon, then transposed. The
+        // buffer is uninitialised so a 4x4 call never pays for 2 KB of zeroing
+        // (and the n == 4 path above avoids it altogether).
+        let mut tmp = std::mem::MaybeUninit::<[u16; 1024]>::uninit();
+        let base = tmp.as_mut_ptr() as *mut u16;
+        unsafe { angular_neon(base, n, n, refb, off, angle) };
+        for i in 0..n {
+            for j in 0..n {
+                unsafe { *dst.add(j * dst_stride + i) = *base.add(i * n + j) };
+            }
+        }
+    }
 }
 
 /// The LOW end of an angular footprint: rows read `refb[off + ((i + 1) * angle >> 5) + 1 ..]`,
@@ -1021,6 +1128,12 @@ pub fn angular_t(dst: &mut [u16], dst_stride: usize, n: usize, refb: &[i16], off
             _ => return unsafe { x86::angular_t_sse2(dst.as_mut_ptr(), dst_stride, n, refb.as_ptr(), off, angle) },
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if ok {
+        // SAFETY: the bounds check above covers every load and store, and the
+        // helper keeps all temporary writes inside its own n x n buffer.
+        return unsafe { arm::angular_t_neon(dst.as_mut_ptr(), dst_stride, n, refb.as_ptr(), off, angle) };
+    }
     angular_t_scalar(dst, dst_stride, n, refb, off, angle);
 }
 
@@ -1043,6 +1156,12 @@ pub fn planar(dst: &mut [u16], dst_stride: usize, n: usize, left: &[i16], top: &
             crate::Isa::Avx2 => return unsafe { x86::planar_avx2(dst.as_mut_ptr(), dst_stride, n, left.as_ptr(), top.as_ptr(), log2n) },
             _ => return unsafe { x86::planar_sse2(dst.as_mut_ptr(), dst_stride, n, left.as_ptr(), top.as_ptr(), log2n) },
         }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if ok {
+        // SAFETY: lengths checked above; `left`/`top` have n+1 samples and
+        // `dst` is an n x n block at `dst_stride`.
+        return unsafe { arm::planar_neon(dst.as_mut_ptr(), dst_stride, n, left.as_ptr(), top.as_ptr(), log2n) };
     }
     planar_scalar(dst, dst_stride, n, left, top, log2n);
 }

@@ -147,6 +147,15 @@ All notable changes to `rusty_h265` are documented here. The format follows
   both benchmark clips across all-intra, P-only and B(2), at 1 and 8 threads;
   the benchmark harness selects compression-preserving tile grids and reuses
   x265 measurements on `--resume`.
+- **Encoder kernel and RD-path speedups (bit-exact):** unrolled 4x4/8x8
+  Walsh-Hadamard SATD kernels, 32-bit forward DCT/DST scratch arithmetic,
+  NEON `planar` and transposed-angular intra prediction on aarch64, span-based
+  reference substitution in the per-mode encoder gather, reused RD scratch
+  buffers (no per-trial `levels`/`recon` allocations), and SAO edge scoring
+  with an interior-CTB fast path and shared base SSE. Low-detail B-free
+  streams use one full luma RD candidate / two SAO edge classes (all-intra)
+  and two inter candidates / an earlier merge-skip exit / two SAO edge classes
+  (P-only); B streams and high-detail content keep the thorough policy.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

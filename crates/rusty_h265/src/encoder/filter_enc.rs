@@ -285,7 +285,7 @@ fn best_band(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usiz
 
 /// Best offsets for one fixed edge class: category means clamped to the sign
 /// convention of the syntax (categories 1/2 non-negative, 3/4 non-positive).
-fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, aux: u8, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>) -> (u64, [i16; 4], u64) {
+fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, aux: u8, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, base_known: Option<u64>) -> (u64, [i16; 4], u64) {
     let (da, db) = edge_dirs(aux);
     let max = (1i32 << bit_depth) - 1;
     let (pw, ph) = (rec.width, rec.height);
@@ -293,31 +293,57 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
     let mut sums = [0i64; 4];
     let mut counts = [0u32; 4];
     let mut sumsq = [0i64; 4];
-    let mut base_total = 0u64;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let s = i32::from(src.data[y * sstride + x]);
-            let v = i32::from(rec.data[y * rstride + x]);
-            let d = i64::from(s - v);
-            base_total += (d * d) as u64;
-            let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
-            let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
-            if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= pw as i32 || ay >= ph as i32 || bx >= pw as i32 || by >= ph as i32 {
-                continue;
+    let base_total = base_known.unwrap_or_else(|| region_sse(src, rec, x0, y0, x1, y1));
+    // A CTB strictly inside the picture with no tile boundaries has every
+    // neighbour usable for all four edge classes. 87% of 720p CTBs take this
+    // branch; it removes two bounds tests and two tile-id lookups from every
+    // sample for every aux candidate.
+    let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
+    if interior {
+        let off_a = da.1 as isize * rstride as isize + da.0 as isize;
+        let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+        for y in y0..y1 {
+            let rrow = y * rstride;
+            let srow = y * sstride;
+            for x in x0..x1 {
+                let v = i32::from(rec.data[rrow + x]);
+                let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
+                let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
+                let e = 2 + (v - a).signum() + (v - b).signum();
+                let k = EDGE_CATEGORY[e as usize];
+                if k != 0 {
+                    let d = i64::from(i32::from(src.data[srow + x]) - v);
+                    let idx = k as usize - 1;
+                    sums[idx] += d;
+                    sumsq[idx] += d * d;
+                    counts[idx] += 1;
+                }
             }
-            let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
-            if !ctx.usable(x, y, ax, ay) || !ctx.usable(x, y, bx, by) {
-                continue;
-            }
-            let a = i32::from(rec.data[ay * rstride + ax]);
-            let b = i32::from(rec.data[by * rstride + bx]);
-            let e = 2 + (v - a).signum() + (v - b).signum();
-            let k = EDGE_CATEGORY[e as usize];
-            if k != 0 {
-                let idx = k as usize - 1;
-                sums[idx] += d;
-                sumsq[idx] += d * d;
-                counts[idx] += 1;
+        }
+    } else {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= pw as i32 || ay >= ph as i32 || bx >= pw as i32 || by >= ph as i32 {
+                    continue;
+                }
+                let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                if !ctx.usable(x, y, ax, ay) || !ctx.usable(x, y, bx, by) {
+                    continue;
+                }
+                let v = i32::from(rec.data[y * rstride + x]);
+                let a = i32::from(rec.data[ay * rstride + ax]);
+                let b = i32::from(rec.data[by * rstride + bx]);
+                let e = 2 + (v - a).signum() + (v - b).signum();
+                let k = EDGE_CATEGORY[e as usize];
+                if k != 0 {
+                    let d = i64::from(i32::from(src.data[y * sstride + x]) - v);
+                    let idx = k as usize - 1;
+                    sums[idx] += d;
+                    sumsq[idx] += d * d;
+                    counts[idx] += 1;
+                }
             }
         }
     }
@@ -339,7 +365,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
 
 /// Best legal candidate for a component free to choose off, band, or edge.
 #[allow(clippy::too_many_arguments)]
-fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>) -> (SaoParams, u64, u64) {
+fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, edge_aux: u8) -> (SaoParams, u64, u64) {
     let (band_sse, band, base_sse) = best_band(src, rec, x0, y0, x1, y1, bit_depth, cmax);
     if base_sse == 0 {
         return (SaoParams::default(), 0, 0);
@@ -353,8 +379,8 @@ fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
     if best_sse == 0 {
         return (best, base_sse, base_sse);
     }
-    for aux in 0..4u8 {
-        let (sse, offset, _) = edge_candidate(src, rec, x0, y0, x1, y1, aux, bit_depth, cmax, ctx);
+    for aux in 0..edge_aux {
+        let (sse, offset, _) = edge_candidate(src, rec, x0, y0, x1, y1, aux, bit_depth, cmax, ctx, Some(base_sse));
         if sse < best_sse {
             best_sse = sse;
             best = SaoParams { type_idx: 2, aux, offset };
@@ -406,7 +432,7 @@ fn chroma_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
             (band, base.saturating_sub(sse), base)
         }
         _ => {
-            let (sse, offset, base) = edge_candidate(src, rec, x0, y0, x1, y1, cb.aux, bd, cmax, ctx);
+            let (sse, offset, base) = edge_candidate(src, rec, x0, y0, x1, y1, cb.aux, bd, cmax, ctx, None);
             (SaoParams { type_idx: 2, aux: cb.aux, offset }, base.saturating_sub(sse), base)
         }
     }
@@ -476,7 +502,7 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
 /// non-negative, 3/4 non-positive, because the syntax codes only magnitudes).
 /// `Cr` gets the same type as `Cb`, and for edge offset the same class; band
 /// `aux` is chosen independently for `Cr` (the syntax codes it separately).
-pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32]) -> Vec<[SaoParams; 3]> {
+pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
     let ctb_h = sps.pic_height_in_ctbs as usize;
@@ -532,7 +558,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         let mut cb_sse = 0u64;
         let mut cr_sse = 0u64;
         if let Some((x0, y0, x1, y1)) = bounds(0) {
-            let (params, gain, base) = choose_component(&src[0], &deblocked[0], x0, y0, x1, y1, bd_y, cmax_y, &ctx_luma);
+            let (params, gain, base) = choose_component(&src[0], &deblocked[0], x0, y0, x1, y1, bd_y, cmax_y, &ctx_luma, edge_aux);
             y_sse = base;
             if gain as f64 > lambda * component_bits(&params, 0, bd_y) {
                 chosen[0] = params;
@@ -543,7 +569,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
             let bd_c = sps.bit_depth_chroma;
             let cmax_c = (1i32 << (bd_c.min(10) - 5)) - 1;
             if let (Some((x0, y0, x1, y1)), Some((x2, y2, x3, y3))) = (bounds(1), bounds(2)) {
-                let (cb, cb_gain, cb_base) = choose_component(&src[1], &deblocked[1], x0, y0, x1, y1, bd_c, cmax_c, &ctx_chroma);
+                let (cb, cb_gain, cb_base) = choose_component(&src[1], &deblocked[1], x0, y0, x1, y1, bd_c, cmax_c, &ctx_chroma, edge_aux);
                 let (cr, cr_gain, cr_base) = chroma_component(&src[2], &deblocked[2], x2, y2, x3, y3, bd_c, cmax_c, &ctx_chroma, &cb);
                 cb_sse = cb_base;
                 cr_sse = cr_base;
@@ -1130,7 +1156,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1192,7 +1218,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1253,7 +1279,7 @@ mod tests {
                         }
                     }
                 }
-                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[]);
+                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
                 assert_eq!(sel.len(), 2);
                 for p in &sel {
                     assert_legal_sao(p, cf, bd, bd);
