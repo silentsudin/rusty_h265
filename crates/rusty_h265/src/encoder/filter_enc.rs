@@ -70,8 +70,21 @@ pub(crate) fn build_state(sps: &Sps, pps: &Pps, info: &EncFilterInfo<'_>) -> Pic
     let nctb = ctb_w * ctb_h;
     assert_eq!(info.cells.len(), w4 * h4, "FilterCell map must be w4*h4");
     let tiles = TileLayout::new(sps, pps).expect("encoder PPS tile layout must be valid");
-    let tables = SeqTables::build(sps, &tiles);
-    let mut st = PicState::with_tables(sps, &tables);
+    // The z-scan and tile-id tables depend only on the picture geometry and
+    // tile layout, not on the picture contents, so each worker thread keeps
+    // the last one and reuses it across pictures when `matches` confirms the
+    // geometry is unchanged.
+    thread_local! {
+        static SEQ_TABLES: std::cell::RefCell<Option<SeqTables>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut st = SEQ_TABLES.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let stale = cell.as_ref().is_none_or(|t| !t.matches(sps, &tiles));
+        if stale {
+            *cell = Some(SeqTables::build(sps, &tiles));
+        }
+        PicState::with_tables(sps, cell.as_ref().expect("sequence tables just populated"))
+    });
     // The encoder codes 32×32 CTUs; `with_tables` derives the same geometry
     // from the SPS (which the encoder wrote with CTU size 32).
     assert_eq!(

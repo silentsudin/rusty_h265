@@ -230,6 +230,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   8-bit-to-u16 widening and 10/12-bit little-endian loads. A/B runs against
   round 16 show 1T P-only QP26 1.26-1.27 s -> 1.23 s and B(2) 1.46-1.47 s ->
   1.43-1.44 s with byte-identical streams.
+- **Round-18 per-thread sequence-table reuse (bit-exact):** `build_state` no
+  longer rebuilds the 4x4 z-scan and tile-id tables for every filter pass and
+  picture; each worker thread caches its last `SeqTables`, validates it with
+  `SeqTables::matches` against the current SPS/tile layout, and rebuilds only
+  on geometry changes. A/B QP26 1T P-only moves from 1.23 to 1.22 s and
+  B(2) from 1.43-1.44 to 1.42 s, with byte-identical streams.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

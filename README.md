@@ -614,7 +614,10 @@ the reconstruction SSE as `residual + pred - recon` instead of reloading the
 source plane (bit-exact; no measurable timing change beyond noise). Round 17
 rewrites `build_planes` row conversion with slice iterators so the compiler
 can vectorise the 8-bit widening and 10/12-bit loads; A/B 1T P/B QP26 times
-drop by about 2% (1.26 -> 1.23 s and 1.46 -> 1.44 s), streams unchanged. See
+drop by about 2% (1.26 -> 1.23 s and 1.46 -> 1.44 s), streams unchanged.
+Round 18 caches the `SeqTables` z-scan/tile-id tables per worker thread across
+the filter passes and pictures (validated by `SeqTables::matches`, rebuilt on
+geometry change), giving another ~1% on 1T P/B with identical streams. See
 `target/bench/r15_ts1` and `r15_ts8` for the round-15 testsrc2 sweeps,
 `r7_rc` for the rate-control suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
