@@ -2194,6 +2194,11 @@ impl Pic<'_> {
         } else {
             INTER_TOP
         };
+        // At coarse quantisation (high QP) the stream is small and each mode
+        // decision matters proportionally more, so spend one extra full RD
+        // trial to close the gap to x265's exhaustive search. Gated on QP so
+        // the QP26 speed operating point is unchanged.
+        let top = if self.h.qp >= 30 { (top + 1).min(5) } else { top };
         let mut best: Option<InterEval> = None;
         for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
             let ev = self.eval_inter(x, y, n, *motion, *merge_idx, *bits);
