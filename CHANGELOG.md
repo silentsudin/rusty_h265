@@ -257,6 +257,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   keeps the i64 path). Split decisions and all streams are byte-identical;
   A/B 1T QP26 times fall from 1.17 to 1.15 s (P) and 1.41 to 1.39 s (B),
   with all-intra unchanged within noise.
+- **Round-29 SAO row-slice access (bit-exact):** the 8-bit and high-bit-depth
+  loops of `best_band`, `region_sse`, `edge_candidate` and
+  `component_params_sse` now address rows through contiguous slices so the
+  compiler can drop per-sample bounds checks and repeated stride arithmetic.
+  All streams remain byte-identical; A/B versus round 28 takes QP26 1T P-only
+  from 1.15 to 1.13 s and B(2) from 1.39 to 1.35-1.36 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

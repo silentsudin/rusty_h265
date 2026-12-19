@@ -224,11 +224,14 @@ impl EdgeCtx<'_> {
 /// Squared error of `rec` against `src` over a CTB region.
 fn region_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
     let mut sse = 0u64;
+    let n = x1 - x0;
     for y in y0..y1 {
-        let srow = y * src.stride;
-        let rrow = y * rec.stride;
-        for x in x0..x1 {
-            let d = i64::from(i32::from(src.data[srow + x]) - i32::from(rec.data[rrow + x]));
+        let srow = y * src.stride + x0;
+        let rrow = y * rec.stride + x0;
+        let srowd = &src.data[srow..srow + n];
+        let rrowd = &rec.data[rrow..rrow + n];
+        for i in 0..n {
+            let d = i64::from(i32::from(srowd[i]) - i32::from(rrowd[i]));
             sse += (d * d) as u64;
         }
     }
@@ -251,12 +254,15 @@ fn best_band(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usiz
         // per-sample statistics pass.
         let mut sum32 = [0i32; 32];
         let mut sumsq32 = [0i32; 32];
+        let n = x1 - x0;
         for y in y0..y1 {
-            let srow = y * src.stride;
-            let rrow = y * rec.stride;
-            for x in x0..x1 {
-                let r = i32::from(rec.data[rrow + x]);
-                let s = i32::from(src.data[srow + x]);
+            let srow = y * src.stride + x0;
+            let rrow = y * rec.stride + x0;
+            let srowd = &src.data[srow..srow + n];
+            let rrowd = &rec.data[rrow..rrow + n];
+            for i in 0..n {
+                let r = i32::from(rrowd[i]);
+                let s = i32::from(srowd[i]);
                 let b = (r >> shift) as usize;
                 let d = s - r;
                 count[b] += 1;
@@ -269,12 +275,15 @@ fn best_band(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usiz
             sumsq[b] = i64::from(sumsq32[b]);
         }
     } else {
+        let n = x1 - x0;
         for y in y0..y1 {
-            let srow = y * src.stride;
-            let rrow = y * rec.stride;
-            for x in x0..x1 {
-                let r = i32::from(rec.data[rrow + x]);
-                let s = i32::from(src.data[srow + x]);
+            let srow = y * src.stride + x0;
+            let rrow = y * rec.stride + x0;
+            let srowd = &src.data[srow..srow + n];
+            let rrowd = &rec.data[rrow..rrow + n];
+            for i in 0..n {
+                let r = i32::from(rrowd[i]);
+                let s = i32::from(srowd[i]);
                 let b = (r >> shift) as usize;
                 let d = i64::from(s - r);
                 count[b] += 1;
@@ -343,17 +352,24 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
             if interior {
                 let off_a = da.1 as isize * rstride as isize + da.0 as isize;
                 let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+                let n = x1 - x0;
                 for y in y0..y1 {
-                    let rrow = y * rstride;
-                    let srow = y * sstride;
-                    for x in x0..x1 {
-                        let v = i32::from(rec.data[rrow + x]);
-                        let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
-                        let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
+                    let rrow = y * rstride + x0;
+                    let srow = y * sstride + x0;
+                    let vrow = &rec.data[rrow..rrow + n];
+                    let srowd = &src.data[srow..srow + n];
+                    let a0 = rrow.wrapping_add_signed(off_a);
+                    let b0 = rrow.wrapping_add_signed(off_b);
+                    let arow = &rec.data[a0..a0 + n];
+                    let brow = &rec.data[b0..b0 + n];
+                    for i in 0..n {
+                        let v = i32::from(vrow[i]);
+                        let a = i32::from(arow[i]);
+                        let b = i32::from(brow[i]);
                         let e = 2 + (v - a).signum() + (v - b).signum();
                         let k = EDGE_CATEGORY[e as usize];
                         if k != 0 {
-                            let d = i32::from(src.data[srow + x]) - v;
+                            let d = i32::from(srowd[i]) - v;
                             let idx = k as usize - 1;
                             sums[idx] += d as $acc;
                             sumsq[idx] += (d * d) as $acc;
@@ -501,15 +517,18 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
             let mut sse: $acc = 0 as $acc;
             if params.type_idx == 1 {
                 let shift = u32::from(bit_depth - 5);
+                let n = x1 - x0;
                 for y in y0..y1 {
-                    let srow = y * sstride;
-                    let rrow = y * rstride;
-                    for x in x0..x1 {
-                        let r = i32::from(rec.data[rrow + x]);
+                    let srow = y * sstride + x0;
+                    let rrow = y * rstride + x0;
+                    let srowd = &src.data[srow..srow + n];
+                    let rrowd = &rec.data[rrow..rrow + n];
+                    for i in 0..n {
+                        let r = i32::from(rrowd[i]);
                         let b = (r >> shift) as usize;
                         let k = (b + 32 - (params.aux as usize & 31)) & 31;
                         let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
-                        let d = i32::from(src.data[srow + x]) - f;
+                        let d = i32::from(srowd[i]) - f;
                         sse += (d * d) as $acc;
                     }
                 }
@@ -520,14 +539,21 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
                 if interior {
                     let off_a = da.1 as isize * rstride as isize + da.0 as isize;
                     let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+                    let n = x1 - x0;
                     for y in y0..y1 {
-                        let srow = y * sstride;
-                        let rrow = y * rstride;
-                        for x in x0..x1 {
-                            let s = i32::from(src.data[srow + x]);
-                            let v = i32::from(rec.data[rrow + x]);
-                            let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
-                            let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
+                        let srow = y * sstride + x0;
+                        let rrow = y * rstride + x0;
+                        let srowd = &src.data[srow..srow + n];
+                        let vrow = &rec.data[rrow..rrow + n];
+                        let a0 = rrow.wrapping_add_signed(off_a);
+                        let b0 = rrow.wrapping_add_signed(off_b);
+                        let arow = &rec.data[a0..a0 + n];
+                        let brow = &rec.data[b0..b0 + n];
+                        for i in 0..n {
+                            let s = i32::from(srowd[i]);
+                            let v = i32::from(vrow[i]);
+                            let a = i32::from(arow[i]);
+                            let b = i32::from(brow[i]);
                             let e = 2 + (v - a).signum() + (v - b).signum();
                             let k = EDGE_CATEGORY[e as usize];
                             let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
