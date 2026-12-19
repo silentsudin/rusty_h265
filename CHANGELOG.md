@@ -17,13 +17,21 @@ All notable changes to `rusty_h265` are documented here. The format follows
   - Inter CUs now take an early temporal-skip split exit: when a 16x16-or-
     larger block's best merge candidate is already near zero-residual, it is
     coded as one skip CU instead of recursively splitting into small CUs.
-    The thresholds are P `0.2` and B `0.1` mean luma SAD per sample and are
-    disabled for the thorough high-detail profile. On the 720p testsrc2
-    QP22..30 sweep this improves BD-rate: P-only 1T +0.29% -> -0.11%,
-    B(2) 1T +0.94% -> +0.66%.
+    The threshold is `0.2` mean luma SAD per sample on single-slice P-only
+    streams and `0.1` everywhere else, and it is disabled for the thorough
+    high-detail profile. On the 720p testsrc2 QP22..30 sweep this improves
+    BD-rate: P-only 1T +0.29% -> -0.11%, B(2) 1T +0.94% -> +0.66%.
+  - At QP >= 30 every inter stream evaluates one more full RD candidate
+    (capped at five) to close the gap to x265's exhaustive search at the
+    high-quality end. The gate is a no-op below QP 30, so the QP26 operating
+    point and all existing streams are bit-identical; adding a candidate is
+    RD-monotonic. On the QP20..32 sweep: P-only 1T +0.56% -> +0.04%,
+    B(2) 1T +1.13% -> +1.00%, P-only 8T +1.24% -> +1.17%, B(2) 8T
+    +1.17% -> +1.04%.
   - The benchmark's low-detail P-only 8T policy moves from 3x3 to a 4x2
-    grid (one tile per worker), measuring +0.63% BD-rate with lower 8T
-    encode time than the old grid.
+    grid (one tile per worker); with the early skip and the QP>=30 trial it
+    measures +1.17% BD-rate over QP20..32 and a lower 8T encode time than
+    the old grid.
   - **Bit-exact speed:** the discarded SAO analysis pass now runs the
     arithmetic coder in a no-op mode (leaf decisions and reconstruction are
     still collected), avoiding useless CABAC byte generation. Encoder

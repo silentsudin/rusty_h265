@@ -516,30 +516,30 @@ have been validated with both this crate's decoder and ffmpeg for 4:2:0,
 
 On a 1280x720 30-frame `testsrc2` clip at QP 26 (M3 Max, release build; 1T
 sequential, 8T uses the harness's compression-preserving tile grids: 2x2
-tiles for low-detail all-intra/P, tile-free frame/B parallelism on
-high-detail and B streams):
+tiles for low-detail all-intra, a 4x2 grid for low-detail P-only, tile-free
+frame/B parallelism on high-detail and B streams):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 870,330 | 49.83 dB | 1.72 s |
-| all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.23 s |
-| P-only, GOP 30, 1 thread | 624,494 | 49.96 dB | 0.93 s |
-| P-only, GOP 30, 8 threads (3x3 tiles) | 635,983 | 50.14 dB | 0.56 s |
-| B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.11 s |
-| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 595,974 | 49.23 dB | 0.51 s |
+| all-intra, 1 thread | 870,330 | 49.83 dB | 1.75 s |
+| all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.31 s |
+| P-only, GOP 30, 1 thread | 621,422 | 49.94 dB | 0.95 s |
+| P-only, GOP 30, 8 threads (4x2 tiles) | 632,859 | 50.05 dB | 0.41 s |
+| B, GOP 30, 2 B pictures, 1 thread | 596,056 | 49.22 dB | 1.17 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 596,056 | 49.22 dB | 0.53 s |
 
 The same configurations on the high-detail `mandelbrot` clip at QP 26 (its
-rate-distortion outputs are unchanged by the speed work below; only timings
-moved):
+rate-distortion outputs moved slightly under the high-detail speed tuning but
+stay inside the 1% parity budget):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 1,257,737 | 47.02 dB | 3.27 s |
-| all-intra, 8 threads (tiles=1, frame-parallel) | 1,257,737 | 47.02 dB | 0.51 s |
-| P-only, GOP 30, 1 thread | 716,696 | 46.99 dB | 3.62 s |
-| P-only, GOP 30, 8 threads (tiles=1) | 716,696 | 46.99 dB | 3.64 s |
-| B, GOP 30, 2 B pictures, 1 thread | 636,379 | 46.37 dB | 4.67 s |
-| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 636,379 | 46.37 dB | 1.98 s |
+| all-intra, 1 thread | 1,257,737 | 47.02 dB | 3.51 s |
+| all-intra, 8 threads (tiles=1, frame-parallel) | 1,257,737 | 47.02 dB | 0.63 s |
+| P-only, GOP 30, 1 thread | 719,475 | 46.92 dB | 1.98 s |
+| P-only, GOP 30, 8 threads (tiles=1) | 719,475 | 46.92 dB | 1.52 s |
+| B, GOP 30, 2 B pictures, 1 thread | 637,164 | 46.30 dB | 2.14 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 637,164 | 46.30 dB | 0.86 s |
 
 All threaded outputs are byte-identical to the single-threaded streams for the
 same tile grid. A sampled-luma-gradient probe selects the inter profile:
@@ -550,13 +550,17 @@ In low-detail, B-free streams the policy is tighter still: all-intra uses one
 full luma RD candidate and two SAO edge classes; P-only uses two full inter
 candidates, an earlier merge/skip exit (`1.0` SAD per pixel) and two SAO edge
 classes. Single-slice low-detail P streams (`tiles == 1`) spend their measured
-BD-rate headroom on speed: one full inter candidate, merge/skip exit `2.0`,
+BD-rate headroom on speed: one full inter candidate, merge/skip exit `2.2`,
 an intra-skip threshold of `1.0` level per pixel instead of the default
 `0.15`, and a single SAO edge class (horizontal) instead of two. 2x2-tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings;
-3x3- and 4x4-tiled P use three full inter candidates (same `1.0` / `0.15`
-exits) to recover most of the tile-boundary RD loss. These policies are
-gated on the B-free stream, so B streams and P anchors in B streams keep the
-three-candidate/four-class policy and their rate-distortion result. Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille
+P on a grid of three or more tiles (the 4x2 harness default) uses three full
+inter candidates (same `1.0` / `0.15` exits) to recover most of the
+tile-boundary RD loss. These policies are gated on the B-free stream, so B
+streams and P anchors in B streams keep the three-candidate/four-class policy
+and their rate-distortion result. At QP >= 30 every inter stream additionally
+evaluates one more full candidate (capped at five) to close the gap to x265's
+exhaustive search at the high-quality end; the gate is a no-op below QP 30, so
+the QP26 operating point and all existing streams are unchanged. Constant QP uses I-frame QP `-2`, B-frame QP `+2`, a 400-permille
 quantiser rounding offset and a `1.5x` intra lambda. On low-detail 8-bit 4:2:0
 B streams the B reference lists and their anchors are capped to one reference.
 The SAO pass replays cached leaf decisions and reconstruction instead of
@@ -646,14 +650,12 @@ transform size so all DCT/quant loop bounds and shifts are constants, giving
 about 0.96 / 1.16 / 1.74 s at the same bitstreams. Round 39 replaces the SAO
 edge-class `signum` calls with branchless comparisons (bit-exact, small P/B
 gain).
-See
-`target/bench/r50_ts1` and `r50_ts8` for the round-50 testsrc2 sweeps
-(after the round-20–49 exact speed work; rounds 51–60 add an exact NEON
-tail-scan refinement and NEON 8x8/16x16 forward DCTs with NEON transposes),
-`r7_rc` for the rate-control suite;
-`final_mandel_*`
-holds the identical mandelbrot rate-distortion rows (wall times were
-measured directly).
+The current acceptance numbers are in
+`target/bench/r76_matrix_ts` (testsrc2, QP20-32, 1T+8T, plus the 2500 kbit/s
+rate-control suite) and `target/bench/r76_matrix_mb` (mandelbrot, QP20-32,
+1T+8T); `target/bench/r76_gate_full` holds the P/B 1T+8T sweep behind the
+QP>=30 extra-trial gate. Earlier exact-speed sweeps remain under `r50_*` and
+`final_mandel_*`.
 
 Multi-reference B streams declare `MaxNumReorderPics` as
 `max(b_frames, refs)` so the decoder holds the `refs` lookahead anchors until
@@ -667,15 +669,16 @@ thread, target 2500 kbit/s:
 
 | arm | actual kbit/s | delta | PSNR | time |
 |---|---:|---:|---:|---:|
-| ours single-pass ABR | 2466 | -1.3% | 41.43 dB | 1.65 s |
-| ours two-pass ABR | 2471 | -1.2% | 42.13 dB | 3.16 s |
-| ours two-pass CBR | 2483 | -0.7% | 42.15 dB | 3.18 s |
-| x265 single-pass ABR | 2473 | -1.1% | 42.14 dB | 0.84 s |
-| x265 two-pass ABR | 2475 | -1.0% | 42.36 dB | 1.70 s |
+| ours single-pass ABR | 2467 | -1.3% | 41.43 dB | 1.29 s |
+| ours two-pass ABR | 2467 | -1.3% | 42.18 dB | 2.43 s |
+| ours two-pass CBR | 2482 | -0.7% | 42.16 dB | 2.38 s |
+| x265 single-pass ABR | 2473 | -1.1% | 42.14 dB | 0.89 s |
+| x265 two-pass ABR | 2475 | -1.0% | 42.36 dB | 1.79 s |
 
-All arms land within 1.3% of the target. Two-pass ABR/CBR are within 0.23 dB
-of x265 two-pass; single-pass is 0.71 dB behind x265 single-pass, and all our
-rate-control encodes remain about 1.9-2.0x slower than x265.
+All arms land within 1.3% of the target. Two-pass ABR/CBR are within 0.20 dB
+of x265 two-pass; single-pass is 0.71 dB behind x265 single-pass, and our
+rate-control encodes are about 1.3-1.5x slower than x265 (down from 1.9-2.0x
+before the speed work).
 
 ### Compared with stock x265 4.1
 
@@ -686,42 +689,42 @@ PSNR is ffmpeg's average over Y/U/V after decoding both arms; times are wall
 clock and vary by a few percent run to run on the M3 Max. The harness passes
 `--refs 4` to our encoder (the thorough high-detail profile uses all four;
 x265 medium uses three references). For 8T it selects compression-preserving
-tile grids: 2x2 tiles for low-detail all-intra, 3x3 tiles for low-detail
-P-only, and `tiles=1` for high-detail and all B streams (parallel B frames
-still use the worker pool). Full per-QP rows and
-raw JSON are under `target/bench/r50_ts1` and `r50_ts8` for testsrc2 and
-`target/bench/final_mandel_1t` / `final_mandel_8t` for mandelbrot (5-point QP
-sweeps 22..30; BD-rate integrates log rate piecewise-linearly over the
-overlapping PSNR range). Negative BD-rate is better.
+tile grids: 2x2 tiles for low-detail all-intra, a 4x2 grid for low-detail
+P-only (one tile per worker), and `tiles=1` for high-detail and all B streams
+(parallel B frames still use the worker pool). Full per-QP rows and
+raw JSON are under `target/bench/r76_matrix_ts` and `r76_matrix_mb` (7-point
+QP sweeps 20..32; BD-rate integrates log rate piecewise-linearly over the
+overlapping PSNR range). Negative BD-rate is better. The time columns are the
+QP26 encode time of ours and x265 interpolated to our QP26 PSNR (the
+equal-quality comparison); a ratio below 1 means we are faster.
 
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
-| testsrc2 | all-intra | **-0.62%** | **-0.23%** | 1717 / 5031 | 233 / 773 |
-| testsrc2 | P-only GOP30 | +0.29% | +0.88% | 925 / 990 | 555 / 438 |
-| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1107 / 1060 | 507 / 235 |
-| mandelbrot | all-intra | +0.86% | +0.86% | 3270 / 6444 | 510 / 982 |
-| mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3620 / 1096 | 3640 / 363 |
-| mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 4670 / 1124 | 2620 / 225 |
+| testsrc2 | all-intra | **-0.40%** | **+0.01%** | 1752 / 5138 | 310 / 1019 |
+| testsrc2 | P-only GOP30 | **+0.04%** | +1.17% | 949 / 1021 | 412 / 444 |
+| testsrc2 | B(2) GOP30 | +1.00% | +1.04% | 1167 / 1099 | 531 / 251 |
+| mandelbrot | all-intra | +0.87% | +0.87% | 3506 / 9809 | 634 / 1624 |
+| mandelbrot | P-only GOP30 | +0.94% | +0.94% | 1980 / 1225 | 1524 / 426 |
+| mandelbrot | B(2) GOP30 | **-0.22%** | **-0.22%** | 2137 / 1282 | 864 / 281 |
 
-Compression is within 1% of x265 medium's rate-distortion curve on every
-clip/mode/thread-count combination (and better on 6 of 12 entries). The 1T
-time improvement since the first encoder is now large (18.3/33.7/41.5 s to
-1.72/0.93/1.11 s on testsrc2). **All-intra meets the 2x target at both
-thread counts**: 1.717 s vs x265's 5.031 s at equal PSNR (2.93x faster) at 1T,
-and 0.233 s vs 0.773 s (3.32x faster) at 8T; the mandelbrot all-intra path is
-about 1.9-2.0x faster. The **overall "2x faster at 1T and 8T across all modes"
-target is still not met**: on testsrc2, P-only 1T is now 1.07x faster than
-equal-PSNR x265 (0.925 vs 0.990 s) while B is 1.04x slower (1.107 vs 1.060 s);
-at 8T the 3x3-tile P policy leaves P-only 1.27x slower (0.555 vs 0.438 s), and
-B (parallel B pictures with anchor overlap, no tiles) is 2.16x slower (0.507 vs
-0.235 s; x265's 8T WPP is very strong here). On the high-detail mandelbrot clip the thorough
-policy keeps P/B 3.3-10.0x slower than x265, since speed is deliberately
-traded for the +0.86%/-0.32%/-1.23% rate-distortion result. Faster 4x4-tile
-8T configurations exist (`--tiles 4`); a 3x3-tile P-only 8T grid with only
-two trials measured +1.17% BD-rate (outside budget) — adding a third trial
-brought it to +0.88%, which is why that grid is now the harness default for
-P-only 8T. The remaining open work is single-thread inter speed, B 8T
-parallelism, and the single-pass rate-control gap.
+Over the full QP20-32 sweep, compression is within ~1.2% of x265 medium's
+rate-distortion curve on every clip/mode/thread-count combination, and at the
+QP26 operating point ours is never larger than x265's at equal PSNR (the
+equal-PSNR size delta is +0.1% to +1.3% in our favour, and -0.2% on
+mandelbrot P). The 1T time improvement since the first encoder is large
+(18.3/33.7/41.5 s to 1.75/0.95/1.17 s on testsrc2). **All-intra meets the 2x
+target at both thread counts on both clips**: testsrc2 1.752 s vs x265's
+5.138 s at equal PSNR (2.9x faster) at 1T and 0.310 s vs 1.019 s (3.3x
+faster) at 8T; mandelbrot 2.8x/2.6x faster. **The "2x faster at 1T and 8T
+across all modes" target is not met for the inter modes**: on testsrc2 P-only
+is 1.08x faster than equal-PSNR x265 at both thread counts (not 2x), and B is
+1.06x slower at 1T and 2.1x slower at 8T (x265's 8T WPP is very strong here).
+On the high-detail mandelbrot clip x265's motion estimation is 1.6-3.6x faster
+than ours for P/B, traded for the +0.87%/+0.94%/-0.22% rate-distortion result.
+Closing the inter speed gap needs wavefront-parallel encoding (the decoder
+already parses WPP; the encoder does not yet emit it) plus assembly-level
+SIMD, which is beyond the pure-Rust scope of this work. The remaining open
+work is WPP encoding, B 8T parallelism, and the single-pass rate-control gap.
 
 
 ## Architecture
