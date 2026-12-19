@@ -835,6 +835,14 @@ impl Pic<'_> {
     ) -> u64 {
         debug_assert_eq!(N * N, NN);
         debug_assert!(levels_out.len() >= NN && recon_out.len() >= NN);
+        // An exactly zero residual quantises to all-zero levels and
+        // reconstructs as the prediction itself inside the bit-depth range;
+        // skipping the forward transform for those blocks is bit-exact.
+        if residual[..NN].iter().all(|&r| r == 0) {
+            levels_out[..NN].fill(0);
+            recon_out[..NN].copy_from_slice(&pred[..NN]);
+            return 0;
+        }
         let mut tmp = [0i32; NN];
         Self::forward_quant(residual, N, q_dequant, kind, &mut tmp, &mut levels_out[..NN]);
         let max = (1i32 << bit_depth) - 1;

@@ -213,6 +213,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   QP26 time drops from 1.196 s to 0.761 s (equal-PSNR x265 3.28x slower
   instead of 5.16x), BD-rate unchanged at +0.96%; single-thread streams are
   untouched.
+- **Round-15 zero-residual transform skip (bit-exact):** `quant_recon` now
+  detects exactly all-zero residuals before the forward transform, writes
+  zero levels and returns the prediction as reconstruction. testsrc2 QP26
+  1T encode times fall from 2.47/1.43/1.64 s to 2.21/1.28/1.49 s
+  (AI/P/B), and 8T B falls to 0.694 s; all streams stay byte-identical
+  (`target/bench/r15_ts1`, `r15_ts8`).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
