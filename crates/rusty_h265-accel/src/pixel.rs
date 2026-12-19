@@ -2242,3 +2242,58 @@ mod bench_combine {
         }
     }
 }
+
+#[cfg(test)]
+mod split_grad_tests {
+    use super::*;
+
+    fn lcg(s: &mut u32) -> u32 {
+        *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *s
+    }
+
+    fn reference(src: &[u16], stride: usize, x0: usize, y0: usize, size: usize, threshold: u32) -> (u32, u32, u32, bool) {
+        let mut sum = 0u32;
+        let mut max = 0u32;
+        for y in 0..size {
+            let cur = &src[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + size];
+            for x in 0..size - 1 {
+                let dh = cur[x].abs_diff(cur[x + 1]);
+                sum += u32::from(dh);
+                max = max.max(u32::from(dh));
+            }
+            if y + 1 < size {
+                let nr = &src[(y0 + y + 1) * stride + x0..(y0 + y + 1) * stride + x0 + size];
+                for x in 0..size {
+                    let dv = cur[x].abs_diff(nr[x]);
+                    sum += u32::from(dv);
+                    max = max.max(u32::from(dv));
+                }
+            }
+            if max > threshold {
+                return (0, 0, 0, true);
+            }
+        }
+        (sum, (2 * size * (size - 1)) as u32, max, false)
+    }
+
+    #[test]
+    fn split_grad_matches_scalar() {
+        let mut st = 0x55aa_1234u32;
+        let stride = 64usize;
+        let mut src = vec![0u16; stride * stride];
+        for v in &mut src {
+            *v = (lcg(&mut st) % 256) as u16;
+        }
+        for size in [8usize, 16, 32] {
+            for &(x0, y0) in &[(0usize, 0usize), (8, 8), (16, 16), (stride - size, stride - size)] {
+                let full = reference(&src, stride, x0, y0, size, u32::MAX);
+                assert_eq!(split_grad_8bit(&src, stride, x0, y0, size, u32::MAX), full);
+                // Thresholds around the actual row maxima exercise the early exit.
+                for thr in [0u32, 1, 16, full.2.saturating_sub(1), full.2] {
+                    assert_eq!(split_grad_8bit(&src, stride, x0, y0, size, thr), reference(&src, stride, x0, y0, size, thr));
+                }
+            }
+        }
+    }
+}

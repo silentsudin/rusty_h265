@@ -301,3 +301,104 @@ unsafe fn fdct16_neon(res: &[i32], coef: &mut [i32]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DCT_BASE: [i16; 33] = [
+        64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0,
+    ];
+
+    fn build_dct32() -> [[i16; 32]; 32] {
+        let mut m = [[0i16; 32]; 32];
+        for (k, row) in m.iter_mut().enumerate() {
+            for (n, slot) in row.iter_mut().enumerate() {
+                let a = ((2 * n + 1) * k) % 128;
+                *slot = if k == 0 {
+                    64
+                } else if a <= 32 {
+                    DCT_BASE[a]
+                } else if a <= 64 {
+                    -DCT_BASE[64 - a]
+                } else if a <= 96 {
+                    -DCT_BASE[a - 64]
+                } else {
+                    DCT_BASE[128 - a]
+                };
+            }
+        }
+        m
+    }
+
+    /// Two-pass direct matrix product with wrapping i32: the same transform
+    /// the recursive butterfly computes.
+    fn reference(res: &[i32], n: usize) -> Vec<i32> {
+        let tab = build_dct32();
+        let step = 32 / n;
+        let mut tmp = vec![0i32; n * n];
+        for k in 0..n {
+            for x in 0..n {
+                let mut sum = 0i32;
+                for y in 0..n {
+                    sum = sum.wrapping_add(i32::from(tab[k * step][y]).wrapping_mul(res[y * n + x]));
+                }
+                tmp[k * n + x] = sum;
+            }
+        }
+        let mut out = vec![0i32; n * n];
+        for k in 0..n {
+            for l in 0..n {
+                let mut sum = 0i32;
+                for x in 0..n {
+                    sum = sum.wrapping_add(tmp[k * n + x].wrapping_mul(i32::from(tab[l * step][x])));
+                }
+                out[k * n + l] = sum;
+            }
+        }
+        out
+    }
+
+    fn lcg(s: &mut u32) -> u32 {
+        *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *s
+    }
+
+    #[test]
+    fn fdct8_matches_reference() {
+        let mut st = 0x1234_5678u32;
+        for _ in 0..8 {
+            let res: Vec<i32> = (0..64).map(|_| (lcg(&mut st) % 2049) as i32 - 1024).collect();
+            let mut coef = [0i32; 64];
+            if fdct8(&res, &mut coef) {
+                assert_eq!(coef.to_vec(), reference(&res, 8));
+            }
+        }
+    }
+
+    #[test]
+    fn fdct16_matches_reference() {
+        let mut st = 0x9abc_def1u32;
+        for _ in 0..4 {
+            let res: Vec<i32> = (0..256).map(|_| (lcg(&mut st) % 4097) as i32 - 2048).collect();
+            let mut coef = [0i32; 256];
+            if fdct16(&res, &mut coef) {
+                assert_eq!(coef.to_vec(), reference(&res, 16));
+            }
+        }
+    }
+
+    #[test]
+    fn fdct_zero_is_zero() {
+        let res = [0i32; 64];
+        let mut coef = [1i32; 64];
+        if fdct8(&res, &mut coef) {
+            assert!(coef.iter().all(|&c| c == 0));
+        }
+        let res = [0i32; 256];
+        let mut coef = [1i32; 256];
+        if fdct16(&res, &mut coef) {
+            assert!(coef.iter().all(|&c| c == 0));
+        }
+    }
+}

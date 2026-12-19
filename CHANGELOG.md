@@ -428,6 +428,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   `transpose4` helper is gated behind `feature = "simd"` + aarch64 so
   no-default-features builds keep compiling (verified by the scalar test
   suite).
+- **Round-69 kernel regression tests:** added accel unit tests pinning the
+  NEON forward DCT kernels against an independent two-pass direct-matrix
+  reference (`fdct8_matches_reference`, `fdct16_matches_reference`,
+  `fdct_zero_is_zero`) and the NEON split-gradient scan against a scalar
+  reference across sizes 8/16/32, interior/edge positions and early-exit
+  thresholds (`split_grad_matches_scalar`). No encoder output changes.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
