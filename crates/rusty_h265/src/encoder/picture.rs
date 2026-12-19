@@ -3145,7 +3145,11 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         // RD result. B pictures and high-detail content keep all four.
         let low_detail_420 = h.bit_depth_luma == 8 && h.chroma_format_idc == 1 && luma_activity(&src[0], h.bit_depth_luma) <= HIGH_DETAIL_ACTIVITY;
         let edge_aux = if low_detail_420 && h.max_num_reorder_pics == 0 && matches!(spec.kind, SliceKind::I | SliceKind::P) {
-            2
+            if spec.kind == SliceKind::P && h.tiles == 1 {
+                1
+            } else {
+                2
+            }
         } else {
             4
         };

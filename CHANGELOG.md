@@ -243,6 +243,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   at 1T (AI/P/B) and 0.279/0.772/0.675 s at 8T. All-intra is 2.36x (1T) and
   2.80x (8T) faster than equal-PSNR x265; P/B remain 1.23x/1.35x slower at
   1T and 1.77x/2.91x slower at 8T.
+- **Round-22 single-slice P one-edge-class SAO:** low-detail single-slice
+  P-only streams now search only the horizontal SAO edge class instead of
+  horizontal+vertical, spending part of the P-only RD margin for speed.
+  testsrc2 P-only 1T BD-rate moves from -0.23% to **+0.42%** (still inside
+  the 1% budget) and QP26 time falls from 1.222 s to 1.174 s
+  (`target/bench/r22_p1edge`); tiled P, B streams and all-intra are unchanged.
+  Adding intra-skip 1.2 to the mix measured +0.82% BD with only ~1% more
+  speed, so it was not adopted.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

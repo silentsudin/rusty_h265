@@ -519,7 +519,7 @@ high-detail and B streams):
 |---|---|---|---|
 | all-intra, 1 thread | 870,330 | 49.83 dB | 2.14 s |
 | all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.28 s |
-| P-only, GOP 30, 1 thread | 625,111 | 50.03 dB | 1.22 s |
+| P-only, GOP 30, 1 thread | 625,679 | 49.94 dB | 1.17 s |
 | P-only, GOP 30, 8 threads (3x3 tiles) | 635,983 | 50.14 dB | 0.77 s |
 | B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.43 s |
 | B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B + anchor overlap) | 595,974 | 49.23 dB | 0.68 s |
@@ -547,8 +547,8 @@ full luma RD candidate and two SAO edge classes; P-only uses two full inter
 candidates, an earlier merge/skip exit (`1.0` SAD per pixel) and two SAO edge
 classes. Single-slice low-detail P streams (`tiles == 1`) spend their measured
 BD-rate headroom on speed: one full inter candidate, merge/skip exit `2.0`,
-and an intra-skip threshold of `1.0` level per pixel instead of the default
-`0.15`. 2x2-tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings;
+an intra-skip threshold of `1.0` level per pixel instead of the default
+`0.15`, and a single SAO edge class (horizontal) instead of two. 2x2-tiled 8T P keeps the two-candidate / `1.0` / `0.15` settings;
 3x3- and 4x4-tiled P use three full inter candidates (same `1.0` / `0.15`
 exits) to recover most of the tile-boundary RD loss. These policies are
 gated on the B-free stream, so B streams and P anchors in B streams keep the
@@ -618,8 +618,9 @@ drop by about 2% (1.26 -> 1.23 s and 1.46 -> 1.44 s), streams unchanged.
 Round 18 caches the `SeqTables` z-scan/tile-id tables per worker thread across
 the filter passes and pictures (validated by `SeqTables::matches`, rebuilt on
 geometry change), giving another ~1% on 1T P/B with identical streams. See
-`target/bench/r19_ts1` and `r19_ts8` for the round-19 testsrc2 sweeps,
-`r7_rc` for the rate-control suite; `final_mandel_*`
+`target/bench/r19_ts1` and `r19_ts8` for the round-19 testsrc2 sweeps
+(P-only 1T updated by `r22_p1edge` after the round-22 one-edge-class SAO
+change), `r7_rc` for the rate-control suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).
 
@@ -657,7 +658,7 @@ x265 medium uses three references). For 8T it selects compression-preserving
 tile grids: 2x2 tiles for low-detail all-intra, 3x3 tiles for low-detail
 P-only, and `tiles=1` for high-detail and all B streams (parallel B frames
 still use the worker pool). Full per-QP rows and
-raw JSON are under `target/bench/r19_ts1` and `r19_ts8` for testsrc2 and
+raw JSON are under `target/bench/r19_ts1`, `r19_ts8` and `r22_p1edge` for testsrc2 and
 `target/bench/final_mandel_1t` / `final_mandel_8t` for mandelbrot (5-point QP
 sweeps 22..30; BD-rate integrates log rate piecewise-linearly over the
 overlapping PSNR range). Negative BD-rate is better.
@@ -665,21 +666,21 @@ overlapping PSNR range). Negative BD-rate is better.
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
 | testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2135 / 5099 | 279 / 777 |
-| testsrc2 | P-only GOP30 | **-0.23%** | +0.88% | 1222 / 942 | 772 / 409 |
+| testsrc2 | P-only GOP30 | +0.42% | +0.88% | 1174 / 947 | 772 / 409 |
 | testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1429 / 994 | 675 / 222 |
 | mandelbrot | all-intra | +0.86% | +0.86% | 3270 / 6444 | 510 / 982 |
 | mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3620 / 1096 | 3640 / 363 |
 | mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 4670 / 1124 | 2620 / 225 |
 
 Compression is within 1% of x265 medium's rate-distortion curve on every
-clip/mode/thread-count combination (and better on 7 of 12 entries). The 1T
+clip/mode/thread-count combination (and better on 6 of 12 entries). The 1T
 time improvement since the first encoder is now large (18.3/33.7/41.5 s to
 2.14/1.22/1.43 s on testsrc2). **All-intra now meets the 2x target at both
 thread counts**: 2.135 s vs x265's 5.033 s at equal PSNR (2.36x faster) at 1T,
 and 0.279 s vs 0.782 s (2.80x faster) at 8T; the mandelbrot all-intra path is
 about 1.9-2.0x faster. The **overall "2x faster at 1T and 8T across all modes"
-target is still not met**: on testsrc2, P-only and B are 1.23x and 1.35x
-slower at 1T (equal-PSNR x265 times 0.993/1.056 s vs our 1.222/1.429 s); at 8T
+target is still not met**: on testsrc2, P-only and B are 1.18x and 1.35x
+slower at 1T (equal-PSNR x265 times 0.989/1.056 s vs our 1.174/1.429 s); at 8T
 the 3x3-tile P policy leaves P-only 1.77x slower (0.772 vs 0.436 s), and B
 (parallel B pictures with anchor overlap, no tiles) is 2.91x slower (0.675 vs
 0.232 s; x265's 8T WPP is very strong here). On the high-detail mandelbrot clip the thorough
