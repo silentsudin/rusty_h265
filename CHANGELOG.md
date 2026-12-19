@@ -376,6 +376,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   byte-identical; A/B QP26 1T gives a small P/B improvement (P about
   0.96 s, B about 1.14-1.15 s) and all-intra is unchanged. An 8-bit
   `luma_activity` fast path was also measured and reverted as neutral.
+- **Round-49 NEON gradient scan for the quadtree split test (bit-exact):** a
+  new `accel::pixel::split_grad_8bit` computes the horizontal+vertical
+  neighbour absolute-difference sum, count and maximum for an 8-bit block
+  using NEON row chunks on aarch64 (scalar fallback elsewhere), preserving
+  the per-row edge early exit; `want_split` calls it for its 8-bit path.
+  Streams are byte-identical; A/B QP26 1T moves P-only 0.96 -> 0.92 s,
+  B(2) 1.15 -> 1.10-1.11 s and all-intra 1.75 -> 1.72-1.74 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

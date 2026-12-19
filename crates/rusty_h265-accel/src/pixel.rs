@@ -2084,6 +2084,97 @@ pub fn sad_u16(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize,
     sum
 }
 
+/// Sum, count and maximum of horizontal+vertical neighbour absolute
+/// differences for an 8-bit `size x size` luma block, used by the encoder's
+/// quadtree split test. `over` is true once a processed row's maximum exceeds
+/// `threshold`; the caller may then split immediately without reading the
+/// rest of the block (matching the scalar early-exit semantics).
+pub fn split_grad_8bit(src: &[u16], stride: usize, x0: usize, y0: usize, size: usize, threshold: u32) -> (u32, u32, u32, bool) {
+    debug_assert!(size >= 8 && size % 8 == 0);
+    debug_assert!(src.len() >= (y0 + size - 1) * stride + x0 + size);
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        // SAFETY: caller guarantees a `size x size` block fits; the helper
+        // only loads inside that block (the horizontal vector chunks stop
+        // before the last sample; the tail is scalar).
+        return unsafe { split_grad_8bit_neon(src, stride, x0, y0, size, threshold) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut sum = 0u32;
+        let mut max = 0u32;
+        for y in 0..size {
+            let cur = &src[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + size];
+            for x in 0..size - 1 {
+                let dh = cur[x].abs_diff(cur[x + 1]);
+                sum += u32::from(dh);
+                max = max.max(u32::from(dh));
+            }
+            if y + 1 < size {
+                let nr = &src[(y0 + y + 1) * stride + x0..(y0 + y + 1) * stride + x0 + size];
+                for x in 0..size {
+                    let dv = cur[x].abs_diff(nr[x]);
+                    sum += u32::from(dv);
+                    max = max.max(u32::from(dv));
+                }
+            }
+            if max > threshold {
+                return (0, 0, 0, true);
+            }
+        }
+        (sum, (2 * size * (size - 1)) as u32, max, false)
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn split_grad_8bit_neon(src: &[u16], stride: usize, x0: usize, y0: usize, size: usize, threshold: u32) -> (u32, u32, u32, bool) {
+    use std::arch::aarch64::*;
+    let base = src.as_ptr();
+    let mut sumv = vdupq_n_u32(0);
+    let mut maxv = vdupq_n_u16(0);
+    let mut sum_tail = 0u32;
+    let mut max_tail = 0u16;
+    let hchunks = (size - 1) / 8;
+    let vchunks = size / 8;
+    for y in 0..size {
+        let cur = unsafe { base.add((y0 + y) * stride + x0) };
+        let mut row_max = vdupq_n_u16(0);
+        for c in 0..hchunks {
+            let idx = c * 8;
+            let a = unsafe { vld1q_u16(cur.add(idx)) };
+            let b = unsafe { vld1q_u16(cur.add(idx + 1)) };
+            let d = vabdq_u16(a, b);
+            sumv = vpadalq_u16(sumv, d);
+            row_max = vmaxq_u16(row_max, d);
+        }
+        for i in hchunks * 8..size - 1 {
+            let d = unsafe { *cur.add(i) }.abs_diff(unsafe { *cur.add(i + 1) });
+            sum_tail += u32::from(d);
+            max_tail = max_tail.max(d);
+        }
+        if y + 1 < size {
+            let nr = unsafe { base.add((y0 + y + 1) * stride + x0) };
+            for c in 0..vchunks {
+                let idx = c * 8;
+                let a = unsafe { vld1q_u16(cur.add(idx)) };
+                let b = unsafe { vld1q_u16(nr.add(idx)) };
+                let d = vabdq_u16(a, b);
+                sumv = vpadalq_u16(sumv, d);
+                row_max = vmaxq_u16(row_max, d);
+            }
+        }
+        let rmax = vmaxvq_u16(row_max);
+        if u32::from(rmax) > threshold || u32::from(max_tail) > threshold {
+            return (0, 0, 0, true);
+        }
+        maxv = vmaxq_u16(maxv, row_max);
+    }
+    let sum = vaddvq_u32(sumv) + sum_tail;
+    let max = u32::from(vmaxvq_u16(maxv)).max(u32::from(max_tail));
+    (sum, (2 * size * (size - 1)) as u32, max, false)
+}
+
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 unsafe fn sad_u16_neon(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {

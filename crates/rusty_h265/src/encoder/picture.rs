@@ -2757,42 +2757,12 @@ impl Pic<'_> {
         if self.h.bit_depth_luma <= 8 {
             // 8-bit fast path: every difference is at most 255 and a block
             // contributes at most 2*1024*255 < 2^19, so u32 accumulation is
-            // exact. Row slices let the compiler drop repeated bounds checks.
-            let mut sum32 = 0u32;
-            let mut count32 = 0u32;
-            let mut max32 = 0u32;
-            for y in y0..y1 {
-                let row = &plane.data[y * stride..y * stride + x1];
-                let cur = &row[x0..x1];
-                let next_row = if y + 1 < y1 { Some(&plane.data[(y + 1) * stride + x0..(y + 1) * stride + x1]) } else { None };
-                if let Some(nr) = next_row {
-                    for x in 0..size - 1 {
-                        let c = u32::from(cur[x]);
-                        let dh = c.abs_diff(u32::from(cur[x + 1]));
-                        let dv = c.abs_diff(u32::from(nr[x]));
-                        sum32 += dh + dv;
-                        max32 = max32.max(dh).max(dv);
-                        count32 += 2;
-                    }
-                    let c = u32::from(cur[size - 1]);
-                    let dv = c.abs_diff(u32::from(nr[size - 1]));
-                    sum32 += dv;
-                    max32 = max32.max(dv);
-                    count32 += 1;
-                    if u64::from(max32) > edge_threshold {
-                        return true;
-                    }
-                } else {
-                    for x in 0..size - 1 {
-                        let dh = u32::from(cur[x]).abs_diff(u32::from(cur[x + 1]));
-                        sum32 += dh;
-                        max32 = max32.max(dh);
-                        count32 += 1;
-                    }
-                    if u64::from(max32) > edge_threshold {
-                        return true;
-                    }
-                }
+            // exact. The accel helper vectorises the row scan where available
+            // and preserves the per-row edge early exit.
+            let thr = edge_threshold.min(u64::from(u32::MAX)) as u32;
+            let (sum32, count32, max32, over) = accel::pixel::split_grad_8bit(&plane.data, stride, x0, y0, size, thr);
+            if over {
+                return true;
             }
             sum = u64::from(sum32);
             count = u64::from(count32);
