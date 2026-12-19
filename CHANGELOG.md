@@ -163,6 +163,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   merge re-evaluation. testsrc2 1T times drop to 2.75/1.72/1.83 s
   (AI/P/B) and 8T to 0.334/1.222/1.398 s; all-intra is 2.37x faster than
   x265 at 8T and 1.90x at 1T. Rate-control times improve to 1.82/3.51/3.52 s.
+- **Round-5 bit-exact encoder tuning:** NEON 8x8 transpose for the transposed
+  angular intra kernel, linear-time top-k selection for luma/4x4 intra
+  candidate ranking, and cached per-size DCT row norms. testsrc2 all-intra
+  1T drops to 2.595 s (2.01x faster than x265 at equal PSNR); 8T remains
+  2.37x faster. P/B outputs are unchanged. A 3x3-tile P-only 8T option was
+  measured at +1.17% BD-rate and rejected to keep the 1% compression budget.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

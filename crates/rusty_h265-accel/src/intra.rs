@@ -978,12 +978,63 @@ mod arm {
         unsafe { vst1_u16(row, vreinterpret_u16_s16(r)) };
     }
 
+    /// Transpose an 8x8 u16 tile from `src` (row stride `src_stride`) to
+    /// `dst` (row stride `dst_stride`) with NEON zip/trn stages.
+    ///
+    /// # Safety
+    /// Both blocks must be 8x8 sample footprints at their strides; `src` and
+    /// `dst` must not overlap.
+    #[target_feature(enable = "neon")]
+    unsafe fn transpose8x8_neon(dst: *mut u16, dst_stride: usize, src: *const u16, src_stride: usize) {
+        let r0 = unsafe { vld1q_u16(src) };
+        let r1 = unsafe { vld1q_u16(src.add(src_stride)) };
+        let r2 = unsafe { vld1q_u16(src.add(2 * src_stride)) };
+        let r3 = unsafe { vld1q_u16(src.add(3 * src_stride)) };
+        let r4 = unsafe { vld1q_u16(src.add(4 * src_stride)) };
+        let r5 = unsafe { vld1q_u16(src.add(5 * src_stride)) };
+        let r6 = unsafe { vld1q_u16(src.add(6 * src_stride)) };
+        let r7 = unsafe { vld1q_u16(src.add(7 * src_stride)) };
+        let a0 = vtrn1q_u16(r0, r1);
+        let a1 = vtrn2q_u16(r0, r1);
+        let a2 = vtrn1q_u16(r2, r3);
+        let a3 = vtrn2q_u16(r2, r3);
+        let a4 = vtrn1q_u16(r4, r5);
+        let a5 = vtrn2q_u16(r4, r5);
+        let a6 = vtrn1q_u16(r6, r7);
+        let a7 = vtrn2q_u16(r6, r7);
+        let b0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+        let b1 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+        let b2 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+        let b3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+        let b4 = vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+        let b5 = vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+        let b6 = vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+        let b7 = vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+        let c0 = vtrn1q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
+        let c4 = vtrn2q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
+        let c1 = vtrn1q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
+        let c5 = vtrn2q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
+        let c2 = vtrn1q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
+        let c6 = vtrn2q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
+        let c3 = vtrn1q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
+        let c7 = vtrn2q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
+        unsafe { vst1q_u16(dst, vreinterpretq_u16_u64(c0)) };
+        unsafe { vst1q_u16(dst.add(dst_stride), vreinterpretq_u16_u64(c1)) };
+        unsafe { vst1q_u16(dst.add(2 * dst_stride), vreinterpretq_u16_u64(c2)) };
+        unsafe { vst1q_u16(dst.add(3 * dst_stride), vreinterpretq_u16_u64(c3)) };
+        unsafe { vst1q_u16(dst.add(4 * dst_stride), vreinterpretq_u16_u64(c4)) };
+        unsafe { vst1q_u16(dst.add(5 * dst_stride), vreinterpretq_u16_u64(c5)) };
+        unsafe { vst1q_u16(dst.add(6 * dst_stride), vreinterpretq_u16_u64(c6)) };
+        unsafe { vst1q_u16(dst.add(7 * dst_stride), vreinterpretq_u16_u64(c7)) };
+    }
+
     /// NEON transposed angular prediction for modes below 18. The arithmetic
     /// is the existing NEON row kernel; rows are written row-major into a
-    /// stack block and then transposed while copying to `dst`, which is what
-    /// the scalar column-major loop did one multiply-add at a time. For 4x4
-    /// the row kernel uses four-lane i16 arithmetic and the transpose is a
-    /// handful of scalar copies so no large scratch block has to be cleared.
+    /// stack block and then transposed in 8x8 NEON tiles while copying to
+    /// `dst`, which is what the scalar column-major loop did one multiply-add
+    /// at a time. For 4x4 the row kernel uses four-lane i16 arithmetic and the
+    /// transpose is a handful of scalar copies so no large scratch block has
+    /// to be cleared.
     ///
     /// # Safety
     /// As the SSE2 twin: `dst` is an n x n block at `dst_stride`, `refb`
@@ -1012,10 +1063,16 @@ mod arm {
         let mut tmp = std::mem::MaybeUninit::<[u16; 1024]>::uninit();
         let base = tmp.as_mut_ptr() as *mut u16;
         unsafe { angular_neon(base, n, n, refb, off, angle) };
-        for i in 0..n {
-            for j in 0..n {
-                unsafe { *dst.add(j * dst_stride + i) = *base.add(i * n + j) };
+        let mut j0 = 0usize;
+        while j0 < n {
+            let mut i0 = 0usize;
+            while i0 < n {
+                // Source tile rows i0..i0+8, columns j0..j0+8; its transpose
+                // lands at destination rows j0..j0+8, columns i0..i0+8.
+                unsafe { transpose8x8_neon(dst.add(j0 * dst_stride + i0), dst_stride, base.add(i0 * n + j0), n) };
+                i0 += 8;
             }
+            j0 += 8;
         }
     }
 }

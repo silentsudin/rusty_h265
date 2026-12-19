@@ -733,11 +733,23 @@ impl Pic<'_> {
         // (the table is a sampled 32-point matrix), and using the exact norm
         // is what makes the forward transform the inverse of `itx`'s two
         // passes to within rounding.
-        let mut norms_u = [0i64; 32];
-        for (k, nu) in norms_u.iter_mut().enumerate().take(n) {
-            let tk = &DCT32[k * step];
-            *nu = (0..n).map(|j| i64::from(tk[j]) * i64::from(tk[j])).sum();
-        }
+        // Row norms depend only on the transform length. They used to be
+        // summed again on every block (n^2 multiplications per trial); cache
+        // them once for all six sizes.
+        static DCT_NORMS: std::sync::OnceLock<[[i64; 32]; 6]> = std::sync::OnceLock::new();
+        let norms_all = DCT_NORMS.get_or_init(|| {
+            let mut table = [[0i64; 32]; 6];
+            for (lg, row) in table.iter_mut().enumerate().skip(1) {
+                let n = 1usize << lg;
+                let step = 32 / n;
+                for (k, nu) in row.iter_mut().enumerate().take(n) {
+                    let tk = &DCT32[k * step];
+                    *nu = (0..n).map(|j| i64::from(tk[j]) * i64::from(tk[j])).sum();
+                }
+            }
+            table
+        });
+        let norms_u = &norms_all[log2n as usize];
         // `itx::inverse_transform` applies T^T d T with shifts 7 and 20-bd;
         // dequant supplies 16*scale/2^(bd+log2n-5), so the round trip is
         // r' = c * scale / 2^(log2n+18) * (T^T c T); with T T^T diagonal
@@ -929,7 +941,18 @@ impl Pic<'_> {
             ranked[ranked_len] = (metric, mode);
             ranked_len += 1;
         }
-        ranked[..ranked_len].sort_unstable();
+        let luma_candidates = if !self.high_detail && self.slice_kind == SliceKind::I && self.h.max_num_reorder_pics == 0 {
+            1
+        } else {
+            2
+        };
+        // Only the first `luma_candidates` (one or two) are evaluated in full
+        // RD; select them in linear time instead of sorting all 19/35 modes.
+        let luma_take = luma_candidates.min(ranked_len);
+        if luma_take > 0 {
+            ranked[..ranked_len].select_nth_unstable(luma_take - 1);
+            ranked[..luma_take].sort_unstable();
+        }
         let lambda = self.lambda();
         let mut residual = [0i32; 1024];
         let residual = &mut residual[..n * n];
@@ -938,11 +961,6 @@ impl Pic<'_> {
         let levels_scratch = &mut levels_buf[..n * n];
         let recon_scratch = &mut recon_buf[..n * n];
         let mut best: Option<LumaBest> = None;
-        let luma_candidates = if !self.high_detail && self.slice_kind == SliceKind::I && self.h.max_num_reorder_pics == 0 {
-            1
-        } else {
-            2
-        };
         for &(_, mode) in ranked[..ranked_len].iter().take(luma_candidates) {
             restore(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, pred, n, false);
@@ -1187,7 +1205,9 @@ impl Pic<'_> {
                 ranked[ranked_len] = (satd4(&res4), mode);
                 ranked_len += 1;
             }
-            ranked[..ranked_len].sort_unstable();
+            // Trials only need the best `trials` modes, not a full sort.
+            ranked[..ranked_len].select_nth_unstable(trials - 1);
+            ranked[..trials].sort_unstable();
             let cand = self.mpm_candidates(xp, yp);
             type Trial = (f64, u8, Option<u8>, Vec<i32>, Vec<u16>, u64);
             let mut best: Option<Trial> = None;
