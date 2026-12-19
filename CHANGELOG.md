@@ -354,6 +354,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   (with a documented `#[allow(clippy::needless_collect)]`), restoring
   P-only 8T to about 0.55 s and all-intra 8T to about 0.22 s with identical
   streams.
+- **Round-44 two-phase parallel SAO selection (bit-exact):** `select_sao` is
+  split into a per-CTB local-choice phase (band histograms plus edge-class
+  search) that depends only on the CTB and now runs in parallel for every
+  picture, including tile-free B streams, followed by the neighbour merge
+  post-pass (per-tile parallel for tiled pictures, raster serial for
+  tile-free). Streams are byte-identical; A/B QP26 8T moves B(2)
+  0.56 -> 0.52 s (~7% faster) while P-only 8T (~0.55 s), all-intra 8T
+  (~0.22 s) and all 1T modes are unchanged.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

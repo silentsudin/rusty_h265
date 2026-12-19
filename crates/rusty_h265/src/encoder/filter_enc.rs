@@ -609,6 +609,9 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
 /// SAO results for one worker chunk: `(tx0, ty0, tw, th, local_ctb_params)`.
 type SaoTileResult = (usize, usize, usize, usize, Vec<[SaoParams; 3]>);
 
+/// Per-CTB candidate chosen before the merge post-pass.
+type SaoLocal = ([SaoParams; 3], u64, u64, u64);
+
 pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8, threads: usize) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
@@ -623,7 +626,12 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
     } else {
         None
     };
-    let compute = |rx: usize, ry: usize, left_nb: Option<[SaoParams; 3]>, up_nb: Option<[SaoParams; 3]>| -> [SaoParams; 3] {
+    let nthreads = threads.max(1);
+    // Phase 1: the locally chosen parameters and their distortions depend only
+    // on this CTB. Evaluate them for all CTBs in parallel; this is the bulk of
+    // the SAO search (band histograms plus all edge classes), and it is
+    // independent even for tile-free pictures (B streams).
+    let choose_local = |rx: usize, ry: usize| -> SaoLocal {
         let mut chosen = [SaoParams::default(); 3];
         let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
             let (sx, sy) = if c == 0 {
@@ -688,6 +696,69 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                 }
             }
         }
+        (chosen, y_sse, cb_sse, cr_sse)
+    };
+    let local: Vec<SaoLocal> = if nthreads > 1 && nctb > 1 {
+        let nchunks = nthreads.min(nctb);
+        let chunk = nctb.div_ceil(nchunks);
+        let choose_ref = &choose_local;
+        let ctbs: Vec<usize> = (0..nctb).collect();
+        std::thread::scope(|scope| {
+            #[allow(clippy::needless_collect)]
+            let handles: Vec<_> = ctbs
+                .chunks(chunk)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&rs| {
+                                let rx = rs % ctb_w;
+                                let ry = rs / ctb_w;
+                                choose_ref(rx, ry)
+                            })
+                            .collect::<Vec<SaoLocal>>()
+                    })
+                })
+                .collect();
+            let parts: Vec<Vec<SaoLocal>> = handles.into_iter().map(|h| h.join().expect("SAO local worker panicked")).collect();
+            parts.into_iter().flatten().collect()
+        })
+    } else {
+        (0..nctb).map(|rs| choose_local(rs % ctb_w, rs / ctb_w)).collect()
+    };
+    // Phase 2: merge post-pass over the RD cost including SAO syntax bits. Try
+    // the locally selected parameters, the left CTB's final parameters
+    // (merge_left: one bin) and the upper CTB's (merge_up: two bins).
+    let merge = |rx: usize, ry: usize, left_nb: Option<[SaoParams; 3]>, up_nb: Option<[SaoParams; 3]>, (chosen, y_sse, cb_sse, cr_sse): SaoLocal| -> [SaoParams; 3] {
+        let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
+            let (sx, sy) = if c == 0 {
+                (0usize, 0usize)
+            } else {
+                ((sps.sub_width_c >> 1) as usize, (sps.sub_height_c >> 1) as usize)
+            };
+            let srcp = &src[c];
+            if srcp.width == 0 || srcp.height == 0 {
+                return None;
+            }
+            let x0 = (rx * ctb_size) >> sx;
+            let y0 = (ry * ctb_size) >> sy;
+            let x1 = (((rx + 1) * ctb_size) >> sx).min(srcp.width);
+            let y1 = (((ry + 1) * ctb_size) >> sy).min(srcp.height);
+            (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+        };
+        let ctx_luma = EdgeCtx {
+            tile_ids: tile_ids.as_deref(),
+            ctb_w,
+            sx: 0,
+            sy: 0,
+        };
+        let ctx_chroma = EdgeCtx {
+            tile_ids: tile_ids.as_deref(),
+            ctb_w,
+            sx: if chroma { (sps.sub_width_c >> 1) as usize } else { 0 },
+            sy: if chroma { (sps.sub_height_c >> 1) as usize } else { 0 },
+        };
+        let bd_y = sps.bit_depth_luma;
         // Merge post-pass over the RD cost including SAO syntax bits. Try the
         // locally selected parameters, the left CTB's final parameters
         // (merge_left: one bin) and the upper CTB's (merge_up: two bins).
@@ -760,8 +831,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
     };
     // Tiles are independent in SAO selection: merge candidates never cross a
     // tile boundary (`left_ok`/`up_ok` require the same tile id and slice), so
-    // each tile's CTBs can be selected in raster order on their own worker.
-    let nthreads = threads.max(1);
+    // each tile's CTBs can be merged in raster order on their own worker.
     if pps.tiles_enabled && nthreads > 1 {
         if let Ok(tl) = TileLayout::new(sps, pps) {
             let cols = tl.col_bd.len().saturating_sub(1);
@@ -775,13 +845,9 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
             if tiles.len() > 1 {
                 let nthreads = nthreads.min(tiles.len());
                 let chunk = tiles.len().div_ceil(nthreads);
-                let compute_ref = &compute;
+                let merge_ref = &merge;
+                let local_ref = &local;
                 let results: Vec<Vec<SaoTileResult>> = std::thread::scope(|scope| {
-                    // Collect every handle before joining: with a lazy
-                    // `handles.map(join)` iterator each worker would only be
-                    // spawned after the previous one finished, serialising
-                    // the tile selection. Clippy's `needless_collect` does
-                    // not see the scoped-thread spawn side effect.
                     #[allow(clippy::needless_collect)]
                     let handles: Vec<_> = tiles
                         .chunks(chunk)
@@ -791,7 +857,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                                 for &(tx0, ty0, tx1, ty1) in chunk {
                                     let tw = tx1 - tx0;
                                     let th = ty1 - ty0;
-                                    let mut local = vec![[SaoParams::default(); 3]; tw * th];
+                                    let mut tile_out = vec![[SaoParams::default(); 3]; tw * th];
                                     for ly in 0..th {
                                         for lx in 0..tw {
                                             let rx = tx0 + lx;
@@ -799,12 +865,12 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                                             let rs = ry * ctb_w + rx;
                                             let l_ok = lx > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
                                             let u_ok = ly > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
-                                            let left = if l_ok { Some(local[ly * tw + lx - 1]) } else { None };
-                                            let up = if u_ok { Some(local[(ly - 1) * tw + lx]) } else { None };
-                                            local[ly * tw + lx] = compute_ref(rx, ry, left, up);
+                                            let left = if l_ok { Some(tile_out[ly * tw + lx - 1]) } else { None };
+                                            let up = if u_ok { Some(tile_out[(ly - 1) * tw + lx]) } else { None };
+                                            tile_out[ly * tw + lx] = merge_ref(rx, ry, left, up, local_ref[rs]);
                                         }
                                     }
-                                    res.push((tx0, ty0, tw, th, local));
+                                    res.push((tx0, ty0, tw, th, tile_out));
                                 }
                                 res
                             })
@@ -813,11 +879,11 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                     handles.into_iter().map(|h| h.join().expect("SAO tile worker panicked")).collect()
                 });
                 for chunk in results {
-                    for (tx0, ty0, tw, th, local) in chunk {
+                    for (tx0, ty0, tw, th, tile_out) in chunk {
                         for ly in 0..th {
                             for lx in 0..tw {
                                 let rs = (ty0 + ly) * ctb_w + tx0 + lx;
-                                out[rs] = local[ly * tw + lx];
+                                out[rs] = tile_out[ly * tw + lx];
                             }
                         }
                     }
@@ -834,7 +900,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
             ry > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - ctb_w])) && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
         let left = if l_ok { Some(out[rs - 1]) } else { None };
         let up = if u_ok { Some(out[rs - ctb_w]) } else { None };
-        out[rs] = compute(rx, ry, left, up);
+        out[rs] = merge(rx, ry, left, up, local[rs]);
     }
     out
 }
