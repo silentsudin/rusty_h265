@@ -424,6 +424,112 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
     (sse.max(0) as u64, [off[0] as i16, off[1] as i16, off[2] as i16, off[3] as i16], base_total)
 }
 
+/// Best edge-offset candidate over all edge directions for one CTB/component.
+/// One raster pass accumulates all four direction statistics; each direction
+/// keeps its own counts/sums/sumsq in raster order, and selection keeps the
+/// lowest-aux tie-break, so the result matches four separate calls.
+#[allow(clippy::too_many_arguments)]
+fn best_edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, edge_aux: u8, _bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, base_total: u64) -> (u64, SaoParams, u64) {
+    let aux_n = (edge_aux as usize).min(4);
+    let dirs: [((i32, i32), (i32, i32)); 4] = std::array::from_fn(|a| edge_dirs(a as u8));
+    let (pw, ph) = (rec.width, rec.height);
+    let (sstride, rstride) = (src.stride, rec.stride);
+    let mut counts = [[0u32; 4]; 4];
+    let mut sums = [[0i64; 4]; 4];
+    let mut sumsq = [[0i64; 4]; 4];
+    let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
+    if interior {
+        let offsets: [(isize, isize); 4] = std::array::from_fn(|a| {
+            let (da, db) = dirs[a];
+            (da.1 as isize * rstride as isize + da.0 as isize, db.1 as isize * rstride as isize + db.0 as isize)
+        });
+        let n = x1 - x0;
+        for y in y0..y1 {
+            let rrow = y * rstride + x0;
+            let srow = y * sstride + x0;
+            let vrow = &rec.data[rrow..rrow + n];
+            let srowd = &src.data[srow..srow + n];
+            for i in 0..n {
+                let v = i32::from(vrow[i]);
+                let d = i32::from(srowd[i]) - v;
+                for a in 0..aux_n {
+                    let (oa, ob) = offsets[a];
+                    let av = i32::from(rec.data[rrow.wrapping_add_signed(oa) + i]);
+                    let bv = i32::from(rec.data[rrow.wrapping_add_signed(ob) + i]);
+                    let e = 2 + (v > av) as i32 - (v < av) as i32 + (v > bv) as i32 - (v < bv) as i32;
+                    let k = EDGE_CATEGORY[e as usize];
+                    if k != 0 {
+                        let idx = (k as usize - 1) & 3;
+                        sums[a][idx] += i64::from(d);
+                        sumsq[a][idx] += i64::from(d * d);
+                        counts[a][idx] += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let v = i32::from(rec.data[y * rstride + x]);
+                let d = i32::from(src.data[y * sstride + x]) - v;
+                for a in 0..aux_n {
+                    let (da, db) = dirs[a];
+                    let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                    let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                    if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= pw as i32 || ay >= ph as i32 || bx >= pw as i32 || by >= ph as i32 {
+                        continue;
+                    }
+                    let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                    if !ctx.usable(x, y, ax, ay) || !ctx.usable(x, y, bx, by) {
+                        continue;
+                    }
+                    let av = i32::from(rec.data[ay * rstride + ax]);
+                    let bv = i32::from(rec.data[by * rstride + bx]);
+                    let e = 2 + (v > av) as i32 - (v < av) as i32 + (v > bv) as i32 - (v < bv) as i32;
+                    let k = EDGE_CATEGORY[e as usize];
+                    if k != 0 {
+                        let idx = (k as usize - 1) & 3;
+                        sums[a][idx] += i64::from(d);
+                        sumsq[a][idx] += i64::from(d * d);
+                        counts[a][idx] += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut best_sse = base_total;
+    let mut best_aux = 0u8;
+    let mut best_off = [0i16; 4];
+    for a in 0..aux_n {
+        let mut off = [0i32; 4];
+        let mut sse = base_total as i64;
+        for k in 0..4 {
+            let c = counts[a][k];
+            if c > 0 {
+                let m = round_mean(sums[a][k], c);
+                off[k] = if k < 2 { m.clamp(0, cmax) } else { m.clamp(-cmax, 0) };
+                let o = i64::from(off[k]);
+                let filtered = (sumsq[a][k] - 2 * o * sums[a][k] + i64::from(c) * o * o).max(0);
+                sse = sse - sumsq[a][k] + filtered;
+            }
+        }
+        if sse < best_sse as i64 {
+            best_sse = sse as u64;
+            best_aux = a as u8;
+            best_off = [off[0] as i16, off[1] as i16, off[2] as i16, off[3] as i16];
+        }
+    }
+    (
+        best_sse,
+        SaoParams {
+            type_idx: 2,
+            aux: best_aux,
+            offset: best_off,
+        },
+        base_total,
+    )
+}
+
 /// Best legal candidate for a component free to choose off, band, or edge.
 #[allow(clippy::too_many_arguments)]
 fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usize, bit_depth: u8, cmax: i32, ctx: &EdgeCtx<'_>, edge_aux: u8) -> (SaoParams, u64, u64) {
@@ -440,11 +546,17 @@ fn choose_component(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y
     if best_sse == 0 {
         return (best, base_sse, base_sse);
     }
-    for aux in 0..edge_aux {
-        let (sse, offset, _) = edge_candidate(src, rec, x0, y0, x1, y1, aux, bit_depth, cmax, ctx, Some(base_sse));
+    if edge_aux > 1 {
+        let (sse, params, _) = best_edge_candidate(src, rec, x0, y0, x1, y1, edge_aux, bit_depth, cmax, ctx, base_sse);
         if sse < best_sse {
             best_sse = sse;
-            best = SaoParams { type_idx: 2, aux, offset };
+            best = params;
+        }
+    } else if edge_aux == 1 {
+        let (sse, offset, _) = edge_candidate(src, rec, x0, y0, x1, y1, 0, bit_depth, cmax, ctx, Some(base_sse));
+        if sse < best_sse {
+            best_sse = sse;
+            best = SaoParams { type_idx: 2, aux: 0, offset };
         }
     }
     (best, base_sse.saturating_sub(best_sse), base_sse)
@@ -1776,5 +1888,52 @@ mod tests {
         let bytes = enc.finish();
         let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, qp));
         assert!(dec.terminate(), "no SAO bins should have been written");
+    }
+
+    #[test]
+    fn fused_edge_candidate_matches_individual_directions() {
+        fn fill(plane: &mut Plane, mut state: u32, mask: u16) {
+            for v in &mut plane.data {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *v = (state as u16) & mask;
+            }
+        }
+        for &(bit_depth, mask) in &[(8u8, 0xFFu16), (10, 0x3FF), (12, 0xFFF)] {
+            let mut src = Plane::new(64, 64);
+            let mut rec = Plane::new(64, 64);
+            fill(&mut src, 0x1234_5678 ^ u32::from(bit_depth), mask);
+            fill(&mut rec, 0x9ABC_DEF0 ^ u32::from(bit_depth), mask);
+            let ctx = EdgeCtx {
+                tile_ids: None,
+                ctb_w: 2,
+                sx: 0,
+                sy: 0,
+            };
+            let cmax = (1i32 << (bit_depth.min(10) - 5)) - 1;
+            let base = region_sse(&src, &rec, 1, 1, 33, 33);
+            for edge_aux in 1..=4u8 {
+                let fused = best_edge_candidate(&src, &rec, 1, 1, 33, 33, edge_aux, bit_depth, cmax, &ctx, base);
+                let mut best_sse = base;
+                let mut best_aux = 0u8;
+                let mut best_off = [0i16; 4];
+                for aux in 0..edge_aux {
+                    let (sse, off, _) = edge_candidate(&src, &rec, 1, 1, 33, 33, aux, bit_depth, cmax, &ctx, Some(base));
+                    if sse < best_sse {
+                        best_sse = sse;
+                        best_aux = aux;
+                        best_off = off;
+                    }
+                }
+                assert_eq!(fused.0, best_sse, "bit_depth={bit_depth} edge_aux={edge_aux}");
+                assert_eq!(fused.1.type_idx, if best_sse < base { 2 } else { 0 });
+                if best_sse < base {
+                    assert_eq!(fused.1.aux, best_aux);
+                    assert_eq!(fused.1.offset, best_off);
+                }
+                assert_eq!(fused.2, base);
+            }
+        }
     }
 }

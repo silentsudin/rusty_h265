@@ -2003,6 +2003,10 @@ impl Pic<'_> {
     /// one reference list. MVs are in quarter-luma units and multiples of 8
     /// (2 luma samples), so every component prediction is integer-pel.
     fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
+        self.search_mv_steps(l, ref_idx, x, y, n, starts, &ME_STEPS)
+    }
+
+    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> [i32; 2] {
         let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
         for &mv in starts.iter().skip(1) {
             let sad = self.luma_sad_single(l, ref_idx, x, y, n, mv);
@@ -2012,7 +2016,7 @@ impl Pic<'_> {
         }
         let sub = ME_COARSE_SUBSAMPLE;
         let dirs: &[(i32, i32)] = &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
-        for &step in &ME_STEPS {
+        for &step in steps {
             // Coarse integer stages may use a subsampled SAD. From here on
             // the centre is integer-pel, so every neighbour stays integer.
             let coarse = sub > 1 && step >= 8;
@@ -2111,11 +2115,24 @@ impl Pic<'_> {
         if !skip_search {
             debug_assert!(self.refs_l0.len() <= 4 && self.refs_l1.len() <= 4);
             let mut best_l0 = [(u32::MAX, 0u8, [0i32; 2]); 4];
+            let mut shared_mv = [0i32; 2];
             for (r, slot) in best_l0.iter_mut().enumerate().take(self.refs_l0.len()) {
                 let r = r as u8;
                 let mvps = self.amvp_mvps(x, y, n, 0, r as usize);
                 let starts = [[0, 0], mvps[0], mvps[1]];
-                let mv = self.search_mv(0, r, x, y, n, &starts);
+                // Ref0 gets the full multi-scale search. Additional refs start
+                // from ref0's motion and the ordinary predictors, then refine
+                // locally: motion is highly correlated across references, so
+                // the full [32,8,2] sweep is redundant on refs 1..3.
+                let mv = if r > 0 {
+                    let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                    self.search_mv_steps(0, r, x, y, n, &local_starts, &[4, 2])
+                } else {
+                    self.search_mv(0, r, x, y, n, &starts)
+                };
+                if r == 0 {
+                    shared_mv = mv;
+                }
                 *slot = (self.luma_sad_single(0, r, x, y, n, mv), r, mv);
             }
             let l0_len = self.refs_l0.len();
@@ -2124,11 +2141,20 @@ impl Pic<'_> {
             let mut best_l1 = [(u32::MAX, 0u8, [0i32; 2]); 4];
             let mut l1_len = 0usize;
             if self.slice_kind == SliceKind::B {
+                let mut shared_mv = [0i32; 2];
                 for (r, slot) in best_l1.iter_mut().enumerate().take(self.refs_l1.len()) {
                     let r = r as u8;
                     let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
                     let starts = [[0, 0], mvps[0], mvps[1]];
-                    let mv = self.search_mv(1, r, x, y, n, &starts);
+                    let mv = if r > 0 {
+                        let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                        self.search_mv_steps(1, r, x, y, n, &local_starts, &[4, 2])
+                    } else {
+                        self.search_mv(1, r, x, y, n, &starts)
+                    };
+                    if r == 0 {
+                        shared_mv = mv;
+                    }
                     *slot = (self.luma_sad_single(1, r, x, y, n, mv), r, mv);
                 }
                 l1_len = self.refs_l1.len();
