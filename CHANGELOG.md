@@ -277,6 +277,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   its monotonic `max_diff` crosses the edge threshold at the end of a row.
   Streams are byte-identical; A/B QP26 1T moves P-only 1.13 -> 1.10 s, B(2)
   1.35 -> 1.32-1.34 s and all-intra 2.04 -> 2.02 s.
+- **Round-32 luma-search and reconstruction row slices (bit-exact):** the
+  intra mode-ranking SAD/SATD loops and the RD residual extraction in
+  `choose_luma`, plus the luma reconstruction commit loops in `emit_intra`
+  and `emit_inter`, now use contiguous row slices instead of per-pixel
+  stride/bounds arithmetic. Streams are byte-identical; A/B QP26 1T takes
+  P-only 1.10 -> 1.05 s, B(2) 1.33 -> 1.27 s and all-intra 2.02 -> 1.83 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

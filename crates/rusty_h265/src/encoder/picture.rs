@@ -932,16 +932,23 @@ impl Pic<'_> {
             let metric = if n == 8 {
                 let mut res = [0i32; 64];
                 for yy in 0..8 {
+                    let sr = (y + yy) * src.stride + x;
+                    let srow = &src.data[sr..sr + 8];
+                    let prow = &pred[yy * 8..(yy + 1) * 8];
+                    let rrow = &mut res[yy * 8..(yy + 1) * 8];
                     for xx in 0..8 {
-                        res[yy * 8 + xx] = i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * 8 + xx]);
+                        rrow[xx] = i32::from(srow[xx]) - i32::from(prow[xx]);
                     }
                 }
                 satd8(&res)
             } else {
                 let mut sad = 0u32;
                 for yy in 0..n {
+                    let sr = (y + yy) * src.stride + x;
+                    let srow = &src.data[sr..sr + n];
+                    let prow = &pred[yy * n..(yy + 1) * n];
                     for xx in 0..n {
-                        sad += (i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx])).unsigned_abs();
+                        sad += (i32::from(srow[xx]) - i32::from(prow[xx])).unsigned_abs();
                     }
                 }
                 sad
@@ -973,8 +980,12 @@ impl Pic<'_> {
             restore(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, pred, n, false);
             for yy in 0..n {
+                let sr = (y + yy) * src.stride + x;
+                let srow = &src.data[sr..sr + n];
+                let prow = &pred[yy * n..(yy + 1) * n];
+                let rrow = &mut residual[yy * n..(yy + 1) * n];
                 for xx in 0..n {
-                    residual[yy * n + xx] = i32::from(src.data[(y + yy) * src.stride + x + xx]) - i32::from(pred[yy * n + xx]);
+                    rrow[xx] = i32::from(srow[xx]) - i32::from(prow[xx]);
                 }
             }
             let sse = Self::quant_recon(residual, pred, n, self.qp_dequant_y, self.bd_y, 0, x, y, TransformKind::Dct, levels_scratch, recon_scratch);
@@ -2288,9 +2299,10 @@ impl Pic<'_> {
         self.encode_transform_tree_intra(x, y, log2cb, luma_mode, luma_levels, chroma);
 
         for yy in 0..n {
-            for xx in 0..n {
-                self.recon[0].data[(y + yy) * self.recon[0].stride + x + xx] = luma_recon[yy * n + xx];
-            }
+            let dr = (y + yy) * self.recon[0].stride + x;
+            let dst = &mut self.recon[0].data[dr..dr + n];
+            let src = &luma_recon[yy * n..(yy + 1) * n];
+            dst.copy_from_slice(src);
         }
         if let Some(ch) = chroma {
             for (ci, comp) in ch.comps.iter().enumerate() {
@@ -2616,9 +2628,10 @@ impl Pic<'_> {
         }
         // Commit reconstruction.
         for yy in 0..n {
-            for xx in 0..n {
-                self.recon[0].data[(y + yy) * self.recon[0].stride + x + xx] = ev.luma_recon[yy * n + xx];
-            }
+            let dr = (y + yy) * self.recon[0].stride + x;
+            let dst = &mut self.recon[0].data[dr..dr + n];
+            let src = &ev.luma_recon[yy * n..(yy + 1) * n];
+            dst.copy_from_slice(src);
         }
         if self.chroma {
             for (ci, comp) in ev.chroma.iter().enumerate() {
