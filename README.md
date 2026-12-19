@@ -644,8 +644,8 @@ edge-class `signum` calls with branchless comparisons (bit-exact, small P/B
 gain).
 See
 `target/bench/r45_ts1` and `r45_ts8` for the round-45 testsrc2 sweeps
-(after the round-20–44 exact speed work), `r7_rc` for the rate-control
-suite;
+(after the round-20–44 exact speed work; round 46 is a small exact SAO loop
+cleanup), `r7_rc` for the rate-control suite;
 `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).

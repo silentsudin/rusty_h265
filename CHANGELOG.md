@@ -370,6 +370,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   All-intra is 2.88x (1T) and 3.43x (8T) faster than equal-PSNR x265; P-only
   1T is 1.03x faster, B(2) 1T is 1.10x slower, and at 8T P-only/B are
   1.29x/2.22x slower.
+- **Round-46 SAO edge-index bounds mask (bit-exact):** the edge-category
+  accumulation index is masked to `0..=3` (`(k as usize - 1) & 3`), letting
+  the compiler prove all three histogram updates in bounds. Streams are
+  byte-identical; A/B QP26 1T gives a small P/B improvement (P about
+  0.96 s, B about 1.14-1.15 s) and all-intra is unchanged. An 8-bit
+  `luma_activity` fast path was also measured and reverted as neutral.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

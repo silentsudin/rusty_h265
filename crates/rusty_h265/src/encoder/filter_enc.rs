@@ -370,7 +370,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
                         let k = EDGE_CATEGORY[e as usize];
                         if k != 0 {
                             let d = i32::from(srowd[i]) - v;
-                            let idx = k as usize - 1;
+                            let idx = (k as usize - 1) & 3;
                             sums[idx] += d as $acc;
                             sumsq[idx] += (d * d) as $acc;
                             counts[idx] += 1;
@@ -396,7 +396,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
                         let k = EDGE_CATEGORY[e as usize];
                         if k != 0 {
                             let d = i32::from(src.data[y * sstride + x]) - v;
-                            let idx = k as usize - 1;
+                            let idx = (k as usize - 1) & 3;
                             sums[idx] += d as $acc;
                             sumsq[idx] += (d * d) as $acc;
                             counts[idx] += 1;
