@@ -6,6 +6,9 @@
 //! with NEON, then transposes and repeats for the rows. The arithmetic is
 //! identical wrapping `i32`; results are byte-for-byte the scalar transform.
 
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+use std::arch::aarch64::*;
+
 /// 8x8 forward DCT (`kind == Dct`) in place into `coef` (`coef[k*8+l]`).
 /// Returns `false` when no SIMD kernel applies and the scalar path should run.
 pub fn fdct8(res: &[i32], coef: &mut [i32]) -> bool {
@@ -96,6 +99,185 @@ unsafe fn fdct8_neon(res: &[i32], coef: &mut [i32]) {
             vst1q_s32(cp.add(k * 8 + 4), c1[k]);
             vst1q_s32(cp.add((k + 4) * 8), c2[k]);
             vst1q_s32(cp.add((k + 4) * 8 + 4), c3[k]);
+        }
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn xf16(x: [int32x4_t; 16]) -> [int32x4_t; 16] {
+    use std::arch::aarch64::*;
+    let v0 = vaddq_s32(x[0], x[15]);
+    let v1 = vsubq_s32(x[0], x[15]);
+    let v2 = vaddq_s32(x[1], x[14]);
+    let v3 = vsubq_s32(x[1], x[14]);
+    let v4 = vaddq_s32(x[2], x[13]);
+    let v5 = vsubq_s32(x[2], x[13]);
+    let v6 = vaddq_s32(x[3], x[12]);
+    let v7 = vsubq_s32(x[3], x[12]);
+    let v8 = vaddq_s32(x[4], x[11]);
+    let v9 = vsubq_s32(x[4], x[11]);
+    let v10 = vaddq_s32(x[5], x[10]);
+    let v11 = vsubq_s32(x[5], x[10]);
+    let v12 = vaddq_s32(x[6], x[9]);
+    let v13 = vsubq_s32(x[6], x[9]);
+    let v14 = vaddq_s32(x[7], x[8]);
+    let v15 = vsubq_s32(x[7], x[8]);
+    let v16 = vaddq_s32(v0, v14);
+    let v17 = vsubq_s32(v0, v14);
+    let v18 = vaddq_s32(v2, v12);
+    let v19 = vsubq_s32(v2, v12);
+    let v20 = vaddq_s32(v4, v10);
+    let v21 = vsubq_s32(v4, v10);
+    let v22 = vaddq_s32(v6, v8);
+    let v23 = vsubq_s32(v6, v8);
+    let v24 = vaddq_s32(v16, v22);
+    let v25 = vsubq_s32(v16, v22);
+    let v26 = vaddq_s32(v18, v20);
+    let v27 = vsubq_s32(v18, v20);
+    let v28 = vaddq_s32(v24, v26);
+    let v29 = vsubq_s32(v24, v26);
+    let v30 = vmulq_n_s32(v28, 64);
+    let v31 = vmulq_n_s32(v29, 64);
+    let v32 = vmulq_n_s32(v25, 83);
+    let v33 = vmlaq_n_s32(v32, v27, 36);
+    let v34 = vmulq_n_s32(v25, 36);
+    let v35 = vmlsq_n_s32(v34, v27, 83);
+    let v36 = vmulq_n_s32(v17, 89);
+    let v37 = vmlaq_n_s32(v36, v19, 75);
+    let v38 = vmlaq_n_s32(v37, v21, 50);
+    let v39 = vmlaq_n_s32(v38, v23, 18);
+    let v40 = vmulq_n_s32(v17, 75);
+    let v41 = vmlsq_n_s32(v40, v19, 18);
+    let v42 = vmlsq_n_s32(v41, v21, 89);
+    let v43 = vmlsq_n_s32(v42, v23, 50);
+    let v44 = vmulq_n_s32(v17, 50);
+    let v45 = vmlsq_n_s32(v44, v19, 89);
+    let v46 = vmlaq_n_s32(v45, v21, 18);
+    let v47 = vmlaq_n_s32(v46, v23, 75);
+    let v48 = vmulq_n_s32(v17, 18);
+    let v49 = vmlsq_n_s32(v48, v19, 50);
+    let v50 = vmlaq_n_s32(v49, v21, 75);
+    let v51 = vmlsq_n_s32(v50, v23, 89);
+    let v52 = vmulq_n_s32(v1, 90);
+    let v53 = vmlaq_n_s32(v52, v3, 87);
+    let v54 = vmlaq_n_s32(v53, v5, 80);
+    let v55 = vmlaq_n_s32(v54, v7, 70);
+    let v56 = vmlaq_n_s32(v55, v9, 57);
+    let v57 = vmlaq_n_s32(v56, v11, 43);
+    let v58 = vmlaq_n_s32(v57, v13, 25);
+    let v59 = vmlaq_n_s32(v58, v15, 9);
+    let v60 = vmulq_n_s32(v1, 87);
+    let v61 = vmlaq_n_s32(v60, v3, 57);
+    let v62 = vmlaq_n_s32(v61, v5, 9);
+    let v63 = vmlsq_n_s32(v62, v7, 43);
+    let v64 = vmlsq_n_s32(v63, v9, 80);
+    let v65 = vmlsq_n_s32(v64, v11, 90);
+    let v66 = vmlsq_n_s32(v65, v13, 70);
+    let v67 = vmlsq_n_s32(v66, v15, 25);
+    let v68 = vmulq_n_s32(v1, 80);
+    let v69 = vmlaq_n_s32(v68, v3, 9);
+    let v70 = vmlsq_n_s32(v69, v5, 70);
+    let v71 = vmlsq_n_s32(v70, v7, 87);
+    let v72 = vmlsq_n_s32(v71, v9, 25);
+    let v73 = vmlaq_n_s32(v72, v11, 57);
+    let v74 = vmlaq_n_s32(v73, v13, 90);
+    let v75 = vmlaq_n_s32(v74, v15, 43);
+    let v76 = vmulq_n_s32(v1, 70);
+    let v77 = vmlsq_n_s32(v76, v3, 43);
+    let v78 = vmlsq_n_s32(v77, v5, 87);
+    let v79 = vmlaq_n_s32(v78, v7, 9);
+    let v80 = vmlaq_n_s32(v79, v9, 90);
+    let v81 = vmlaq_n_s32(v80, v11, 25);
+    let v82 = vmlsq_n_s32(v81, v13, 80);
+    let v83 = vmlsq_n_s32(v82, v15, 57);
+    let v84 = vmulq_n_s32(v1, 57);
+    let v85 = vmlsq_n_s32(v84, v3, 80);
+    let v86 = vmlsq_n_s32(v85, v5, 25);
+    let v87 = vmlaq_n_s32(v86, v7, 90);
+    let v88 = vmlsq_n_s32(v87, v9, 9);
+    let v89 = vmlsq_n_s32(v88, v11, 87);
+    let v90 = vmlaq_n_s32(v89, v13, 43);
+    let v91 = vmlaq_n_s32(v90, v15, 70);
+    let v92 = vmulq_n_s32(v1, 43);
+    let v93 = vmlsq_n_s32(v92, v3, 90);
+    let v94 = vmlaq_n_s32(v93, v5, 57);
+    let v95 = vmlaq_n_s32(v94, v7, 25);
+    let v96 = vmlsq_n_s32(v95, v9, 87);
+    let v97 = vmlaq_n_s32(v96, v11, 70);
+    let v98 = vmlaq_n_s32(v97, v13, 9);
+    let v99 = vmlsq_n_s32(v98, v15, 80);
+    let v100 = vmulq_n_s32(v1, 25);
+    let v101 = vmlsq_n_s32(v100, v3, 70);
+    let v102 = vmlaq_n_s32(v101, v5, 90);
+    let v103 = vmlsq_n_s32(v102, v7, 80);
+    let v104 = vmlaq_n_s32(v103, v9, 43);
+    let v105 = vmlaq_n_s32(v104, v11, 9);
+    let v106 = vmlsq_n_s32(v105, v13, 57);
+    let v107 = vmlaq_n_s32(v106, v15, 87);
+    let v108 = vmulq_n_s32(v1, 9);
+    let v109 = vmlsq_n_s32(v108, v3, 25);
+    let v110 = vmlaq_n_s32(v109, v5, 43);
+    let v111 = vmlsq_n_s32(v110, v7, 57);
+    let v112 = vmlaq_n_s32(v111, v9, 70);
+    let v113 = vmlsq_n_s32(v112, v11, 80);
+    let v114 = vmlaq_n_s32(v113, v13, 87);
+    let v115 = vmlsq_n_s32(v114, v15, 90);
+    [v30, v59, v39, v67, v33, v75, v43, v83, v31, v91, v47, v99, v35, v107, v51, v115]
+}
+
+/// 16x16 forward DCT into `coef` (`coef[k*16+l]`); returns false when no
+/// SIMD kernel applies (caller runs the scalar transform).
+pub fn fdct16(res: &[i32], coef: &mut [i32]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if res.len() >= 256 && coef.len() >= 256 {
+            // SAFETY: both slices hold the full 16x16 block.
+            unsafe { fdct16_neon(res, coef) };
+            return true;
+        }
+    }
+    let _ = (res, coef);
+    false
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn fdct16_neon(res: &[i32], coef: &mut [i32]) {
+    use std::arch::aarch64::*;
+    let rp = res.as_ptr();
+    let mut tmp = [0i32; 256];
+    for g in 0..4usize {
+        let mut x = [vdupq_n_s32(0); 16];
+        for y in 0..16 {
+            x[y] = unsafe { vld1q_s32(rp.add(y * 16 + g * 4)) };
+        }
+        let yv = unsafe { xf16(x) };
+        for k in 0..16 {
+            unsafe { vst1q_s32(tmp.as_mut_ptr().add(k * 16 + g * 4), yv[k]) };
+        }
+    }
+    let mut t = [0i32; 256];
+    for k in 0..16 {
+        for x in 0..16 {
+            t[x * 16 + k] = tmp[k * 16 + x];
+        }
+    }
+    let mut u = [0i32; 256];
+    for g in 0..4usize {
+        let mut x = [vdupq_n_s32(0); 16];
+        for y in 0..16 {
+            x[y] = unsafe { vld1q_s32(t.as_ptr().add(y * 16 + g * 4)) };
+        }
+        let uv = unsafe { xf16(x) };
+        for l in 0..16 {
+            unsafe { vst1q_s32(u.as_mut_ptr().add(l * 16 + g * 4), uv[l]) };
+        }
+    }
+    let cp = coef.as_mut_ptr();
+    for k in 0..16 {
+        for l in 0..16 {
+            unsafe { *cp.add(k * 16 + l) = u[l * 16 + k] };
         }
     }
 }

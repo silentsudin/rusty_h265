@@ -794,6 +794,33 @@ impl Pic<'_> {
         // (norm_u * norm_v) the forward coefficient is
         // c[u][v] = F[u][v] * 2^(log2n+18) / (scale * norm_u * norm_v).
         let num_shift = log2n + 18;
+        if N == 16 {
+            let mut coef = [0i32; 256];
+            if accel::fdct::fdct16(res, &mut coef[..]) {
+                let num_shift = log2n + 18;
+                let qoff = QUANT_OFFSET_PERMILLE;
+                for k in 0..16 {
+                    for l in 0..16 {
+                        let f = coef[k * 16 + l];
+                        let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                        let num = i64::from(f).wrapping_shl(num_shift);
+                        let bias = denom.wrapping_mul(qoff) / 1000;
+                        let c = if num >= 0 {
+                            num.wrapping_add(bias) / denom
+                        } else {
+                            -((num.wrapping_neg().wrapping_add(bias)) / denom)
+                        };
+                        let q = c.clamp(-32768, 32767) as i32;
+                        levels[k * 16 + l] = q;
+                        if q != 0 {
+                            nz_w = nz_w.max(l + 1);
+                            nz_h = nz_h.max(k + 1);
+                        }
+                    }
+                }
+                return (nz_w, nz_h);
+            }
+        }
         // Stage 1: tmp[k][x] = sum_y T[k][y] * r[y][x], one 1-D transform per
         // column. Collect the column into a stack buffer so the butterfly
         // reads contiguous input.

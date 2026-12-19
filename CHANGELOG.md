@@ -412,6 +412,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   passes. Streams are byte-identical; A/B QP26 1T is slightly faster than
   round 57 on P (about 0.91-0.93 s) and B (about 1.10-1.11 s), all-intra
   unchanged.
+- **Round-59 NEON 16x16 forward DCT (bit-exact):** new
+  `accel::fdct::fdct16` evaluates the encoder's 16x16 forward transform with
+  NEON using the same recursive butterfly (generated four-lane vector
+  expressions for the even half and table-driven odd contractions), with a
+  transpose between the vertical and horizontal passes; `forward_quant::<16>`
+  dispatches to it. Streams are byte-identical; A/B QP26 1T is slightly faster
+  on all modes (all-intra about 1.70 s, P about 0.91-0.92 s, B about
+  1.09-1.10 s).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

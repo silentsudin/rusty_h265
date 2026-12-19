@@ -644,9 +644,9 @@ edge-class `signum` calls with branchless comparisons (bit-exact, small P/B
 gain).
 See
 `target/bench/r50_ts1` and `r50_ts8` for the round-50 testsrc2 sweeps
-(after the round-20–49 exact speed work; rounds 51–58 add an exact NEON
-tail-scan refinement and an 8x8 NEON forward DCT with NEON transpose),
-`r7_rc` for the rate-control suite;
+(after the round-20–49 exact speed work; rounds 51–59 add an exact NEON
+tail-scan refinement and NEON 8x8/16x16 forward DCTs), `r7_rc` for the
+rate-control suite;
 `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).
