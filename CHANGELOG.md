@@ -270,6 +270,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   mode-search SAD and residual loops in `choose_chroma` now use row slices.
   Streams remain byte-identical; all-intra 1T A/B improves from about 2.07 to
   2.04 s while P/B stay within run-to-run noise (1.13-1.14 s / 1.34-1.36 s).
+- **Round-31 DCT step constants and early split-edge exit (bit-exact):**
+  each fixed-size forward DCT now receives its DCT32 row stride as a literal
+  (32/N) instead of a runtime `step`, so row addressing and inner products
+  constant-fold and unroll. `want_split`'s 8-bit scan returns true as soon as
+  its monotonic `max_diff` crosses the edge threshold at the end of a row.
+  Streams are byte-identical; A/B QP26 1T moves P-only 1.13 -> 1.10 s, B(2)
+  1.35 -> 1.32-1.34 s and all-intra 2.04 -> 2.02 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

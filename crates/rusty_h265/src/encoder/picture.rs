@@ -343,16 +343,16 @@ fn round_div(num: i64, den: i64) -> i64 {
 /// arithmetic here halves the scratch footprint and lets the compiler use
 /// wider SIMD lanes.
 #[inline(always)]
-fn forward_dct_1d_1(x: &[i32], out: &mut [i32], _step: usize) {
+fn forward_dct_1d_1(x: &[i32], out: &mut [i32]) {
     out[0] = x[0].wrapping_mul(i32::from(DCT32[0][0]));
 }
 
 #[inline(always)]
-fn forward_dct_1d_2(x: &[i32], out: &mut [i32], step: usize) {
+fn forward_dct_1d_2(x: &[i32], out: &mut [i32]) {
     let sym = x[0].wrapping_add(x[1]);
     let anti = x[0].wrapping_sub(x[1]);
     out[0] = sym.wrapping_mul(i32::from(DCT32[0][0]));
-    out[1] = anti.wrapping_mul(i32::from(DCT32[step][0]));
+    out[1] = anti.wrapping_mul(i32::from(DCT32[16][0]));
 }
 
 /// Fixed-size forward DCT recursion: the transform length is a constant at
@@ -361,9 +361,9 @@ fn forward_dct_1d_2(x: &[i32], out: &mut [i32], step: usize) {
 /// recursion zeroed 16-entry scratch arrays at every level and stayed a
 /// top-three inter-encode hotspot.
 macro_rules! forward_dct_1d_fixed {
-    ($name:ident, $half:ident, $n:expr) => {
+    ($name:ident, $half:ident, $n:expr, $step:expr) => {
         #[inline(always)]
-        fn $name(x: &[i32], out: &mut [i32], step: usize) {
+        fn $name(x: &[i32], out: &mut [i32]) {
             let h = $n / 2;
             let mut sym = [0i32; $n / 2];
             let mut anti = [0i32; $n / 2];
@@ -374,12 +374,12 @@ macro_rules! forward_dct_1d_fixed {
                 anti[j] = a.wrapping_sub(b);
             }
             let mut even = [0i32; $n / 2];
-            $half(&sym[..h], &mut even[..h], step * 2);
+            $half(&sym[..h], &mut even[..h]);
             for m in 0..h {
                 out[2 * m] = even[m];
             }
             for m in 0..h {
-                let row = &DCT32[(2 * m + 1) * step];
+                let row = &DCT32[(2 * m + 1) * $step];
                 let mut sum = 0i32;
                 for j in 0..h {
                     sum = sum.wrapping_add(i32::from(row[j]).wrapping_mul(anti[j]));
@@ -390,20 +390,23 @@ macro_rules! forward_dct_1d_fixed {
     };
 }
 
-forward_dct_1d_fixed!(forward_dct_1d_4, forward_dct_1d_2, 4);
-forward_dct_1d_fixed!(forward_dct_1d_8, forward_dct_1d_4, 8);
-forward_dct_1d_fixed!(forward_dct_1d_16, forward_dct_1d_8, 16);
-forward_dct_1d_fixed!(forward_dct_1d_32, forward_dct_1d_16, 32);
+// The row stride into DCT32 is fixed for each transform length (32 / N), so
+// pass it as a literal: the row addresses and inner products then constant
+// fold and unroll inside every specialised transform.
+forward_dct_1d_fixed!(forward_dct_1d_4, forward_dct_1d_2, 4, 8);
+forward_dct_1d_fixed!(forward_dct_1d_8, forward_dct_1d_4, 8, 4);
+forward_dct_1d_fixed!(forward_dct_1d_16, forward_dct_1d_8, 16, 2);
+forward_dct_1d_fixed!(forward_dct_1d_32, forward_dct_1d_16, 32, 1);
 
 #[inline(always)]
-fn forward_dct_1d(x: &[i32], out: &mut [i32], n: usize, step: usize) {
+fn forward_dct_1d(x: &[i32], out: &mut [i32], n: usize) {
     match n {
-        1 => forward_dct_1d_1(x, out, step),
-        2 => forward_dct_1d_2(x, out, step),
-        4 => forward_dct_1d_4(x, out, step),
-        8 => forward_dct_1d_8(x, out, step),
-        16 => forward_dct_1d_16(x, out, step),
-        32 => forward_dct_1d_32(x, out, step),
+        1 => forward_dct_1d_1(x, out),
+        2 => forward_dct_1d_2(x, out),
+        4 => forward_dct_1d_4(x, out),
+        8 => forward_dct_1d_8(x, out),
+        16 => forward_dct_1d_16(x, out),
+        32 => forward_dct_1d_32(x, out),
         _ => unreachable!("DCT size must be a power of two up to 32"),
     }
 }
@@ -725,7 +728,6 @@ impl Pic<'_> {
             }
             return;
         }
-        let step = 32 / n;
         let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
         let log2n = n.trailing_zeros();
         // `DCT32` row norms over this transform's `n` columns: row 0 is
@@ -765,7 +767,7 @@ impl Pic<'_> {
             for y in 0..n {
                 col[y] = res[y * n + x];
             }
-            forward_dct_1d(&col[..n], &mut out[..n], n, step);
+            forward_dct_1d(&col[..n], &mut out[..n], n);
             for k in 0..n {
                 tmp[k * n + x] = out[k];
             }
@@ -774,7 +776,7 @@ impl Pic<'_> {
         // quantise each coefficient.
         let qoff = QUANT_OFFSET_PERMILLE;
         for k in 0..n {
-            forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n, step);
+            forward_dct_1d(&tmp[k * n..k * n + n], &mut out[..n], n);
             for l in 0..n {
                 let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                 let num = i64::from(out[l]).wrapping_shl(num_shift);
@@ -2708,6 +2710,12 @@ impl Pic<'_> {
         let mut max_diff = 0u64;
         let x1 = x0 + size;
         let y1 = y0 + size;
+        // A strong local edge inside the block is the thing a large DCT
+        // cannot represent cheaply (ringing around the discontinuity). Flat
+        // or gently varying blocks (the mean activity test) stay whole.
+        // `max_diff` only grows, so once the edge threshold is crossed the
+        // answer is already true and the rest of the block need not be read.
+        let edge_threshold = ((12 + self.h.qp / 2) as f64 * SPLIT_SCALE) as u64;
         if self.h.bit_depth_luma <= 8 {
             // 8-bit fast path: every difference is at most 255 and a block
             // contributes at most 2*1024*255 < 2^19, so u32 accumulation is
@@ -2733,12 +2741,18 @@ impl Pic<'_> {
                     sum32 += dv;
                     max32 = max32.max(dv);
                     count32 += 1;
+                    if u64::from(max32) > edge_threshold {
+                        return true;
+                    }
                 } else {
                     for x in 0..size - 1 {
                         let dh = u32::from(cur[x]).abs_diff(u32::from(cur[x + 1]));
                         sum32 += dh;
                         max32 = max32.max(dh);
                         count32 += 1;
+                    }
+                    if u64::from(max32) > edge_threshold {
+                        return true;
                     }
                 }
             }
@@ -2769,10 +2783,6 @@ impl Pic<'_> {
         }
         let activity = sum as f64 / count as f64;
         let qscale = 0.6 + self.h.qp as f64 / 32.0;
-        // A strong local edge inside the block is the thing a large DCT
-        // cannot represent cheaply (ringing around the discontinuity). Flat
-        // or gently varying blocks (the mean activity test) stay whole.
-        let edge_threshold = ((12 + self.h.qp / 2) as f64 * SPLIT_SCALE) as u64;
         let mean_threshold = if size == 32 { 14.0 * qscale * SPLIT_SCALE } else { 20.0 * qscale * SPLIT_SCALE };
         max_diff > edge_threshold || activity > mean_threshold
     }

@@ -625,7 +625,9 @@ SAO band histogram, region SSE and edge-candidate/merge loops to contiguous
 row slices; streams stay identical and 1T P/B fall further to 1.13 / 1.35 s.
 Round 30 adds an exact i32 dequant fast path for flat-weight 8-bit encoding
 and row slices in the chroma mode search, bit-exact with all-intra 1T around
-2.04 s. See
+2.04 s. Round 31 literalizes the DCT32 row stride per transform size and
+lets the 8-bit split probe stop a row early once its edge threshold is
+exceeded, all bit-exact (1T P/B/AI about 1.10 / 1.32 / 2.02 s). See
 `target/bench/r19_ts1` and `r19_ts8` for the round-19 testsrc2 sweeps
 (P-only 1T updated by `r22_p1edge` after the round-22 one-edge-class SAO
 change), `r7_rc` for the rate-control suite; `final_mandel_*`
