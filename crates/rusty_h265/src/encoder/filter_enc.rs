@@ -606,7 +606,10 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
 /// non-negative, 3/4 non-positive, because the syntax codes only magnitudes).
 /// `Cr` gets the same type as `Cb`, and for edge offset the same class; band
 /// `aux` is chosen independently for `Cr` (the syntax codes it separately).
-pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8) -> Vec<[SaoParams; 3]> {
+/// SAO results for one worker chunk: `(tx0, ty0, tw, th, local_ctb_params)`.
+type SaoTileResult = (usize, usize, usize, usize, Vec<[SaoParams; 3]>);
+
+pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8, threads: usize) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
     let ctb_h = sps.pic_height_in_ctbs as usize;
@@ -620,9 +623,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
     } else {
         None
     };
-    for rs in 0..nctb {
-        let rx = rs % ctb_w;
-        let ry = rs / ctb_w;
+    let compute = |rx: usize, ry: usize, left_nb: Option<[SaoParams; 3]>, up_nb: Option<[SaoParams; 3]>| -> [SaoParams; 3] {
         let mut chosen = [SaoParams::default(); 3];
         let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
             let (sx, sy) = if c == 0 {
@@ -693,13 +694,10 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         // Reusing a neighbour's parameters avoids four offsets + band/edge
         // index per component, which dominated our SAO bit cost; x265 merges
         // nearly every CTB this way.
-        let left_ok = rx > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - 1])) && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
-        let up_ok =
-            ry > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - ctb_w])) && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
         let mut candidates: Vec<([SaoParams; 3], u64)> = Vec::with_capacity(3);
         candidates.push((chosen, y_sse + cb_sse + cr_sse));
         let c_bounds = (bounds(1), bounds(2));
-        for &nb in &[if left_ok { Some(out[rs - 1]) } else { None }, if up_ok { Some(out[rs - ctb_w]) } else { None }] {
+        for nb in [left_nb, up_nb] {
             let Some(cand) = nb else { continue };
             if candidates.iter().any(|(c, _)| *c == cand) {
                 continue;
@@ -731,13 +729,17 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         }
         let syntax_bits = |cand: &[SaoParams; 3]| -> f64 {
             let bd_c = sps.bit_depth_chroma;
-            if left_ok && cand == &out[rs - 1] {
-                return 1.0;
+            if let Some(l) = left_nb {
+                if cand == &l {
+                    return 1.0;
+                }
             }
-            if up_ok && cand == &out[rs - ctb_w] {
-                return f64::from(left_ok) + 1.0;
+            if let Some(u) = up_nb {
+                if cand == &u {
+                    return f64::from(left_nb.is_some()) + 1.0;
+                }
             }
-            let mut bits = f64::from(left_ok) + f64::from(up_ok);
+            let mut bits = f64::from(left_nb.is_some()) + f64::from(up_nb.is_some());
             bits += component_bits(&cand[0], 0, bd_y);
             if chroma {
                 bits += component_bits(&cand[1], 1, bd_c);
@@ -746,7 +748,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
             bits
         };
         let mut best_rd = f64::INFINITY;
-        let mut best_cand = out[rs];
+        let mut best_cand = [SaoParams::default(); 3];
         for (cand, sse) in &candidates {
             let rd = lambda.mul_add(syntax_bits(cand), *sse as f64);
             if rd < best_rd {
@@ -754,7 +756,76 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
                 best_cand = *cand;
             }
         }
-        out[rs] = best_cand;
+        best_cand
+    };
+    // Tiles are independent in SAO selection: merge candidates never cross a
+    // tile boundary (`left_ok`/`up_ok` require the same tile id and slice), so
+    // each tile's CTBs can be selected in raster order on their own worker.
+    let nthreads = threads.max(1);
+    if pps.tiles_enabled && nthreads > 1 {
+        if let Ok(tl) = TileLayout::new(sps, pps) {
+            let cols = tl.col_bd.len().saturating_sub(1);
+            let rows = tl.row_bd.len().saturating_sub(1);
+            let mut tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(cols * rows);
+            for tr in 0..rows {
+                for tc in 0..cols {
+                    tiles.push((tl.col_bd[tc] as usize, tl.row_bd[tr] as usize, tl.col_bd[tc + 1] as usize, tl.row_bd[tr + 1] as usize));
+                }
+            }
+            if tiles.len() > 1 {
+                let nthreads = nthreads.min(tiles.len());
+                let chunk = tiles.len().div_ceil(nthreads);
+                let compute_ref = &compute;
+                let results: Vec<Vec<SaoTileResult>> = std::thread::scope(|scope| {
+                    let handles = tiles.chunks(chunk).map(|chunk| {
+                        scope.spawn(move || {
+                            let mut res = Vec::with_capacity(chunk.len());
+                            for &(tx0, ty0, tx1, ty1) in chunk {
+                                let tw = tx1 - tx0;
+                                let th = ty1 - ty0;
+                                let mut local = vec![[SaoParams::default(); 3]; tw * th];
+                                for ly in 0..th {
+                                    for lx in 0..tw {
+                                        let rx = tx0 + lx;
+                                        let ry = ty0 + ly;
+                                        let rs = ry * ctb_w + rx;
+                                        let l_ok = lx > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
+                                        let u_ok = ly > 0 && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
+                                        let left = if l_ok { Some(local[ly * tw + lx - 1]) } else { None };
+                                        let up = if u_ok { Some(local[(ly - 1) * tw + lx]) } else { None };
+                                        local[ly * tw + lx] = compute_ref(rx, ry, left, up);
+                                    }
+                                }
+                                res.push((tx0, ty0, tw, th, local));
+                            }
+                            res
+                        })
+                    });
+                    handles.map(|h| h.join().expect("SAO tile worker panicked")).collect()
+                });
+                for chunk in results {
+                    for (tx0, ty0, tw, th, local) in chunk {
+                        for ly in 0..th {
+                            for lx in 0..tw {
+                                let rs = (ty0 + ly) * ctb_w + tx0 + lx;
+                                out[rs] = local[ly * tw + lx];
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+    }
+    for rs in 0..nctb {
+        let rx = rs % ctb_w;
+        let ry = rs / ctb_w;
+        let l_ok = rx > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - 1])) && (slice_addr.is_empty() || (rs < slice_addr.len() && rs as i32 > slice_addr[rs]));
+        let u_ok =
+            ry > 0 && (tile_id.is_empty() || (rs < tile_id.len() && tile_id[rs] == tile_id[rs - ctb_w])) && (slice_addr.is_empty() || (rs < slice_addr.len() && (rs - ctb_w) as i32 >= slice_addr[rs]));
+        let left = if l_ok { Some(out[rs - 1]) } else { None };
+        let up = if u_ok { Some(out[rs - ctb_w]) } else { None };
+        out[rs] = compute(rx, ry, left, up);
     }
     out
 }
@@ -1260,7 +1331,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1322,7 +1393,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1383,7 +1454,7 @@ mod tests {
                         }
                     }
                 }
-                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4);
+                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
                 assert_eq!(sel.len(), 2);
                 for p in &sel {
                     assert_legal_sao(p, cf, bd, bd);

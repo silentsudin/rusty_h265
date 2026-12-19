@@ -3251,7 +3251,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         } else {
             4
         };
-        let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux);
+        let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux, h.threads as usize);
         let nal = encode_picture_pass(
             h,
             src,

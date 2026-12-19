@@ -339,6 +339,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   from +0.42% to **+0.29%**; QP26 is 624,494 B / 49.96 dB at 966 ms (was
   625,679 B / 49.94 dB / 969 ms), a slightly smaller and higher-PSNR stream
   at the same speed. Tiled P, B and all-intra streams are unchanged.
+- **Round-42 tile-parallel SAO selection (bit-exact):** `select_sao` now runs
+  its per-CTB selection in raster order independently for each tile on the
+  worker pool; merge candidates never cross a tile boundary, so each tile's
+  output is identical to the serial pass. Streams are byte-identical
+  (P8 `c74d49e3…`, AI8 `6505f8bd…`); A/B QP26 8T moves P-only 0.67 -> 0.55 s
+  (~18% faster) and all-intra 0.24 -> 0.22-0.23 s, while 1T and B streams
+  are unchanged (B runs tile-free so this path is not used).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
