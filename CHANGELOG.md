@@ -236,6 +236,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   `SeqTables::matches` against the current SPS/tile layout, and rebuilds only
   on geometry changes. A/B QP26 1T P-only moves from 1.23 to 1.22 s and
   B(2) from 1.43-1.44 to 1.42 s, with byte-identical streams.
+- **Round-19 benchmark refresh:** clean five-QP testsrc2 sweeps for the
+  cumulative round-16–18 bit-exact changes are recorded in
+  `target/bench/r19_ts1` and `r19_ts8`. BD-rates are unchanged (-0.62/-0.23/
+  +0.94% at 1T, -0.23/+0.88/+0.96% at 8T); QP26 times are 2.135/1.222/1.429 s
+  at 1T (AI/P/B) and 0.279/0.772/0.675 s at 8T. All-intra is 2.36x (1T) and
+  2.80x (8T) faster than equal-PSNR x265; P/B remain 1.23x/1.35x slower at
+  1T and 1.77x/2.91x slower at 8T.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
