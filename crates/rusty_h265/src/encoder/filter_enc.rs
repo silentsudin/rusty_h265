@@ -316,63 +316,69 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
     let max = (1i32 << bit_depth) - 1;
     let (pw, ph) = (rec.width, rec.height);
     let (sstride, rstride) = (src.stride, rec.stride);
-    let mut sums = [0i64; 4];
     let mut counts = [0u32; 4];
-    let mut sumsq = [0i64; 4];
     let base_total = base_known.unwrap_or_else(|| region_sse(src, rec, x0, y0, x1, y1));
     // A CTB strictly inside the picture with no tile boundaries has every
     // neighbour usable for all four edge classes. 87% of 720p CTBs take this
     // branch; it removes two bounds tests and two tile-id lookups from every
     // sample for every aux candidate.
     let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
-    if interior {
-        let off_a = da.1 as isize * rstride as isize + da.0 as isize;
-        let off_b = db.1 as isize * rstride as isize + db.0 as isize;
-        for y in y0..y1 {
-            let rrow = y * rstride;
-            let srow = y * sstride;
-            for x in x0..x1 {
-                let v = i32::from(rec.data[rrow + x]);
-                let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
-                let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
-                let e = 2 + (v - a).signum() + (v - b).signum();
-                let k = EDGE_CATEGORY[e as usize];
-                if k != 0 {
-                    let d = i64::from(i32::from(src.data[srow + x]) - v);
-                    let idx = k as usize - 1;
-                    sums[idx] += d;
-                    sumsq[idx] += d * d;
-                    counts[idx] += 1;
+    macro_rules! accumulate {
+        ($acc:ty) => {{
+            let mut sums = [0 as $acc; 4];
+            let mut sumsq = [0 as $acc; 4];
+            if interior {
+                let off_a = da.1 as isize * rstride as isize + da.0 as isize;
+                let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+                for y in y0..y1 {
+                    let rrow = y * rstride;
+                    let srow = y * sstride;
+                    for x in x0..x1 {
+                        let v = i32::from(rec.data[rrow + x]);
+                        let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
+                        let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
+                        let e = 2 + (v - a).signum() + (v - b).signum();
+                        let k = EDGE_CATEGORY[e as usize];
+                        if k != 0 {
+                            let d = i32::from(src.data[srow + x]) - v;
+                            let idx = k as usize - 1;
+                            sums[idx] += d as $acc;
+                            sumsq[idx] += (d * d) as $acc;
+                            counts[idx] += 1;
+                        }
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                        let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                        if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= pw as i32 || ay >= ph as i32 || bx >= pw as i32 || by >= ph as i32 {
+                            continue;
+                        }
+                        let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                        if !ctx.usable(x, y, ax, ay) || !ctx.usable(x, y, bx, by) {
+                            continue;
+                        }
+                        let v = i32::from(rec.data[y * rstride + x]);
+                        let a = i32::from(rec.data[ay * rstride + ax]);
+                        let b = i32::from(rec.data[by * rstride + bx]);
+                        let e = 2 + (v - a).signum() + (v - b).signum();
+                        let k = EDGE_CATEGORY[e as usize];
+                        if k != 0 {
+                            let d = i32::from(src.data[y * sstride + x]) - v;
+                            let idx = k as usize - 1;
+                            sums[idx] += d as $acc;
+                            sumsq[idx] += (d * d) as $acc;
+                            counts[idx] += 1;
+                        }
+                    }
                 }
             }
-        }
-    } else {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
-                let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
-                if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= pw as i32 || ay >= ph as i32 || bx >= pw as i32 || by >= ph as i32 {
-                    continue;
-                }
-                let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
-                if !ctx.usable(x, y, ax, ay) || !ctx.usable(x, y, bx, by) {
-                    continue;
-                }
-                let v = i32::from(rec.data[y * rstride + x]);
-                let a = i32::from(rec.data[ay * rstride + ax]);
-                let b = i32::from(rec.data[by * rstride + bx]);
-                let e = 2 + (v - a).signum() + (v - b).signum();
-                let k = EDGE_CATEGORY[e as usize];
-                if k != 0 {
-                    let d = i64::from(i32::from(src.data[y * sstride + x]) - v);
-                    let idx = k as usize - 1;
-                    sums[idx] += d;
-                    sumsq[idx] += d * d;
-                    counts[idx] += 1;
-                }
-            }
-        }
+            (sums.map(|v| v as i64), sumsq.map(|v| v as i64))
+        }};
     }
+    let (sums, sumsq) = if bit_depth <= 8 { accumulate!(i32) } else { accumulate!(i64) };
     let mut off = [0i32; 4];
     let mut sse = base_total as i64;
     for (k, &cnt) in counts.iter().enumerate() {
@@ -474,70 +480,82 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
     }
     let max = (1i32 << bit_depth) - 1;
     let (sstride, rstride) = (src.stride, rec.stride);
-    let mut sse = 0u64;
-    if params.type_idx == 1 {
-        let shift = u32::from(bit_depth - 5);
-        for y in y0..y1 {
-            let srow = y * sstride;
-            let rrow = y * rstride;
-            for x in x0..x1 {
-                let r = i32::from(rec.data[rrow + x]);
-                let b = (r >> shift) as usize;
-                let k = (b + 32 - (params.aux as usize & 31)) & 31;
-                let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
-                let d = i64::from(i32::from(src.data[srow + x]) - f);
-                sse += (d * d) as u64;
-            }
-        }
-    } else {
-        let (da, db) = edge_dirs(params.aux);
-        let (pw, ph) = (rec.width, rec.height);
-        let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
-        if interior {
-            let off_a = da.1 as isize * rstride as isize + da.0 as isize;
-            let off_b = db.1 as isize * rstride as isize + db.0 as isize;
-            for y in y0..y1 {
-                let srow = y * sstride;
-                let rrow = y * rstride;
-                for x in x0..x1 {
-                    let s = i32::from(src.data[srow + x]);
-                    let v = i32::from(rec.data[rrow + x]);
-                    let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
-                    let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
-                    let e = 2 + (v - a).signum() + (v - b).signum();
-                    let k = EDGE_CATEGORY[e as usize];
-                    let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
-                    let d = i64::from(s - vf);
-                    sse += (d * d) as u64;
+    // 8-bit: |d| <= 255 and at most 1024 samples per CTB, so an i32
+    // accumulator (66M max) is exact and avoids 64-bit multiply/add in the
+    // merge re-evaluation hot loop.
+    macro_rules! compute {
+        ($acc:ty) => {{
+            let mut sse: $acc = 0 as $acc;
+            if params.type_idx == 1 {
+                let shift = u32::from(bit_depth - 5);
+                for y in y0..y1 {
+                    let srow = y * sstride;
+                    let rrow = y * rstride;
+                    for x in x0..x1 {
+                        let r = i32::from(rec.data[rrow + x]);
+                        let b = (r >> shift) as usize;
+                        let k = (b + 32 - (params.aux as usize & 31)) & 31;
+                        let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
+                        let d = i32::from(src.data[srow + x]) - f;
+                        sse += (d * d) as $acc;
+                    }
                 }
-            }
-        } else {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let s = i32::from(src.data[y * sstride + x]);
-                    let v = i32::from(rec.data[y * rstride + x]);
-                    let mut vf = v;
-                    let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
-                    let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
-                    if ax >= 0 && ay >= 0 && bx >= 0 && by >= 0 && ax < pw as i32 && ay < ph as i32 && bx < pw as i32 && by < ph as i32 {
-                        let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
-                        if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
-                            let a = i32::from(rec.data[ay * rstride + ax]);
-                            let b = i32::from(rec.data[by * rstride + bx]);
+            } else {
+                let (da, db) = edge_dirs(params.aux);
+                let (pw, ph) = (rec.width, rec.height);
+                let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
+                if interior {
+                    let off_a = da.1 as isize * rstride as isize + da.0 as isize;
+                    let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+                    for y in y0..y1 {
+                        let srow = y * sstride;
+                        let rrow = y * rstride;
+                        for x in x0..x1 {
+                            let s = i32::from(src.data[srow + x]);
+                            let v = i32::from(rec.data[rrow + x]);
+                            let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
+                            let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
                             let e = 2 + (v - a).signum() + (v - b).signum();
                             let k = EDGE_CATEGORY[e as usize];
-                            if k != 0 {
-                                vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
-                            }
+                            let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
+                            let d = s - vf;
+                            sse += (d * d) as $acc;
                         }
                     }
-                    let d = i64::from(s - vf);
-                    sse += (d * d) as u64;
+                } else {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let s = i32::from(src.data[y * sstride + x]);
+                            let v = i32::from(rec.data[y * rstride + x]);
+                            let mut vf = v;
+                            let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                            let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                            if ax >= 0 && ay >= 0 && bx >= 0 && by >= 0 && ax < pw as i32 && ay < ph as i32 && bx < pw as i32 && by < ph as i32 {
+                                let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                                if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
+                                    let a = i32::from(rec.data[ay * rstride + ax]);
+                                    let b = i32::from(rec.data[by * rstride + bx]);
+                                    let e = 2 + (v - a).signum() + (v - b).signum();
+                                    let k = EDGE_CATEGORY[e as usize];
+                                    if k != 0 {
+                                        vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
+                                    }
+                                }
+                            }
+                            let d = s - vf;
+                            sse += (d * d) as $acc;
+                        }
+                    }
                 }
             }
-        }
+            sse as u64
+        }};
     }
-    sse
+    if bit_depth <= 8 {
+        compute!(u32)
+    } else {
+        compute!(u64)
+    }
 }
 
 /// Choose per-CTU SAO parameters for source vs already-deblocked reconstructed

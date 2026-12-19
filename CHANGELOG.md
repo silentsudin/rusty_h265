@@ -200,6 +200,12 @@ All notable changes to `rusty_h265` are documented here. The format follows
   0.83 s, so equal-PSNR x265 is 1.90x faster than our encoder instead of
   2.63x. The benchmark harness selects this grid automatically; all-intra
   keeps 2x2 tiles and B keeps `tiles=1` parallel pictures.
+- **Round-11 8-bit SAO edge/merge fast path (bit-exact):** edge-candidate
+  classification sums and the merge re-evaluation SSE now accumulate in
+  32-bit integers for 8-bit input (same bounds as round 8), avoiding 64-bit
+  multiply/add in the per-sample SAO loops; 10/12-bit streams keep the i64
+  path. All outputs are byte-identical; `target/bench/r11_pb1` confirms
+  unchanged P/B BD-rates (-0.23% / +0.94% at 1T).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

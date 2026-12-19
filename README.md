@@ -600,8 +600,11 @@ and both chroma components) and replaces the per-trial reference-list `Vec`s
 with stack slices, again bit-exact. Round 10 adopts a 3x3 tile grid for
 low-detail P-only 8T streams with three full inter trials per leaf (the extra
 trial recovers most of the tile-boundary RD loss): +0.88% BD-rate, inside the
-1% budget, and 0.83 s versus 1.15 s for 2x2 tiles. See `target/bench/r9_ts1`
-and `r10_ts8b` for the testsrc2 sweeps and `r7_rc` for the rate-control
+1% budget, and 0.83 s versus 1.15 s for 2x2 tiles. Round 11 extends the 8-bit
+32-bit-accumulator SAO fast path from best-band statistics to edge-candidate
+classification sums and merge re-evaluation SSE (10/12-bit keeps i64), again
+bit-exact. See `target/bench/r9_ts1` and `r10_ts8b` for the testsrc2 sweeps,
+`r11_pb1` for the round-11 P/B 1T check, and `r7_rc` for the rate-control
 suite; `final_mandel_*`
 holds the identical mandelbrot rate-distortion rows (wall times were
 measured directly).
