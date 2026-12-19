@@ -156,6 +156,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   streams use one full luma RD candidate / two SAO edge classes (all-intra)
   and two inter candidates / an earlier merge-skip exit / two SAO edge classes
   (P-only); B streams and high-detail content keep the thorough policy.
+- **Second encoder speed pass (bit-exact):** fixed-size forward DCT
+  specialisations for 4/8/16/32, NEON SAD for full-pel motion search and
+  sub-pel SAD scratch sized to the actual block, reused gathered reference
+  snapshots across intra mode trials, and interior-CTB fast paths for SAO
+  merge re-evaluation. testsrc2 1T times drop to 2.75/1.72/1.83 s
+  (AI/P/B) and 8T to 0.334/1.222/1.398 s; all-intra is 2.37x faster than
+  x265 at 8T and 1.90x at 1T. Rate-control times improve to 1.82/3.51/3.52 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

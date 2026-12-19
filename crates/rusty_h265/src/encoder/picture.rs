@@ -342,35 +342,69 @@ fn round_div(num: i64, den: i64) -> i64 {
 /// 12-bit, so every intermediate sum fits comfortably in `i32`; using 32-bit
 /// arithmetic here halves the scratch footprint and lets the compiler use
 /// wider SIMD lanes.
-fn forward_dct_1d(x: &[i32], out: &mut [i32], n: usize, step: usize) {
-    if n == 1 {
-        out[0] = x[0].wrapping_mul(i32::from(DCT32[0][0]));
-        return;
-    }
-    let h = n / 2;
-    let mut sym = [0i32; 16];
-    let mut anti = [0i32; 16];
-    for j in 0..h {
-        let a = x[j];
-        let b = x[n - 1 - j];
-        sym[j] = a.wrapping_add(b);
-        anti[j] = a.wrapping_sub(b);
-    }
-    // Even outputs: T_n[2m][j] == T_{n/2}[m][j] for j < n/2.
-    let mut even = [0i32; 16];
-    forward_dct_1d(&sym[..h], &mut even[..h], h, step * 2);
-    for m in 0..h {
-        out[2 * m] = even[m];
-    }
-    // Odd outputs: T_n[2m+1][j] for j < n/2 is not a smaller DCT, so sum it
-    // directly. The antisymmetric input half already folded the other half.
-    for m in 0..h {
-        let row = &DCT32[(2 * m + 1) * step];
-        let mut sum = 0i32;
-        for j in 0..h {
-            sum = sum.wrapping_add(i32::from(row[j]).wrapping_mul(anti[j]));
+#[inline(always)]
+fn forward_dct_1d_1(x: &[i32], out: &mut [i32], _step: usize) {
+    out[0] = x[0].wrapping_mul(i32::from(DCT32[0][0]));
+}
+
+#[inline(always)]
+fn forward_dct_1d_2(x: &[i32], out: &mut [i32], step: usize) {
+    let sym = x[0].wrapping_add(x[1]);
+    let anti = x[0].wrapping_sub(x[1]);
+    out[0] = sym.wrapping_mul(i32::from(DCT32[0][0]));
+    out[1] = anti.wrapping_mul(i32::from(DCT32[step][0]));
+}
+
+/// Fixed-size forward DCT recursion: the transform length is a constant at
+/// every level, so the scratch arrays have exactly `n/2` entries and LLVM
+/// unrolls the butterflies and cosine contractions. The previous dynamic
+/// recursion zeroed 16-entry scratch arrays at every level and stayed a
+/// top-three inter-encode hotspot.
+macro_rules! forward_dct_1d_fixed {
+    ($name:ident, $half:ident, $n:expr) => {
+        #[inline(always)]
+        fn $name(x: &[i32], out: &mut [i32], step: usize) {
+            let h = $n / 2;
+            let mut sym = [0i32; $n / 2];
+            let mut anti = [0i32; $n / 2];
+            for j in 0..h {
+                let a = x[j];
+                let b = x[$n - 1 - j];
+                sym[j] = a.wrapping_add(b);
+                anti[j] = a.wrapping_sub(b);
+            }
+            let mut even = [0i32; $n / 2];
+            $half(&sym[..h], &mut even[..h], step * 2);
+            for m in 0..h {
+                out[2 * m] = even[m];
+            }
+            for m in 0..h {
+                let row = &DCT32[(2 * m + 1) * step];
+                let mut sum = 0i32;
+                for j in 0..h {
+                    sum = sum.wrapping_add(i32::from(row[j]).wrapping_mul(anti[j]));
+                }
+                out[2 * m + 1] = sum;
+            }
         }
-        out[2 * m + 1] = sum;
+    };
+}
+
+forward_dct_1d_fixed!(forward_dct_1d_4, forward_dct_1d_2, 4);
+forward_dct_1d_fixed!(forward_dct_1d_8, forward_dct_1d_4, 8);
+forward_dct_1d_fixed!(forward_dct_1d_16, forward_dct_1d_8, 16);
+forward_dct_1d_fixed!(forward_dct_1d_32, forward_dct_1d_16, 32);
+
+#[inline(always)]
+fn forward_dct_1d(x: &[i32], out: &mut [i32], n: usize, step: usize) {
+    match n {
+        1 => forward_dct_1d_1(x, out, step),
+        2 => forward_dct_1d_2(x, out, step),
+        4 => forward_dct_1d_4(x, out, step),
+        8 => forward_dct_1d_8(x, out, step),
+        16 => forward_dct_1d_16(x, out, step),
+        32 => forward_dct_1d_32(x, out, step),
+        _ => unreachable!("DCT size must be a power of two up to 32"),
     }
 }
 
@@ -858,8 +892,22 @@ impl Pic<'_> {
         ];
         const SUBSET_MODES: [u8; 19] = [0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34];
         let modes: &[u8] = if n == 8 { &ALL_MODES } else { &SUBSET_MODES };
+        // Reference gathering (plane reads plus span substitution) is identical
+        // for every mode trial. Gather once, keep the unfiltered neighbour
+        // samples, and restore only the `2n` entries `intra::predict` filters in
+        // place before each trial; `refb`/`pl`/`pt` are recomputed per call.
+        gather(refs);
+        let clean_left = refs.left;
+        let clean_top = refs.top;
+        let clean_corner = refs.corner;
+        let n2 = 2 * n;
+        let restore = |refs: &mut RefSamples| {
+            refs.left[..n2].copy_from_slice(&clean_left[..n2]);
+            refs.top[..n2].copy_from_slice(&clean_top[..n2]);
+            refs.corner = clean_corner;
+        };
         for &mode in modes {
-            gather(refs);
+            restore(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, pred, n, false);
             let metric = if n == 8 {
                 let mut res = [0i32; 64];
@@ -896,7 +944,7 @@ impl Pic<'_> {
             2
         };
         for &(_, mode) in ranked[..ranked_len].iter().take(luma_candidates) {
-            gather(refs);
+            restore(refs);
             let _ = intra::predict(refs, n, mode, 0, self.bd_y, true, pred, n, false);
             for yy in 0..n {
                 for xx in 0..n {
@@ -1115,11 +1163,20 @@ impl Pic<'_> {
             let mut ranked_len = 0usize;
             let all_modes = self.slice_kind == SliceKind::I;
             let mut res4 = [0i32; 16];
+            Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
+            let clean_left = refs.left;
+            let clean_top = refs.top;
+            let clean_corner = refs.corner;
+            let restore = |refs: &mut RefSamples| {
+                refs.left[..8].copy_from_slice(&clean_left[..8]);
+                refs.top[..8].copy_from_slice(&clean_top[..8]);
+                refs.corner = clean_corner;
+            };
             for mode in 0..35u8 {
                 if !all_modes && mode > 2 && mode % 2 != 0 {
                     continue;
                 }
-                Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
+                restore(refs);
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
                 let sp = &self.src[0];
                 for yy in 0..4 {
@@ -1135,7 +1192,7 @@ impl Pic<'_> {
             type Trial = (f64, u8, Option<u8>, Vec<i32>, Vec<u16>, u64);
             let mut best: Option<Trial> = None;
             for &(_, mode) in ranked[..ranked_len].iter().take(trials) {
-                Self::gather_refs(&self.recon[0], xp, yp, 4, self.bd_y, avail, refs);
+                restore(refs);
                 let _ = intra::predict(refs, 4, mode, 0, self.bd_y, true, &mut pred, 4, false);
                 let sp = &self.src[0];
                 for yy in 0..4 {
@@ -1273,62 +1330,61 @@ impl Pic<'_> {
         let yi = (self.gy0 + y) as i32 + (mv[1] >> 2);
         let fx = (mv[0] & 3) as usize;
         let fy = (mv[1] & 3) as usize;
-        let mut sad = 0u32;
         if fx == 0 && fy == 0 && xi >= 0 && yi >= 0 && xi as usize + n <= rp.width && yi as usize + n <= rp.height {
             let xr = xi as usize;
             let yr = yi as usize;
-            for yy in 0..n {
-                let srow = (y + yy) * src.stride + x;
-                let rrow = (yr + yy) * rp.stride + xr;
-                for xx in 0..n {
-                    sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx])));
-                }
-            }
-            return sad;
+            return accel::pixel::sad_u16(&src.data[y * src.stride + x..], src.stride, &rp.data[yr * rp.stride + xr..], rp.stride, n, n);
         }
-        let mut out = [0u16; 1024];
-        let mut tmp = [0i16; 1408];
-        let mut dst = [0i16; 1024];
-        let fw = n + 7;
-        if xi >= 3 && yi >= 3 && xi as usize + n + 4 <= rp.width && yi as usize + n + 4 <= rp.height {
+        match n {
+            4 => self.luma_sad_subpel::<4, 16, 44>(rp, src, x, y, xi, yi, fx, fy),
+            8 => self.luma_sad_subpel::<8, 64, 120>(rp, src, x, y, xi, yi, fx, fy),
+            16 => self.luma_sad_subpel::<16, 256, 368>(rp, src, x, y, xi, yi, fx, fy),
+            32 => self.luma_sad_subpel::<32, 1024, 1248>(rp, src, x, y, xi, yi, fx, fy),
+            _ => unreachable!("luma block size must be 4, 8, 16 or 32"),
+        }
+    }
+
+    /// Sub-pel luma SAD for one prediction block. The stack scratch is sized
+    /// exactly to `N` so the common 8x8/16x16 trails do not zero several
+    /// kilobytes of unused 32x32 buffers on every motion-search evaluation.
+    #[allow(clippy::too_many_arguments)]
+    fn luma_sad_subpel<const N: usize, const NN: usize, const TMP: usize>(&self, rp: &Plane, src: &Plane, x: usize, y: usize, xi: i32, yi: i32, fx: usize, fy: usize) -> u32 {
+        let mut out = [0u16; NN];
+        let mut tmp = [0i16; TMP];
+        let mut dst = [0i16; NN];
+        let fw = N + 7;
+        if xi >= 3 && yi >= 3 && xi as usize + N + 4 <= rp.width && yi as usize + N + 4 <= rp.height {
             let off = (yi as usize - 3) * rp.stride + (xi as usize - 3);
             accel::mc::interp_luma(
                 &rp.data[off..],
                 rp.stride,
                 fx,
                 fy,
-                n,
-                n,
+                N,
+                N,
                 self.bd_y,
-                &mut dst[..n * n],
-                &mut tmp[..n * (n + 7)],
-                accel::mc::Out::Uni { pic: &mut out[..n * n], stride: n },
+                &mut dst[..NN],
+                &mut tmp[..TMP],
+                accel::mc::Out::Uni { pic: &mut out[..NN], stride: N },
             );
         } else {
             let mut pad = [0u16; 1600];
-            let fh = n + 7;
+            let fh = N + 7;
             accel::pixel::pad_footprint(&mut pad, &rp.data, rp.stride, rp.width, rp.height, xi - 3, yi - 3, fw, fh);
             accel::mc::interp_luma(
                 &pad,
                 fw,
                 fx,
                 fy,
-                n,
-                n,
+                N,
+                N,
                 self.bd_y,
-                &mut dst[..n * n],
-                &mut tmp[..n * (n + 7)],
-                accel::mc::Out::Uni { pic: &mut out[..n * n], stride: n },
+                &mut dst[..NN],
+                &mut tmp[..TMP],
+                accel::mc::Out::Uni { pic: &mut out[..NN], stride: N },
             );
         }
-        for yy in 0..n {
-            let srow = (y + yy) * src.stride + x;
-            let prow = yy * n;
-            for xx in 0..n {
-                sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(out[prow + xx])));
-            }
-        }
-        sad
+        accel::pixel::sad_u16(&src.data[y * src.stride + x..], src.stride, &out[..NN], N, N, N)
     }
 
     /// Integer-pel luma SAD over a regular pixel subsample, used only for the

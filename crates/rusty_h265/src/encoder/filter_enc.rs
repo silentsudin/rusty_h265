@@ -466,27 +466,48 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
     } else {
         let (da, db) = edge_dirs(params.aux);
         let (pw, ph) = (rec.width, rec.height);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let s = i32::from(src.data[y * sstride + x]);
-                let v = i32::from(rec.data[y * rstride + x]);
-                let mut vf = v;
-                let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
-                let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
-                if ax >= 0 && ay >= 0 && bx >= 0 && by >= 0 && ax < pw as i32 && ay < ph as i32 && bx < pw as i32 && by < ph as i32 {
-                    let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
-                    if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
-                        let a = i32::from(rec.data[ay * rstride + ax]);
-                        let b = i32::from(rec.data[by * rstride + bx]);
-                        let e = 2 + (v - a).signum() + (v - b).signum();
-                        let k = EDGE_CATEGORY[e as usize];
-                        if k != 0 {
-                            vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
+        let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
+        if interior {
+            let off_a = da.1 as isize * rstride as isize + da.0 as isize;
+            let off_b = db.1 as isize * rstride as isize + db.0 as isize;
+            for y in y0..y1 {
+                let srow = y * sstride;
+                let rrow = y * rstride;
+                for x in x0..x1 {
+                    let s = i32::from(src.data[srow + x]);
+                    let v = i32::from(rec.data[rrow + x]);
+                    let a = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_a)]);
+                    let b = i32::from(rec.data[(rrow + x).wrapping_add_signed(off_b)]);
+                    let e = 2 + (v - a).signum() + (v - b).signum();
+                    let k = EDGE_CATEGORY[e as usize];
+                    let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
+                    let d = i64::from(s - vf);
+                    sse += (d * d) as u64;
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let s = i32::from(src.data[y * sstride + x]);
+                    let v = i32::from(rec.data[y * rstride + x]);
+                    let mut vf = v;
+                    let (ax, ay) = (x as i32 + da.0, y as i32 + da.1);
+                    let (bx, by) = (x as i32 + db.0, y as i32 + db.1);
+                    if ax >= 0 && ay >= 0 && bx >= 0 && by >= 0 && ax < pw as i32 && ay < ph as i32 && bx < pw as i32 && by < ph as i32 {
+                        let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                        if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
+                            let a = i32::from(rec.data[ay * rstride + ax]);
+                            let b = i32::from(rec.data[by * rstride + bx]);
+                            let e = 2 + (v - a).signum() + (v - b).signum();
+                            let k = EDGE_CATEGORY[e as usize];
+                            if k != 0 {
+                                vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
+                            }
                         }
                     }
+                    let d = i64::from(s - vf);
+                    sse += (d * d) as u64;
                 }
-                let d = i64::from(s - vf);
-                sse += (d * d) as u64;
             }
         }
     }

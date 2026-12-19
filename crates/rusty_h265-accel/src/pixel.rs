@@ -2025,6 +2025,51 @@ mod tests {
     }
 }
 
+/// Sum of absolute differences between two `w x h` u16 blocks. Only full
+/// pixel rows are read; `a` and `b` start at the first sample of the block and
+/// advance by their strides. Falls back to the scalar loop for widths below
+/// eight or slices that cannot hold the last row.
+pub fn sad_u16(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if w % 8 == 0 && h > 0 && a.len() >= (h - 1) * a_stride + w && b.len() >= (h - 1) * b_stride + w {
+        // SAFETY: the length checks above cover every load; `sad_u16_neon`
+        // only uses `vld1q_u16` on eight-sample chunks inside `0..w`.
+        return unsafe { sad_u16_neon(a, a_stride, b, b_stride, w, h) };
+    }
+    let mut sum = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            sum = sum.wrapping_add(u32::from(a[y * a_stride + x].abs_diff(b[y * b_stride + x])));
+        }
+    }
+    sum
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn sad_u16_neon(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_u32(0);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    for y in 0..h {
+        let mut x = 0usize;
+        while x + 8 <= w {
+            // SAFETY: caller checked lengths and `x + 8 <= w`; both loads lie
+            // in their slices for every row below `h`.
+            let va = unsafe { vld1q_u16(ap.add(y * a_stride + x)) };
+            // SAFETY: as above for `b`.
+            let vb = unsafe { vld1q_u16(bp.add(y * b_stride + x)) };
+            let d = vabdq_u16(va, vb);
+            // Pairwise add-long into four u32 accumulators: `n*n*255` cannot
+            // overflow u32 for any supported block (max 32x32).
+            acc = vpadalq_u16(acc, d);
+            x += 8;
+        }
+    }
+    vaddvq_u32(acc)
+}
+
 #[cfg(test)]
 mod bench_combine {
     //! Prices the combine step, to decide whether fusing it into the
