@@ -405,6 +405,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   the exact integer quantiser. Streams are byte-identical; A/B QP26 1T is
   slightly faster on P (about 0.92 s) and B (about 1.10-1.11 s), all-intra
   unchanged.
+- **Round-58 NEON transpose for the 8x8 forward DCT (bit-exact):** the
+  `accel::fdct::fdct8` kernel now transposes its 8x8 matrix with eight NEON
+  4x4 transposes (`vtrn1q/vtrn2q` on 32-bit then 64-bit lanes) instead of two
+  scalar-tiled transposes between the vertical and horizontal butterfly
+  passes. Streams are byte-identical; A/B QP26 1T is slightly faster than
+  round 57 on P (about 0.91-0.93 s) and B (about 1.10-1.11 s), all-intra
+  unchanged.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

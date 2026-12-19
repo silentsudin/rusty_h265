@@ -51,6 +51,19 @@ unsafe fn fdct8_neon(res: &[i32], coef: &mut [i32]) {
         [e0, o1, e4, o3, e2, o5, e6, o7]
     }
 
+    #[target_feature(enable = "neon")]
+    unsafe fn transpose4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
+        let t0 = vtrn1q_s32(x[0], x[1]);
+        let t1 = vtrn2q_s32(x[0], x[1]);
+        let t2 = vtrn1q_s32(x[2], x[3]);
+        let t3 = vtrn2q_s32(x[2], x[3]);
+        let (t0, t1, t2, t3) = (vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t2), vreinterpretq_s64_s32(t3));
+        let o0 = vtrn1q_s64(t0, t2);
+        let o1 = vtrn1q_s64(t1, t3);
+        let o2 = vtrn2q_s64(t0, t2);
+        let o3 = vtrn2q_s64(t1, t3);
+        [vreinterpretq_s32_s64(o0), vreinterpretq_s32_s64(o1), vreinterpretq_s32_s64(o2), vreinterpretq_s32_s64(o3)]
+    }
     let rp = res.as_ptr();
     let mut lo_in = [vdupq_n_s32(0); 8];
     let mut hi_in = [vdupq_n_s32(0); 8];
@@ -60,40 +73,29 @@ unsafe fn fdct8_neon(res: &[i32], coef: &mut [i32]) {
     }
     let lo_y = unsafe { xf8(lo_in) };
     let hi_y = unsafe { xf8(hi_in) };
-    // Transpose the vertically transformed matrix so the second pass runs
-    // the same four-lane butterfly across frequency rows.
-    let mut m = [0i32; 64];
-    for k in 0..8 {
-        unsafe {
-            vst1q_s32(m.as_mut_ptr().add(k * 8), lo_y[k]);
-            vst1q_s32(m.as_mut_ptr().add(k * 8 + 4), hi_y[k]);
-        }
-    }
-    let mut t = [0i32; 64];
-    for x in 0..8 {
-        for k in 0..8 {
-            t[x * 8 + k] = m[k * 8 + x];
-        }
-    }
-    let mut lo_in = [vdupq_n_s32(0); 8];
-    let mut hi_in = [vdupq_n_s32(0); 8];
-    for x in 0..8 {
-        lo_in[x] = unsafe { vld1q_s32(t.as_ptr().add(x * 8)) };
-        hi_in[x] = unsafe { vld1q_s32(t.as_ptr().add(x * 8 + 4)) };
-    }
-    let lo_u = unsafe { xf8(lo_in) };
-    let hi_u = unsafe { xf8(hi_in) };
-    let mut u = [0i32; 64];
-    for l in 0..8 {
-        unsafe {
-            vst1q_s32(u.as_mut_ptr().add(l * 8), lo_u[l]);
-            vst1q_s32(u.as_mut_ptr().add(l * 8 + 4), hi_u[l]);
-        }
-    }
+    // Transpose the vertically transformed 8x8 matrix so the second pass runs
+    // the same four-lane butterfly across frequency rows. The matrix is four
+    // 4x4 blocks; each is transposed with `vtrn1q/vtrn2q`.
+    let a0 = unsafe { transpose4([lo_y[0], lo_y[1], lo_y[2], lo_y[3]]) };
+    let a1 = unsafe { transpose4([lo_y[4], lo_y[5], lo_y[6], lo_y[7]]) };
+    let b0 = unsafe { transpose4([hi_y[0], hi_y[1], hi_y[2], hi_y[3]]) };
+    let b1 = unsafe { transpose4([hi_y[4], hi_y[5], hi_y[6], hi_y[7]]) };
+    let t_lo = [a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], b0[2], b0[3]];
+    let t_hi = [a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], b1[2], b1[3]];
+    let lo_u = unsafe { xf8(t_lo) };
+    let hi_u = unsafe { xf8(t_hi) };
+    // Transpose back: output row k, columns l0..3 and l4..7.
+    let c0 = unsafe { transpose4([lo_u[0], lo_u[1], lo_u[2], lo_u[3]]) }; // k0..3, l0..3
+    let c1 = unsafe { transpose4([lo_u[4], lo_u[5], lo_u[6], lo_u[7]]) }; // k0..3, l4..7
+    let c2 = unsafe { transpose4([hi_u[0], hi_u[1], hi_u[2], hi_u[3]]) }; // k4..7, l0..3
+    let c3 = unsafe { transpose4([hi_u[4], hi_u[5], hi_u[6], hi_u[7]]) }; // k4..7, l4..7
     let cp = coef.as_mut_ptr();
-    for k in 0..8 {
-        for l in 0..8 {
-            unsafe { *cp.add(k * 8 + l) = u[l * 8 + k] };
+    for k in 0..4 {
+        unsafe {
+            vst1q_s32(cp.add(k * 8), c0[k]);
+            vst1q_s32(cp.add(k * 8 + 4), c1[k]);
+            vst1q_s32(cp.add((k + 4) * 8), c2[k]);
+            vst1q_s32(cp.add((k + 4) * 8 + 4), c3[k]);
         }
     }
 }
