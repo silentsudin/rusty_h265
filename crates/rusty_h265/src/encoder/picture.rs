@@ -597,11 +597,15 @@ impl Pic<'_> {
         let tr_count = if a_tr { n.min(w.saturating_sub(xb + n)) } else { 0 };
         debug_assert!(xb + n <= w && yb + n <= h);
         if a_left {
-            for k in 0..n {
-                refs.left[k] = plane.data[(yb + k) * plane.stride + xb - 1];
+            let stride = plane.stride;
+            let mut row = yb * stride + xb - 1;
+            for dst in &mut refs.left[..n] {
+                *dst = plane.data[row];
+                row += stride;
             }
-            for k in 0..bl_count {
-                refs.left[n + k] = plane.data[(yb + n + k) * plane.stride + xb - 1];
+            for dst in &mut refs.left[n..n + bl_count] {
+                *dst = plane.data[row];
+                row += stride;
             }
         }
         if a_top {
@@ -1494,9 +1498,11 @@ impl Pic<'_> {
         while yy < n {
             let srow = (y + yy) * src.stride + x;
             let rrow = (yr + yy) * rp.stride + xr;
+            let srowd = &src.data[srow..srow + n];
+            let rrowd = &rp.data[rrow..rrow + n];
             let mut xx = 0usize;
             while xx < n {
-                sad = sad.wrapping_add(u32::from(src.data[srow + xx].abs_diff(rp.data[rrow + xx])));
+                sad = sad.wrapping_add(u32::from(srowd[xx].abs_diff(rrowd[xx])));
                 xx += sub;
             }
             yy += sub;

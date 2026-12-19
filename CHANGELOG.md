@@ -295,6 +295,11 @@ All notable changes to `rusty_h265` are documented here. The format follows
   (AI/P/B) and 267/732/612 ms at 8T (was 2135/1174/1429 and 279/772/675 in
   round 19). All-intra is 2.78x (1T) and 2.90x (8T) faster than equal-PSNR
   x265; P/B are now 1.06x/1.19x slower at 1T and 1.68x/2.62x slower at 8T.
+- **Round-35 gather and coarse-SAD loop cleanup (bit-exact):** `gather_refs`
+  now walks the strided left reference column with an incrementing row
+  offset, and `luma_sad_single_coarse` takes row slices before stepping by the
+  subsample factor. Streams are byte-identical; A/B QP26 1T is P-only
+  1.05 -> 1.04 s, B(2) 1.27 -> 1.26 s and all-intra 1.80 -> 1.79 s.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

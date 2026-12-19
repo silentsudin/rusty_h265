@@ -632,7 +632,9 @@ turns the luma mode-search SAD/residual loops and the luma reconstruction
 commit into row-slice copies, again bit-exact: 1T P/B/AI fall to about
 1.05 / 1.27 / 1.83 s. Round 33 tracks the quantized non-zero bounds inside
 `forward_quant` and slices the intra NxN residual and reference-gather copies,
-bit-exact (about 1.05 / 1.26 / 1.80 s). See
+bit-exact (about 1.05 / 1.26 / 1.80 s). Round 35 cleans up the strided left
+reference gather and the coarse SAD row stepping (about 1.04 / 1.26 / 1.79 s).
+See
 `target/bench/r34_ts1` and `r34_ts8` for the round-34 testsrc2 sweeps
 (after the round-20–33 speed work), `r7_rc` for the rate-control suite;
 `final_mandel_*`
