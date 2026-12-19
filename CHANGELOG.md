@@ -424,7 +424,10 @@ All notable changes to `rusty_h265` are documented here. The format follows
   shared NEON 4x4 transpose helper is reused to replace both scalar-tiled
   16x16 transposes in `fdct16` with NEON block transposes. Streams are
   byte-identical; A/B QP26 1T is slightly faster on P (about 0.91 s) and B
-  (about 1.10 s), all-intra unchanged within noise.
+  (about 1.10 s), all-intra unchanged within noise. The shared NEON
+  `transpose4` helper is gated behind `feature = "simd"` + aarch64 so
+  no-default-features builds keep compiling (verified by the scalar test
+  suite).
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

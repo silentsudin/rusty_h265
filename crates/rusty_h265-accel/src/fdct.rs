@@ -25,6 +25,7 @@ pub fn fdct8(res: &[i32], coef: &mut [i32]) -> bool {
     false
 }
 
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 unsafe fn transpose4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
     let t0 = vtrn1q_s32(x[0], x[1]);
