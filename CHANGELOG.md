@@ -420,6 +420,11 @@ All notable changes to `rusty_h265` are documented here. The format follows
   dispatches to it. Streams are byte-identical; A/B QP26 1T is slightly faster
   on all modes (all-intra about 1.70 s, P about 0.91-0.92 s, B about
   1.09-1.10 s).
+- **Round-60 NEON transpose for the 16x16 forward DCT (bit-exact):** the
+  shared NEON 4x4 transpose helper is reused to replace both scalar-tiled
+  16x16 transposes in `fdct16` with NEON block transposes. Streams are
+  byte-identical; A/B QP26 1T is slightly faster on P (about 0.91 s) and B
+  (about 1.10 s), all-intra unchanged within noise.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

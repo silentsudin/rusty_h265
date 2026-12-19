@@ -25,6 +25,20 @@ pub fn fdct8(res: &[i32], coef: &mut [i32]) -> bool {
     false
 }
 
+#[target_feature(enable = "neon")]
+unsafe fn transpose4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
+    let t0 = vtrn1q_s32(x[0], x[1]);
+    let t1 = vtrn2q_s32(x[0], x[1]);
+    let t2 = vtrn1q_s32(x[2], x[3]);
+    let t3 = vtrn2q_s32(x[2], x[3]);
+    let (t0, t1, t2, t3) = (vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t2), vreinterpretq_s64_s32(t3));
+    let o0 = vtrn1q_s64(t0, t2);
+    let o1 = vtrn1q_s64(t1, t3);
+    let o2 = vtrn2q_s64(t0, t2);
+    let o3 = vtrn2q_s64(t1, t3);
+    [vreinterpretq_s32_s64(o0), vreinterpretq_s32_s64(o1), vreinterpretq_s32_s64(o2), vreinterpretq_s32_s64(o3)]
+}
+
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 unsafe fn fdct8_neon(res: &[i32], coef: &mut [i32]) {
@@ -54,19 +68,6 @@ unsafe fn fdct8_neon(res: &[i32], coef: &mut [i32]) {
         [e0, o1, e4, o3, e2, o5, e6, o7]
     }
 
-    #[target_feature(enable = "neon")]
-    unsafe fn transpose4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
-        let t0 = vtrn1q_s32(x[0], x[1]);
-        let t1 = vtrn2q_s32(x[0], x[1]);
-        let t2 = vtrn1q_s32(x[2], x[3]);
-        let t3 = vtrn2q_s32(x[2], x[3]);
-        let (t0, t1, t2, t3) = (vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t2), vreinterpretq_s64_s32(t3));
-        let o0 = vtrn1q_s64(t0, t2);
-        let o1 = vtrn1q_s64(t1, t3);
-        let o2 = vtrn2q_s64(t0, t2);
-        let o3 = vtrn2q_s64(t1, t3);
-        [vreinterpretq_s32_s64(o0), vreinterpretq_s32_s64(o1), vreinterpretq_s32_s64(o2), vreinterpretq_s32_s64(o3)]
-    }
     let rp = res.as_ptr();
     let mut lo_in = [vdupq_n_s32(0); 8];
     let mut hi_in = [vdupq_n_s32(0); 8];
@@ -258,9 +259,18 @@ unsafe fn fdct16_neon(res: &[i32], coef: &mut [i32]) {
         }
     }
     let mut t = [0i32; 256];
-    for k in 0..16 {
-        for x in 0..16 {
-            t[x * 16 + k] = tmp[k * 16 + x];
+    for rb in 0..4usize {
+        for cb in 0..4usize {
+            let a = [
+                unsafe { vld1q_s32(tmp.as_ptr().add((rb * 4) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(tmp.as_ptr().add((rb * 4 + 1) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(tmp.as_ptr().add((rb * 4 + 2) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(tmp.as_ptr().add((rb * 4 + 3) * 16 + cb * 4)) },
+            ];
+            let o = unsafe { transpose4(a) };
+            for j in 0..4usize {
+                unsafe { vst1q_s32(t.as_mut_ptr().add((cb * 4 + j) * 16 + rb * 4), o[j]) };
+            }
         }
     }
     let mut u = [0i32; 256];
@@ -275,9 +285,18 @@ unsafe fn fdct16_neon(res: &[i32], coef: &mut [i32]) {
         }
     }
     let cp = coef.as_mut_ptr();
-    for k in 0..16 {
-        for l in 0..16 {
-            unsafe { *cp.add(k * 16 + l) = u[l * 16 + k] };
+    for rb in 0..4usize {
+        for cb in 0..4usize {
+            let a = [
+                unsafe { vld1q_s32(u.as_ptr().add((rb * 4) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(u.as_ptr().add((rb * 4 + 1) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(u.as_ptr().add((rb * 4 + 2) * 16 + cb * 4)) },
+                unsafe { vld1q_s32(u.as_ptr().add((rb * 4 + 3) * 16 + cb * 4)) },
+            ];
+            let o = unsafe { transpose4(a) };
+            for j in 0..4usize {
+                unsafe { vst1q_s32(cp.add((cb * 4 + j) * 16 + rb * 4), o[j]) };
+            }
         }
     }
 }
