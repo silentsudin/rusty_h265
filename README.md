@@ -517,12 +517,12 @@ high-detail and B streams):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 870,330 | 49.83 dB | 2.60 s |
-| all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.33 s |
-| P-only, GOP 30, 1 thread | 625,111 | 50.03 dB | 1.59 s |
-| P-only, GOP 30, 8 threads (2x2 tiles) | 630,083 | 50.09 dB | 1.22 s |
-| B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.83 s |
-| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 595,974 | 49.23 dB | 1.40 s |
+| all-intra, 1 thread | 870,330 | 49.83 dB | 2.51 s |
+| all-intra, 8 threads (2x2 tiles) | 874,087 | 49.83 dB | 0.32 s |
+| P-only, GOP 30, 1 thread | 625,111 | 50.03 dB | 1.46 s |
+| P-only, GOP 30, 8 threads (2x2 tiles) | 630,083 | 50.09 dB | 1.15 s |
+| B, GOP 30, 2 B pictures, 1 thread | 595,974 | 49.23 dB | 1.72 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 595,974 | 49.23 dB | 1.22 s |
 
 The same configurations on the high-detail `mandelbrot` clip at QP 26 (its
 rate-distortion outputs are unchanged by the speed work below; only timings
@@ -530,12 +530,12 @@ moved):
 
 | configuration | bytes | PSNR avg | encode time |
 |---|---|---|---|
-| all-intra, 1 thread | 1,257,737 | 47.02 dB | 3.57 s |
-| all-intra, 8 threads (tiles=1, frame-parallel) | 1,257,737 | 47.02 dB | 0.55 s |
-| P-only, GOP 30, 1 thread | 716,696 | 46.99 dB | 3.81 s |
-| P-only, GOP 30, 8 threads (tiles=1) | 716,696 | 46.99 dB | 3.78 s |
-| B, GOP 30, 2 B pictures, 1 thread | 636,379 | 46.37 dB | 4.94 s |
-| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 636,379 | 46.37 dB | 2.77 s |
+| all-intra, 1 thread | 1,257,737 | 47.02 dB | 3.23 s |
+| all-intra, 8 threads (tiles=1, frame-parallel) | 1,257,737 | 47.02 dB | 0.51 s |
+| P-only, GOP 30, 1 thread | 716,696 | 46.99 dB | 3.64 s |
+| P-only, GOP 30, 8 threads (tiles=1) | 716,696 | 46.99 dB | 3.65 s |
+| B, GOP 30, 2 B pictures, 1 thread | 636,379 | 46.37 dB | 4.70 s |
+| B, GOP 30, 2 B pictures, 8 threads (tiles=1, parallel B) | 636,379 | 46.37 dB | 2.62 s |
 
 All threaded outputs are byte-identical to the single-threaded streams for the
 same tile grid. A sampled-luma-gradient probe selects the inter profile:
@@ -586,13 +586,15 @@ Round 5 added an NEON 8x8 transpose inside the transposed-angular kernel,
 linear-time top-k selection for intra candidate ranking (instead of a full
 sort), and per-size cached DCT row norms. All of these are bit-exact to the
 round-4 stream. Round 6 adds the single-slice low-detail P speed policy
-described above (tiled 8T P, B and all-intra streams remain unchanged). See
-`target/bench/r4_ts1` and `r4_ts8` for the testsrc2 B (and all-intra 8T)
-sweeps, `r5_ai1b` for the clean all-intra 1T sweep, `r6_p1_combo` for the
-single-slice P-only 1T sweep (the hardcoded policy produces the identical
-bitstream), and `r4_rc` for the rate-control suite; `final_mandel_*` holds the
-identical mandelbrot rate-distortion rows (round-4 wall times were measured
-directly).
+described above. Round 7 removes the last per-leaf heap allocations from the
+inter candidate ranking (fixed stack arrays for merge/ranked/approx/best
+lists), adds an allocation-free luma-only SAD for bi-predicted merge
+candidates (no chroma prediction or `McBlock` vectors), and adds a NEON
+`avg_block` kernel for full-pel bi-prediction; all round-7 streams are
+bit-exact to round 6. See `target/bench/r7_ts1` and `r7_ts8` for the
+testsrc2 sweeps and `r7_rc` for the rate-control suite; `final_mandel_*`
+holds the identical mandelbrot rate-distortion rows (wall times were
+measured directly).
 
 Multi-reference B streams declare `MaxNumReorderPics` as
 `max(b_frames, refs)` so the decoder holds the `refs` lookahead anchors until
@@ -606,15 +608,15 @@ thread, target 2500 kbit/s:
 
 | arm | actual kbit/s | delta | PSNR | time |
 |---|---:|---:|---:|---:|
-| ours single-pass ABR | 2466 | -1.3% | 41.43 dB | 1.82 s |
-| ours two-pass ABR | 2471 | -1.2% | 42.13 dB | 3.51 s |
-| ours two-pass CBR | 2483 | -0.7% | 42.15 dB | 3.52 s |
-| x265 single-pass ABR | 2473 | -1.1% | 42.14 dB | 0.89 s |
-| x265 two-pass ABR | 2475 | -1.0% | 42.36 dB | 1.79 s |
+| ours single-pass ABR | 2466 | -1.3% | 41.43 dB | 1.65 s |
+| ours two-pass ABR | 2471 | -1.2% | 42.13 dB | 3.16 s |
+| ours two-pass CBR | 2483 | -0.7% | 42.15 dB | 3.18 s |
+| x265 single-pass ABR | 2473 | -1.1% | 42.14 dB | 0.84 s |
+| x265 two-pass ABR | 2475 | -1.0% | 42.36 dB | 1.70 s |
 
 All arms land within 1.3% of the target. Two-pass ABR/CBR are within 0.23 dB
 of x265 two-pass; single-pass is 0.71 dB behind x265 single-pass, and all our
-rate-control encodes remain about 2x slower than x265.
+rate-control encodes remain about 1.9-2.0x slower than x265.
 
 ### Compared with stock x265 4.1
 
@@ -627,38 +629,39 @@ clock and vary by a few percent run to run on the M3 Max. The harness passes
 x265 medium uses three references). For 8T it selects compression-preserving
 tile grids: 2x2 tiles for low-detail AI/P, `tiles=1` for high-detail and all B
 streams (parallel B frames still use the worker pool). Full per-QP rows and
-raw JSON are under `target/bench/r4_ts1` and `r4_ts8` for testsrc2 and
+raw JSON are under `target/bench/r7_ts1` and `r7_ts8` for testsrc2 and
 `target/bench/final_mandel_1t` / `final_mandel_8t` for mandelbrot (5-point QP
 sweeps 22..30; BD-rate integrates log rate piecewise-linearly over the
 overlapping PSNR range). Negative BD-rate is better.
 
 | clip | mode | 1T BD-rate | 8T BD-rate | 1T ours ms / x265 ms | 8T ours ms / x265 ms |
 |---|---|---:|---:|---:|---:|
-| testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2595 / 5290 | 334 / 804 |
-| testsrc2 | P-only GOP30 | **-0.23%** | +0.07% | 1590 / 1004 | 1222 / 421 |
-| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1831 / 1028 | 1398 / 227 |
-| mandelbrot | all-intra | +0.86% | +0.86% | 3570 / 6444 | 550 / 982 |
-| mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3810 / 1096 | 3780 / 363 |
-| mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 4940 / 1124 | 2770 / 225 |
+| testsrc2 | all-intra | **-0.62%** | **-0.23%** | 2508 / 5275 | 321 / 784 |
+| testsrc2 | P-only GOP30 | **-0.23%** | +0.07% | 1464 / 970 | 1153 / 409 |
+| testsrc2 | B(2) GOP30 | +0.94% | +0.96% | 1718 / 1003 | 1224 / 224 |
+| mandelbrot | all-intra | +0.86% | +0.86% | 3230 / 6444 | 510 / 982 |
+| mandelbrot | P-only GOP30 | **-0.32%** | **-0.32%** | 3640 / 1096 | 3650 / 363 |
+| mandelbrot | B(2) GOP30 | **-1.23%** | **-1.23%** | 4700 / 1124 | 2620 / 225 |
 
 Compression is within 1% of x265 medium's rate-distortion curve on every
 clip/mode/thread-count combination (and better on 7 of 12 entries). The 1T
 time improvement since the first encoder is now large (18.3/33.7/41.5 s to
-2.60/1.72/1.83 s on testsrc2). **All-intra now meets the 2x target at both
-thread counts**: 2.595 s vs x265's 5.219 s at equal PSNR (2.01x faster) at 1T,
-and 0.334 s vs 0.791 s (2.37x faster) at 8T. The mandelbrot all-intra path is
-about 1.8x faster than x265 at both thread counts. The **overall "2x faster at
-1T and 8T across all modes" target is still not met**: on testsrc2, P-only and
-B are 1.48x and 1.64x slower at 1T (equal-PSNR x265 times 1.072/1.115 s vs
-our 1.590/1.831 s); at 8T the compression-preserving tile grid leaves P-only
-2.73x slower (1.222 vs 0.448 s) and B 5.87x slower (1.398 vs 0.238 s; x265's
-8T WPP is very strong here). On the high-detail mandelbrot clip the thorough policy
-keeps P/B 3.5-12x slower than x265, since speed is deliberately traded for the
+2.51/1.46/1.72 s on testsrc2). **All-intra now meets the 2x target at both
+thread counts**: 2.508 s vs x265's 5.142 s at equal PSNR (2.05x faster) at 1T,
+and 0.321 s vs 0.778 s (2.42x faster) at 8T; the mandelbrot all-intra path is
+about 1.9-2.0x faster. The **overall "2x faster at 1T and 8T across all modes"
+target is still not met**: on testsrc2, P-only and B are 1.44x and 1.52x
+slower at 1T (equal-PSNR x265 times 1.020/1.129 s vs our 1.464/1.718 s); at 8T
+the compression-preserving tile grid leaves P-only 2.61x slower (1.153 vs
+0.441 s) and B 5.23x slower (1.224 vs 0.234 s; x265's 8T WPP is very strong
+here). On the high-detail mandelbrot clip the thorough policy keeps P/B
+3.2-11.6x slower than x265, since speed is deliberately traded for the
 +0.86%/-0.32%/-1.23% rate-distortion result. Faster 4x4-tile 8T
 configurations exist (`--tiles 4`); a 3x3-tile P-only 8T experiment measured
 +1.17% BD-rate (outside the 1% budget) and was not adopted. The remaining open
 work is encoder inter speed, tile-aware rate distortion, and the single-pass
 rate-control gap.
+
 
 ## Architecture
 

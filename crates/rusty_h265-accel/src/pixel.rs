@@ -1668,6 +1668,39 @@ unsafe fn copy_run<const V: usize>(d: *mut u16, s: *const u16, n: usize) {
     }
 }
 
+/// NEON rounding average `(a + b + 1) >> 1` for u16 prediction blocks.
+///
+/// # Safety
+/// The three blocks must hold `h` rows at their strides and `dst` must not
+/// overlap `a` or `b`.
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn avg_block_neon(dst: *mut u16, dst_stride: usize, a: *const u16, a_stride: usize, b: *const u16, b_stride: usize, w: usize, h: usize) {
+    use std::arch::aarch64::*;
+    for y in 0..h {
+        let mut x = 0usize;
+        while x + 8 <= w {
+            // SAFETY: caller checked block footprints and `x + 8 <= w`.
+            let va = unsafe { vld1q_u16(a.add(y * a_stride + x)) };
+            // SAFETY: as above for b.
+            let vb = unsafe { vld1q_u16(b.add(y * b_stride + x)) };
+            // `vrshrq_n_u16` is the rounding right shift, so the result is
+            // `(a + b + 1) >> 1`; the sum cannot overflow u16 (max 2*4095).
+            let s = vrshrq_n_u16(vaddq_u16(va, vb), 1);
+            unsafe { vst1q_u16(dst.add(y * dst_stride + x), s) };
+            x += 8;
+        }
+        while x < w {
+            unsafe {
+                let av = i32::from(*a.add(y * a_stride + x));
+                let bv = i32::from(*b.add(y * b_stride + x));
+                *dst.add(y * dst_stride + x) = ((av + bv + 1) >> 1) as u16;
+            }
+            x += 1;
+        }
+    }
+}
+
 /// Rounding average of two `w x h` rectangles — full-pel bi-prediction.
 #[allow(clippy::too_many_arguments)]
 pub fn avg_block(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) {
@@ -1684,6 +1717,12 @@ pub fn avg_block(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usize,
             crate::Isa::Avx2 => return unsafe { x86::avg_block_avx2(dst.as_mut_ptr(), dst_stride, a.as_ptr(), a_stride, b.as_ptr(), b_stride, w, h) },
             _ => return unsafe { x86::avg_block_sse2(dst.as_mut_ptr(), dst_stride, a.as_ptr(), a_stride, b.as_ptr(), b_stride, w, h) },
         }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if ok {
+        // SAFETY: footprints checked above; `avg_block_neon` only reads and
+        // writes inside them.
+        return unsafe { avg_block_neon(dst.as_mut_ptr(), dst_stride, a.as_ptr(), a_stride, b.as_ptr(), b_stride, w, h) };
     }
     avg_block_scalar(dst, dst_stride, a, a_stride, b, b_stride, w, h);
 }

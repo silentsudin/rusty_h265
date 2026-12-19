@@ -1323,6 +1323,11 @@ impl Pic<'_> {
             if motion.flags == 2 {
                 return self.luma_sad_single_fast(1, motion.ref_idx[1], x, y, n, motion.mv[1]);
             }
+            if motion.flags == 3 {
+                let r0 = &self.refs_l0[motion.ref_idx[0] as usize].planes;
+                let r1 = &self.refs_l1[motion.ref_idx[1] as usize].planes;
+                return mc_enc::luma_predict_sad(&self.src[0], [Some(r0), Some(r1)], motion, x, y, n, self.bd_y);
+            }
         }
         let l0: Vec<&[Plane; 3]> = if motion.flags & 1 != 0 { self.refs_l0.iter().map(|r| &r.planes).collect() } else { Vec::new() };
         let l1: Vec<&[Plane; 3]> = if motion.flags & 2 != 0 { self.refs_l1.iter().map(|r| &r.planes).collect() } else { Vec::new() };
@@ -1524,40 +1529,46 @@ impl Pic<'_> {
     /// Merge candidate list for a 2Nx2N CU, mirroring the decoder's
     /// `merge_motion`: A1, B1, B0, A0, B2, temporal candidate when enabled,
     /// combined bi-predictive pairs for B, then zero candidates to five.
-    fn merge_candidates(&self, x: usize, y: usize, n: usize) -> Vec<MotionEnc> {
+    fn merge_candidates(&self, x: usize, y: usize, n: usize) -> ([MotionEnc; 5], usize) {
         let cur_zs = self.zs(x, y);
         let (xi, yi) = (x as i32, y as i32);
         let (wi, hi) = (n as i32, n as i32);
-        let mut cands: Vec<MotionEnc> = Vec::with_capacity(5);
+        let mut cands = [MotionEnc::default(); 5];
+        let mut len = 0usize;
         let a1 = self.inter_neighbor(xi - 1, yi + hi - 1, cur_zs);
         if let Some(m) = a1 {
-            cands.push(m);
+            cands[len] = m;
+            len += 1;
         }
         let b1 = self.inter_neighbor(xi + wi - 1, yi - 1, cur_zs);
         if let Some(m) = b1 {
             if !a1.is_some_and(|a| same_motion(&a, &m)) {
-                cands.push(m);
+                cands[len] = m;
+                len += 1;
             }
         }
         if let Some(m) = self.inter_neighbor(xi + wi, yi - 1, cur_zs) {
             if !b1.is_some_and(|b| same_motion(&b, &m)) {
-                cands.push(m);
+                cands[len] = m;
+                len += 1;
             }
         }
         if let Some(m) = self.inter_neighbor(xi - 1, yi + hi, cur_zs) {
             if !a1.is_some_and(|a| same_motion(&a, &m)) {
-                cands.push(m);
+                cands[len] = m;
+                len += 1;
             }
         }
-        if cands.len() != 4 {
+        if len != 4 {
             if let Some(m) = self.inter_neighbor(xi - 1, yi - 1, cur_zs) {
                 if !a1.is_some_and(|a| same_motion(&a, &m)) && !b1.is_some_and(|b| same_motion(&b, &m)) {
-                    cands.push(m);
+                    cands[len] = m;
+                    len += 1;
                 }
             }
         }
         let max = 5usize;
-        if cands.len() < max && self.h.temporal_mvp && self.collocated.is_some() {
+        if len < max && self.h.temporal_mvp && self.collocated.is_some() {
             let mut t = MotionEnc::default();
             if let Some(mv) = self.temporal_mv(x, y, n, 0, 0) {
                 t.mv[0] = mv;
@@ -1572,24 +1583,26 @@ impl Pic<'_> {
                 }
             }
             if t.flags != 0 {
-                cands.push(t);
+                cands[len] = t;
+                len += 1;
             }
         }
-        let num_orig = cands.len();
+        let num_orig = len;
         if self.slice_kind == SliceKind::B && num_orig > 1 && num_orig < max {
             let mut comb_idx = 0usize;
-            while comb_idx < num_orig * (num_orig - 1) && cands.len() < max {
+            while comb_idx < num_orig * (num_orig - 1) && len < max {
                 let l0c = cands[MERGE_L0[comb_idx]];
                 let l1c = cands[MERGE_L1[comb_idx]];
                 if l0c.flags & 1 != 0 && l1c.flags & 2 != 0 {
                     let p0 = self.refs_l0[l0c.ref_idx[0] as usize].poc;
                     let p1 = self.refs_l1[l1c.ref_idx[1] as usize].poc;
                     if p0 != p1 || l0c.mv[0] != l1c.mv[1] {
-                        cands.push(MotionEnc {
+                        cands[len] = MotionEnc {
                             flags: 3,
                             mv: [l0c.mv[0], l1c.mv[1]],
                             ref_idx: [l0c.ref_idx[0], l1c.ref_idx[1]],
-                        });
+                        };
+                        len += 1;
                     }
                 }
                 comb_idx += 1;
@@ -1601,24 +1614,26 @@ impl Pic<'_> {
             self.refs_l0.len()
         };
         let mut zero_idx = 0usize;
-        while cands.len() < max {
+        while len < max {
             let r = if zero_idx < num_ref { zero_idx as u8 } else { 0 };
             if self.slice_kind == SliceKind::B {
-                cands.push(MotionEnc {
+                cands[len] = MotionEnc {
                     flags: 3,
                     mv: [[0, 0]; 2],
                     ref_idx: [r, r],
-                });
+                };
+                len += 1;
             } else {
-                cands.push(MotionEnc {
+                cands[len] = MotionEnc {
                     flags: 1,
                     mv: [[0, 0]; 2],
                     ref_idx: [r, 0],
-                });
+                };
+                len += 1;
             }
             zero_idx += 1;
         }
-        cands
+        (cands, len)
     }
 
     /// AMVP predictor list for list `lx` and target reference `ref_idx`,
@@ -1932,18 +1947,28 @@ impl Pic<'_> {
         }
         let (merge_n, l0_n, l1_n, bi_n) = (2usize, 2usize, 2usize, 2usize);
         let lambda = self.lambda();
-        let merge = self.merge_candidates(x, y, n);
-        let mut ranked: Vec<(u32, usize)> = merge.iter().enumerate().map(|(i, m)| (self.luma_sad_motion(x, y, n, m), i)).collect();
+        let (merge, merge_len) = self.merge_candidates(x, y, n);
+        // All ranking buffers are fixed-size stack arrays: this function runs
+        // for every inter leaf, and the previous five heap `Vec`s per leaf
+        // showed up in malloc/free profile samples.
+        let mut ranked = [(0u32, 0usize); 5];
+        for (i, m) in merge[..merge_len].iter().enumerate() {
+            ranked[i] = (self.luma_sad_motion(x, y, n, m), i);
+        }
+        let ranked = &mut ranked[..merge_len];
         ranked.sort_unstable();
         let approx_cost = |sad: u32, bits: f64| -> f64 {
             let nn = (n * n) as f64;
             lambda.mul_add(bits, (sad as f64) * (sad as f64) / nn)
         };
-        // (approx RD cost, motion, merge index, motion bits)
-        let mut approx: Vec<(f64, MotionEnc, Option<usize>, f64)> = Vec::with_capacity(6);
+        // (approx RD cost, motion, merge index, motion bits); max 2 merge + 2
+        // L0 + 2 L1 + 4 bi combinations = 10.
+        let mut approx = [(0.0f64, MotionEnc::default(), None::<usize>, 0.0f64); 12];
+        let mut alen = 0usize;
         for &(sad, i) in ranked.iter().take(merge_n.min(2)) {
             let bits = 2.0 + i as f64;
-            approx.push((approx_cost(sad, bits), merge[i], Some(i), bits));
+            approx[alen] = (approx_cost(sad, bits), merge[i], Some(i), bits);
+            alen += 1;
         }
         let extra_ref_bits = if self.refs_l0.len() + self.refs_l1.len() > 2 { 2.0 } else { 0.0 };
         let merge_best_sad = ranked.first().map_or(u32::MAX, |&(s, _)| s);
@@ -1964,51 +1989,57 @@ impl Pic<'_> {
         };
         let skip_search = skip_thresh > 0.0 && (merge_best_sad as f64) <= skip_thresh * (n * n) as f64;
         if !skip_search {
-            let mut best_l0: Vec<(u32, u8, [i32; 2])> = Vec::new();
-            for r in 0..self.refs_l0.len() {
+            debug_assert!(self.refs_l0.len() <= 4 && self.refs_l1.len() <= 4);
+            let mut best_l0 = [(u32::MAX, 0u8, [0i32; 2]); 4];
+            for (r, slot) in best_l0.iter_mut().enumerate().take(self.refs_l0.len()) {
                 let r = r as u8;
                 let mvps = self.amvp_mvps(x, y, n, 0, r as usize);
                 let starts = [[0, 0], mvps[0], mvps[1]];
                 let mv = self.search_mv(0, r, x, y, n, &starts);
-                best_l0.push((self.luma_sad_single(0, r, x, y, n, mv), r, mv));
+                *slot = (self.luma_sad_single(0, r, x, y, n, mv), r, mv);
             }
-            best_l0.sort_unstable_by_key(|e| e.0);
-            best_l0.truncate(l0_n);
-            let mut best_l1: Vec<(u32, u8, [i32; 2])> = Vec::new();
+            let l0_len = self.refs_l0.len();
+            best_l0[..l0_len].sort_unstable_by_key(|e| e.0);
+            let l0_take = l0_len.min(l0_n);
+            let mut best_l1 = [(u32::MAX, 0u8, [0i32; 2]); 4];
+            let mut l1_len = 0usize;
             if self.slice_kind == SliceKind::B {
-                for r in 0..self.refs_l1.len() {
+                for (r, slot) in best_l1.iter_mut().enumerate().take(self.refs_l1.len()) {
                     let r = r as u8;
                     let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
                     let starts = [[0, 0], mvps[0], mvps[1]];
                     let mv = self.search_mv(1, r, x, y, n, &starts);
-                    best_l1.push((self.luma_sad_single(1, r, x, y, n, mv), r, mv));
+                    *slot = (self.luma_sad_single(1, r, x, y, n, mv), r, mv);
                 }
-                best_l1.sort_unstable_by_key(|e| e.0);
-                best_l1.truncate(l1_n);
+                l1_len = self.refs_l1.len();
+                best_l1[..l1_len].sort_unstable_by_key(|e| e.0);
             }
-            for &(sad, r, mv) in &best_l0 {
+            let l1_take = l1_len.min(l1_n);
+            for &(sad, r, mv) in &best_l0[..l0_take] {
                 let bits = 12.0 + extra_ref_bits;
                 let motion = MotionEnc {
                     flags: 1,
                     mv: [mv, [0, 0]],
                     ref_idx: [r, 0],
                 };
-                approx.push((approx_cost(sad, bits), motion, None, bits));
+                approx[alen] = (approx_cost(sad, bits), motion, None, bits);
+                alen += 1;
             }
             if self.slice_kind == SliceKind::B {
-                for &(sad, r, mv) in &best_l1 {
+                for &(sad, r, mv) in &best_l1[..l1_take] {
                     let bits = 12.0 + extra_ref_bits;
                     let motion = MotionEnc {
                         flags: 2,
                         mv: [[0, 0], mv],
                         ref_idx: [0, r],
                     };
-                    approx.push((approx_cost(sad, bits), motion, None, bits));
+                    approx[alen] = (approx_cost(sad, bits), motion, None, bits);
+                    alen += 1;
                 }
                 // Bi-predictive combinations of the best L0/L1 motions. SAD of
                 // the averaged prediction is estimated from the two uni SADs.
-                for i in 0..best_l0.len().min(bi_n) {
-                    for j in 0..best_l1.len().min(bi_n) {
+                for i in 0..l0_take.min(bi_n) {
+                    for j in 0..l1_take.min(bi_n) {
                         let (s0, r0, mv0) = best_l0[i];
                         let (s1, r1, mv1) = best_l1[j];
                         let bits = 12.0 + 6.0 + extra_ref_bits + if i + j > 0 { 2.0 } else { 0.0 };
@@ -2019,12 +2050,13 @@ impl Pic<'_> {
                         };
                         // Average prediction usually has lower error than either
                         // source; use the smaller uni SAD as a conservative proxy.
-                        approx.push((approx_cost(s0.min(s1), bits), motion, None, bits));
+                        approx[alen] = (approx_cost(s0.min(s1), bits), motion, None, bits);
+                        alen += 1;
                     }
                 }
             }
         }
-        approx.sort_by(|a, b| a.0.total_cmp(&b.0));
+        approx[..alen].sort_by(|a, b| a.0.total_cmp(&b.0));
         let top = if self.high_detail {
             5
         } else if self.slice_kind == SliceKind::P && self.h.max_num_reorder_pics == 0 {
@@ -2040,8 +2072,8 @@ impl Pic<'_> {
             INTER_TOP
         };
         let mut best: Option<InterEval> = None;
-        for (_, motion, merge_idx, bits) in approx.into_iter().take(top) {
-            let ev = self.eval_inter(x, y, n, motion, merge_idx, bits);
+        for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
+            let ev = self.eval_inter(x, y, n, *motion, *merge_idx, *bits);
             let is_skip = ev.skip;
             if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
                 best = Some(ev);

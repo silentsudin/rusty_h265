@@ -346,6 +346,20 @@ fn predict_component(
 /// Sum of absolute differences between the source luma block at `(x, y)` and
 /// a predicted luma block of the same `n × n` shape.
 #[allow(dead_code)] // optional mode-decision helper; the integrator may compute SAD from `McBlock` itself
+/// Luma-only prediction SAD of an arbitrary prediction (including
+/// bi-predictive) without materialising the chroma blocks or allocating the
+/// `McBlock` vectors. Used by the inter candidate ranking for merge
+/// candidates, where only the luma distortion is needed.
+pub(crate) fn luma_predict_sad(src: &Plane, rp: [Option<&[Plane; 3]>; 2], motion: &McMotion, x: usize, y: usize, n: usize, bit_depth_luma: u8) -> u32 {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut pred = [0u16; 1024];
+        let pred = &mut pred[..n * n];
+        predict_component(rp, 0, x, y, n, n, motion, None, 0, 0, bit_depth_luma, false, &mut scratch, pred);
+        accel::pixel::sad_u16(&src.data[y * src.stride + x..], src.stride, pred, n, n, n)
+    })
+}
+
 pub(crate) fn luma_sad(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u32 {
     let mut sad = 0u32;
     for yy in 0..n {

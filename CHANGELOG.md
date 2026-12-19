@@ -175,6 +175,13 @@ All notable changes to `rusty_h265` are documented here. The format follows
   `1.0` / `0.15`. testsrc2 P-only 1T BD-rate moves from -3.62% to -0.23%
   (still within 1% of x265) and QP26 time drops to 1.590 s; tiled 8T P, B and
   all-intra bitstreams are unchanged.
+- **Round-7 allocation-free inter ranking and NEON bi-prediction (bit-exact):**
+  merge candidates, ranked/approx/best candidate lists are fixed stack arrays
+  (no per-leaf `Vec` allocation); bi-predicted merge candidates use an
+  allocation-free luma-only SAD (no chroma prediction or `McBlock` vectors);
+  full-pel bi-prediction uses a NEON `avg_block` kernel on aarch64.
+  testsrc2 QP26 times are 2.508/1.464/1.718 s at 1T and
+  0.321/1.153/1.224 s at 8T (AI/P/B); all outputs are bit-identical.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
