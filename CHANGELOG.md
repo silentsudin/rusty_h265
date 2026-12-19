@@ -362,6 +362,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   tile-free). Streams are byte-identical; A/B QP26 8T moves B(2)
   0.56 -> 0.52 s (~7% faster) while P-only 8T (~0.55 s), all-intra 8T
   (~0.22 s) and all 1T modes are unchanged.
+- **Round-45 benchmark refresh:** clean five-QP testsrc2 1T/8T sweeps after
+  the round-20–44 exact speed work are recorded in `target/bench/r45_ts1`
+  and `r45_ts8`. BD-rates are unchanged; QP26 times are 1749/969/1164 ms at
+  1T (AI/P/B) and 227/563/518 ms at 8T (was 1765/969/1151 and 239/674/558 in
+  round 40, before the parallel SAO work and remaining scalar cleanups).
+  All-intra is 2.88x (1T) and 3.43x (8T) faster than equal-PSNR x265; P-only
+  1T is 1.03x faster, B(2) 1T is 1.10x slower, and at 8T P-only/B are
+  1.29x/2.22x slower.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 
