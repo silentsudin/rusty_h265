@@ -191,10 +191,23 @@ impl CabacEncoder {
     /// Flush the arithmetic coder and return the CABAC bytes, including any
     /// final partial byte and trailing zero bits. The byte stream starts at
     /// the first byte after the byte-aligned slice header.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.finish_inner(false)
+    }
+
+    /// Flush a WPP row substream to the decoder's natural byte alignment.
+    /// The decoder's consumed-bit position is one past the encoder's `base`
+    /// bit count, so a row can need one more byte than the plain arithmetic
+    /// flush produces; entry points must land exactly there.
+    pub(crate) fn finish_substream(self) -> Vec<u8> {
+        self.finish_inner(true)
+    }
+
+    fn finish_inner(mut self, pad_natural: bool) -> Vec<u8> {
         if !self.active {
             return Vec::new();
         }
+        let natural_len = ((self.out.len() + self.num_buffered_bytes as usize) * 8 + (13 + self.bits_left) as usize + 1).div_ceil(8);
         // Round the discarded low byte up before flushing: `low >> 8` is the
         // code value we emit, and truncating instead of rounding can land the
         // decode just below a terminate-bin threshold (the last interval is
@@ -233,6 +246,9 @@ impl CabacEncoder {
             self.out.push(rem << (8 - left));
         }
         let _ = &mut v;
+        if pad_natural && self.out.len() < natural_len {
+            self.out.resize(natural_len, 0);
+        }
         self.out
     }
 }
@@ -387,6 +403,40 @@ mod tests {
                 assert_eq!(got, want, "seed={seed} bin {i}");
             }
             assert!(dec.terminate(), "seed={seed}: terminate bin");
+        }
+    }
+
+    #[test]
+    fn substream_end_roundtrips_and_aligns() {
+        for seed in 1..=32u64 {
+            let mut rng = Rng(seed * 0x9e37_79b9);
+            let mut enc = CabacEncoder::new(Contexts::init(0, 26));
+            let mut expect: Vec<(bool, usize, u8)> = Vec::new();
+            for i in 0..1000 {
+                if i % 7 == 0 {
+                    let b = (rng.next() & 1) as u8;
+                    enc.bypass(b);
+                    expect.push((false, 0, b));
+                } else {
+                    let ctx = (rng.next() % 157) as usize;
+                    let b = (rng.next() & 1) as u8;
+                    enc.bin(ctx, b);
+                    expect.push((true, ctx, b));
+                }
+            }
+            enc.terminate_zero();
+            enc.terminate();
+            let bytes = enc.finish_substream();
+            let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, 26));
+            for &(is_ctx, ctx, want) in &expect {
+                let got = if is_ctx { dec.decode(ctx) as u8 } else { dec.bypass() as u8 };
+                assert_eq!(got, want);
+            }
+            assert!(!dec.terminate(), "seed={seed}: end_of_slice_segment_flag should be 0");
+            if !dec.finish_subset_end() {
+                assert!(dec.terminate(), "seed={seed}: end_of_subset_one_bit should be 1");
+            }
+            assert!(dec.aligned_byte_pos() <= bytes.len(), "seed={seed}");
         }
     }
 }

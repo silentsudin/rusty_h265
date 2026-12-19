@@ -303,7 +303,12 @@ pub fn unescape(ebsp: &[u8]) -> Rbsp {
 
 /// Inserts emulation-prevention bytes (used by tests to build streams).
 pub fn escape_into(rbsp: &[u8], out: &mut Vec<u8>) {
-    let mut zeros = 0usize;
+    // Continue the zero run already at the tail of `out`, so callers may
+    // escape a payload in chunks (WPP substreams) without opening a raw
+    // 00 00 01 start-code window at a chunk boundary. An emulation-prevention
+    // byte itself resets the run, so trailing zeros in `out` are exactly the
+    // current run state.
+    let mut zeros = out.iter().rev().take_while(|&&b| b == 0).count();
     for &b in rbsp {
         if zeros >= 2 && b <= 0x03 {
             out.push(0x03);

@@ -402,6 +402,9 @@ impl<'a> Cabac<'a> {
     /// arithmetic engine at `subset_end_aligned()` (or the next entry point).
     pub fn finish_subset_end(&self) -> bool {
         let consumed = self.byte_pos as i64 * 8 - self.cnt as i64;
+        if std::env::var_os("RH265_DBG_SUB").is_some() {
+            eprintln!("subset pre consumed={consumed} byte_pos={} cnt={} len={}", self.byte_pos, self.cnt, self.data.len());
+        }
         if consumed < 0 {
             return false;
         }
@@ -410,6 +413,9 @@ impl<'a> Cabac<'a> {
             return false;
         };
         let bit = 7 - (consumed % 8) as u8;
+        if std::env::var_os("RH265_DBG_SUB").is_some() {
+            eprintln!("subset consumed={consumed} byte={byte} bit={bit} b={b:02x}");
+        }
         if b & (1u8 << bit) == 0 {
             return false;
         }

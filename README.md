@@ -286,11 +286,14 @@ On the encoding side (see [Encoding](#encoding)):
 - **Loop filters:** in-loop deblocking and sample-adaptive offset (SAO), using
   the decoder's exact kernels and boundary-strength state; SAO is selected per
   CTU against the source in a deterministic two-pass picture encode.
-- **Tiles and threading:** uniform tile grids (`tiles` columns 1..=8, optional
-  `tile_rows` rows 1..=8; `tile_rows = 0` gives the traditional N x N grid),
-  encoded as independent slice segments in parallel worker threads; frame-level
-  threading also parallelises independent all-intra frames and B pictures.
-  Output is bit-identical for every thread count.
+- **Tiles, WPP and threading:** uniform tile grids (`tiles` columns 1..=8,
+  optional `tile_rows` rows 1..=8; `tile_rows = 0` gives the traditional N x N
+  grid), encoded as independent slice segments in parallel worker threads.
+  `wpp` enables wavefront row substreams instead (requires `tiles = 1`), and
+  multi-threaded tile-free encodes use a parallel decision pass followed by a
+  full-picture CABAC replay, so thread count never changes the bitstream.
+  Frame-level threading also parallelises independent all-intra frames and B
+  pictures. Output is bit-identical for every thread count.
 - **Rate control:** constant QP, feedback ABR, two-pass ABR and CBR/VBV rate
   control. P-only chains and rate-controlled encodes stay sequential.
 - **Output:** Annex-B VPS/SPS/PPS, one slice NAL per picture (or one per tile
@@ -426,9 +429,13 @@ medium on the benchmark clips. In-loop deblocking and sample-adaptive offset
 (SAO) are applied to the reconstructed picture; SAO parameters are selected
 per CTU against the source in a first encoding pass and signalled in a second;
 the first pass's leaf decisions and reconstruction are cached and replayed for
-the SAO pass, and SAO parameters are RD-selected with left/up merge reuse. Rate control offers
-constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a picture
-into a `tiles` x `tile_rows` grid (or N x N when `tile_rows = 0`) of
+the SAO pass, and SAO parameters are RD-selected with left/up merge reuse. On
+multi-threaded tile-free encodes the first pass runs as a wavefront of row
+workers and the final CABAC syntax pass replays those decisions in raster
+order, preserving the exact single-threaded bitstream. `wpp` instead emits
+actual wavefront row substreams for decoder-side parallelism. Rate control
+offers constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a
+picture into a `tiles` x `tile_rows` grid (or N x N when `tile_rows = 0`) of
 independently CABAC-coded slices encoded in parallel; frame-level threading
 additionally parallelises independent all-intra frames and B pictures
 (constant-QP paths). On low-detail P-only 8-thread encodes the benchmark uses
@@ -448,6 +455,10 @@ cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
     --width 1280 --height 720 --qp 26 \
     --intra-period 30 --b-frames 2 --tiles 4 --threads 8
+
+# wavefront row substreams for decoder-side parallelism (tile-free only)
+cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
+    --width 1280 --height 720 --qp 26 --wpp --threads 8
 
 # feedback ABR at 2.5 Mbit/s (add --two-pass and/or --cbr as needed)
 cargo run --release --bin rusty_h265_enc -- input.yuv output.hevc \
@@ -498,6 +509,7 @@ enc.finish(&mut out)?;
 (default 1, 1..=4), `weighted_pred` (default false), `temporal_mvp` (default
 true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
 1..=8 columns), `tile_rows` (default 0 = mirror `tiles`, 1..=8 rows),
+`wpp` (default false, requires `tiles = 1` and `tile_rows = 0`),
 `two_pass` (default false) and `cbr` (default false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
 the raw byte size of one input frame. On low-detail 8-bit 4:2:0 B streams the
 encoder internally caps the B reference lists (and their anchors) to one

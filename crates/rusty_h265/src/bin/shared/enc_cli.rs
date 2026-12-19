@@ -25,6 +25,7 @@ fn usage(prog: &str) {
     eprintln!("  --[no-]sao                encoder sample-adaptive offset (default on)");
     eprintln!("  --tiles N                 tile columns, N=1 off (default 1); with --threads N tiles encode in parallel");
     eprintln!("  --tile-rows N             tile rows (default 0 = same as --tiles, a square grid)");
+    eprintln!("  --wpp                     wavefront row substreams (requires --tiles 1)");
     eprintln!("  --two-pass                two-pass rate-control analysis (requires --bitrate)");
     eprintln!("  --cbr                     CBR/VBV rate control (requires --bitrate)");
     eprintln!("  --help                    this text");
@@ -88,6 +89,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut sao = true;
     let mut tiles: u32 = 1;
     let mut tile_rows: u32 = 0;
+    let mut wpp = false;
     let mut two_pass = false;
     let mut cbr = false;
     let mut help = false;
@@ -226,6 +228,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
                     }
                 };
             }
+            "--wpp" => wpp = true,
             "--two-pass" => two_pass = true,
             "--cbr" => cbr = true,
             "--isa" => {
@@ -296,6 +299,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         sao,
         tiles,
         tile_rows,
+        wpp,
         two_pass,
         cbr,
     };

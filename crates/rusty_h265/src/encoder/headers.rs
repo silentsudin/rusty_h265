@@ -310,7 +310,7 @@ fn write_pps(h: &EncoderHeaders, w: &mut BitWriter) {
     let rows = h.tile_rows_eff();
     let tiles = cols > 1 || rows > 1;
     w.write_bit(u32::from(tiles)); // tiles_enabled_flag
-    w.write_bit(0); // entropy_coding_sync_enabled_flag
+    w.write_bit(u32::from(h.wpp)); // entropy_coding_sync_enabled_flag
     if tiles {
         w.write_ue(cols - 1); // num_tile_columns_minus1
         w.write_ue(rows - 1); // num_tile_rows_minus1
@@ -571,7 +571,7 @@ pub(crate) fn slice_header(h: &EncoderHeaders, p: &SliceHeaderParams<'_>) -> Vec
     if h.sao || h.loop_filter {
         w.write_bit(1); // slice_loop_filter_across_slices_enabled_flag
     }
-    if h.tiles > 1 || h.tile_rows_eff() > 1 {
+    if h.wpp || h.tiles > 1 || h.tile_rows_eff() > 1 {
         // entry_point_offset_minus1[i] + 1 is the offset of substream i+1
         // relative to the start of the previous substream (the decoder adds
         // the offsets cumulatively from slice-data start). With one tile per
@@ -699,6 +699,7 @@ mod tests {
             loop_filter: false,
             tiles: 1,
             tile_rows: 0,
+            wpp: false,
             refs: 1,
             threads: 1,
         }

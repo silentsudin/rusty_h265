@@ -535,6 +535,14 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
         // distant one.
         let mut ts = *self.tiles.rs_to_ts.get(rs).ok_or_else(|| Error::invalid("slice_segment_address outside the picture"))? as usize;
         let wpp = self.pps.entropy_coding_sync_enabled;
+        if std::env::var_os("RH265_DBG_SUB").is_some() {
+            eprintln!(
+                "wpp flag={wpp} entry_offsets={} dbg_sub={} nsub={}",
+                self.sh.entry_point_offsets.len(),
+                self.dbg_sub,
+                self.substreams.len()
+            );
+        }
         // §9.3.1: a dependent slice segment continues the previous segment's
         // context variables — unless it starts at the first CTB of a tile
         // (that CTB initialises), or the tile is a single CTB wide under WPP

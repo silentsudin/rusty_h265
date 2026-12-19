@@ -88,6 +88,10 @@ pub struct EncoderConfig {
     pub tiles: u32,
     /// Encoder tile rows; 0 (default) mirrors `tiles` for a square grid.
     pub tile_rows: u32,
+    /// Wavefront parallel processing: CTB rows are independent CABAC
+    /// substreams with context snapshots, allowing row-parallel encoding
+    /// without tile prediction boundaries. Requires `tiles == 1`.
+    pub wpp: bool,
     /// Use a two-pass rate-control analysis before the final encode when
     /// `bitrate_kbps > 0` (default false). Frames are buffered until `finish`.
     pub two_pass: bool,
@@ -117,6 +121,7 @@ impl Default for EncoderConfig {
             sao: true,
             tiles: 1,
             tile_rows: 0,
+            wpp: false,
             two_pass: false,
             cbr: false,
         }
@@ -171,6 +176,8 @@ pub(crate) struct EncoderHeaders {
     pub tiles: u32,
     /// Tile rows; 0 mirrors `tiles` for a square grid.
     pub tile_rows: u32,
+    /// Wavefront parallel processing row substreams.
+    pub wpp: bool,
     /// References per list signalled as PPS defaults.
     pub refs: u32,
     /// Encoder worker budget (used for tile parallelism inside a picture).
@@ -229,6 +236,7 @@ impl EncoderConfig {
             loop_filter: self.loop_filter,
             tiles: self.tiles.max(1),
             tile_rows: self.tile_rows,
+            wpp: self.wpp,
             refs: if inter { self.refs.max(1) } else { 1 },
             threads: self.threads.max(1),
         }
@@ -272,6 +280,9 @@ impl EncoderConfig {
         }
         if !(0..=8).contains(&self.tile_rows) {
             return Err(crate::Error::invalid("encoder: tile rows must be in 0..=8 (0 mirrors --tiles)"));
+        }
+        if self.wpp && (self.tiles > 1 || self.tile_rows > 0) {
+            return Err(crate::Error::invalid("encoder: wpp currently requires tiles == 1 and tile_rows == 0"));
         }
         let ctb_w = (self.width.div_ceil(8) * 8).div_ceil(32);
         let ctb_h = (self.height.div_ceil(8) * 8).div_ceil(32);

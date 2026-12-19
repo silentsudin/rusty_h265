@@ -31,6 +31,8 @@ use crate::pic::{Motion, SaoParams};
 use crate::slice::{PredWeightTable, WeightEntry};
 use crate::tables::{chroma_qp, DCT32, DST4, INTRA_MODE_422, LEVEL_SCALE};
 use rusty_h265_accel as accel;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 const CTU_LOG2: usize = 5;
 const CTU_SIZE: usize = 1 << CTU_LOG2;
@@ -2211,12 +2213,14 @@ impl Pic<'_> {
             // boundaries. A 3x3/4x4 grid gets a third trial to recover the
             // tile-boundary RD loss while still cutting per-tile work.
             if self.h.tiles == 1 {
-                1
+                2
             } else if self.h.tiles >= 3 {
                 INTER_TOP
             } else {
                 2
             }
+        } else if self.h.tiles == 1 && self.h.tile_rows_eff() == 1 {
+            4
         } else {
             INTER_TOP
         };
@@ -3278,27 +3282,50 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
     }
     let mut maps: Option<DecisionMaps> = None;
     let tiles_enabled = h.tiles > 1 || h.tile_rows_eff() > 1;
-    let mut leaf_cache: Option<Vec<CachedLeaf>> = if tiles_enabled { None } else { Some(Vec::new()) };
-    let mut tile_cache: Option<Vec<Vec<CachedLeaf>>> = if tiles_enabled { Some(Vec::new()) } else { None };
+    let parallel_decisions = h.threads > 1 && !h.wpp && !tiles_enabled;
+    let row_cache = tiles_enabled || h.wpp || parallel_decisions;
+    let mut leaf_cache: Option<Vec<CachedLeaf>> = if row_cache { None } else { Some(Vec::new()) };
+    let mut tile_cache: Option<Vec<Vec<CachedLeaf>>> = if row_cache { Some(Vec::new()) } else { None };
     let result = if h.sao {
         let mut raw_recon = alloc_tile_planes(h, h.coded_width, h.coded_height);
         let mut raw_field = MotionField::default();
-        encode_picture_pass(
-            h,
-            src,
-            &mut raw_recon,
-            spec,
-            &mut raw_field,
-            None,
-            &tile_id,
-            &slice_addr,
-            &mut maps,
-            None,
-            &mut leaf_cache,
-            None,
-            &mut tile_cache,
-            false,
-        )?;
+        if parallel_decisions {
+            let dh = EncoderHeaders { wpp: true, ..h.clone() };
+            let mut decision_leaf = None;
+            encode_picture_pass(
+                &dh,
+                src,
+                &mut raw_recon,
+                spec,
+                &mut raw_field,
+                None,
+                &tile_id,
+                &slice_addr,
+                &mut maps,
+                None,
+                &mut decision_leaf,
+                None,
+                &mut tile_cache,
+                false,
+            )?;
+        } else {
+            encode_picture_pass(
+                h,
+                src,
+                &mut raw_recon,
+                spec,
+                &mut raw_field,
+                None,
+                &tile_id,
+                &slice_addr,
+                &mut maps,
+                None,
+                &mut leaf_cache,
+                None,
+                &mut tile_cache,
+                false,
+            )?;
+        }
         let cells = filter_cells(maps.as_ref().expect("maps from pass 1"), &spec, h.qp);
         let info = super::filter_enc::EncFilterInfo {
             width: h.coded_width,
@@ -3328,6 +3355,13 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             4
         };
         let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux, h.threads as usize);
+        let flat_replay = if parallel_decisions {
+            Some(tile_cache.take().unwrap_or_default().into_iter().flatten().collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let replay_arg = if parallel_decisions { flat_replay.as_deref() } else { leaf_cache.as_deref() };
+        let tile_replay_arg = if parallel_decisions { None } else { tile_cache.as_deref() };
         let nal = encode_picture_pass(
             h,
             src,
@@ -3338,9 +3372,9 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             &tile_id,
             &slice_addr,
             &mut maps,
-            leaf_cache.as_deref(),
+            replay_arg,
             &mut None,
-            tile_cache.as_deref(),
+            tile_replay_arg,
             &mut None,
             true,
         )?;
@@ -3362,6 +3396,32 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
     } else {
         let mut unused_cache = None;
         let mut unused_tile_cache = None;
+        let flat_replay = if parallel_decisions {
+            let dh = EncoderHeaders { wpp: true, ..h.clone() };
+            let mut raw_recon = alloc_tile_planes(h, h.coded_width, h.coded_height);
+            let mut raw_field = MotionField::default();
+            let mut decision_leaf = None;
+            let mut decision_tile = Some(Vec::new());
+            encode_picture_pass(
+                &dh,
+                src,
+                &mut raw_recon,
+                spec,
+                &mut raw_field,
+                None,
+                &tile_id,
+                &slice_addr,
+                &mut maps,
+                None,
+                &mut decision_leaf,
+                None,
+                &mut decision_tile,
+                false,
+            )?;
+            Some(decision_tile.unwrap_or_default().into_iter().flatten().collect::<Vec<_>>())
+        } else {
+            None
+        };
         let nal = encode_picture_pass(
             h,
             src,
@@ -3372,7 +3432,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             &tile_id,
             &slice_addr,
             &mut maps,
-            None,
+            flat_replay.as_deref(),
             &mut unused_cache,
             None,
             &mut unused_tile_cache,
@@ -3395,6 +3455,788 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
         Ok(nal)
     };
     result
+}
+
+/// Encode one picture as WPP row substreams. Each CTB row is a fresh CABAC
+/// substream; rows after the first start from the context snapshot taken after
+/// the previous row's second CTU, exactly as the decoder's WPP synchronisation
+/// does. Reconstruction and mode decisions stay full-picture, so WPP preserves
+/// prediction across row boundaries (unlike tiles or independent slices).
+#[allow(clippy::too_many_arguments)]
+fn encode_wpp_pass(
+    h: &EncoderHeaders,
+    src: &[Plane; 3],
+    recon: &mut [Plane; 3],
+    spec: &SliceSpec<'_>,
+    field: &mut MotionField,
+    sao: Option<&[[SaoParams; 3]]>,
+    tile_id: &[u32],
+    slice_addr: &[i32],
+    maps: &mut Option<DecisionMaps>,
+    replay: Option<&[CachedLeaf]>,
+    leaf_cache: &mut Option<Vec<CachedLeaf>>,
+    tile_replay: Option<&[Vec<CachedLeaf>]>,
+    tile_cache: &mut Option<Vec<Vec<CachedLeaf>>>,
+    emit_cabac: bool,
+    weights: Option<&PredWeightTable>,
+    collocated: Option<&RefPic>,
+    no_backward_pred: bool,
+    qp_y: i32,
+    qp_c: i32,
+    rps_neg: &[(u32, bool)],
+    rps_pos: &[(u32, bool)],
+) -> crate::Result<Vec<u8>> {
+    let w = h.coded_width;
+    let hgt = h.coded_height;
+    let w4 = w / 4;
+    let h4 = hgt / 4;
+    let ctb_w = w.div_ceil(CTU_SIZE);
+    let ctb_h = hgt.div_ceil(CTU_SIZE);
+    let init_type = match spec.kind {
+        SliceKind::I => 0,
+        SliceKind::P => 1,
+        SliceKind::B => 2,
+    };
+    let mut wrecon = super::alloc_recon(h);
+    let mut pic = Pic {
+        h,
+        src,
+        recon: &mut wrecon,
+        cab: CabacEncoder::new(Contexts::init(init_type, h.qp)),
+        w,
+        hgt,
+        w4,
+        ctb_w,
+        depth4: vec![0u8; w4 * h4],
+        mode4: vec![1u8; w4 * h4],
+        skip4: vec![false; w4 * h4],
+        slice_kind: spec.kind,
+        high_detail: luma_activity(&src[0], h.bit_depth_luma) > HIGH_DETAIL_ACTIVITY,
+        pred4: vec![0u8; w4 * h4],
+        mv4: vec![MotionEnc::default(); w4 * h4],
+        nz4: vec![0u8; w4 * h4],
+        cu_id4: vec![0u32; w4 * h4],
+        next_cu_id: 1,
+        gx0: 0,
+        gy0: 0,
+        gw: w,
+        gh: hgt,
+        refs_l0: spec.l0,
+        refs_l1: spec.l1,
+        weights: weights.cloned(),
+        collocated,
+        collocated_from_l0: spec.collocated_from_l0,
+        no_backward_pred,
+        poc: spec.poc,
+        qp_dequant_y: qp_y,
+        qp_dequant_c: qp_c,
+        bd_y: h.bit_depth_luma,
+        bd_c: h.bit_depth_chroma,
+        sao,
+        tile_id,
+        slice_addr,
+        sse: 0,
+        chroma: h.chroma_format_idc != 0,
+        replay,
+        replay_idx: 0,
+        record: tile_cache.is_some() && replay.is_none(),
+        cache: Vec::new(),
+    };
+    pic.cab.active = emit_cabac;
+    let mut row_bytes = Vec::with_capacity(ctb_h);
+    let mut row_caches = Vec::with_capacity(ctb_h);
+    let mut wpp_ctx: Option<Contexts> = None;
+    for row in 0..ctb_h {
+        pic.replay = tile_replay.and_then(|r| r.get(row)).map(Vec::as_slice);
+        pic.replay_idx = 0;
+        if row > 0 {
+            let ctx = wpp_ctx.clone().unwrap_or_else(|| Contexts::init(init_type, h.qp));
+            pic.cab = CabacEncoder::new(ctx);
+            pic.cab.active = emit_cabac;
+        }
+        for x in 0..ctb_w {
+            let rs = row * ctb_w + x;
+            pic.write_ctb_sao(rs);
+            pic.encode_quadtree(x * CTU_SIZE, row * CTU_SIZE, CTU_LOG2, 0)?;
+            if x == 1 && ctb_w >= 2 {
+                wpp_ctx = Some(pic.cab.ctx.clone());
+            }
+            // Non-final CTUs carry end_of_slice_segment_flag = 0. The last
+            // CTU of a non-final row also carries 0, followed by a separate
+            // terminate(1) for end_of_subset_one_bit below; the last CTU of
+            // the picture carries end_of_slice_segment_flag = 1 directly.
+            if x + 1 < ctb_w || row + 1 < ctb_h {
+                pic.cab.terminate_zero();
+            } else {
+                pic.cab.terminate();
+            }
+        }
+        if row + 1 < ctb_h {
+            pic.cab.terminate();
+        }
+        let done = std::mem::replace(&mut pic.cab, CabacEncoder::new(Contexts::init(init_type, h.qp)));
+        let bytes = if row + 1 < ctb_h { done.finish_substream() } else { done.finish() };
+        row_bytes.push(bytes);
+        row_caches.push(std::mem::take(&mut pic.cache));
+    }
+    if let Some(out) = tile_cache {
+        *out = row_caches;
+    }
+    if let Some(out) = leaf_cache {
+        *out = Vec::new();
+    }
+    // Export the collocated motion field from the per-4x4 motion map.
+    let w16 = w.div_ceil(16);
+    let h16 = hgt.div_ceil(16);
+    let mut mdata = Vec::with_capacity(w16 * h16);
+    for by in 0..h16 {
+        for bx in 0..w16 {
+            let i = (by * 4) * w4 + bx * 4;
+            let mut m = Motion::default();
+            if pic.pred4[i] != 0 {
+                let e = pic.mv4[i];
+                m.pred_flags = e.flags;
+                for l in 0..2usize {
+                    if e.flags & (1 << l) != 0 {
+                        let r = if l == 0 { spec.l0[e.ref_idx[l] as usize] } else { spec.l1[e.ref_idx[l] as usize] };
+                        m.mv[l] = [e.mv[l][0] as i16, e.mv[l][1] as i16];
+                        m.ref_idx[l] = e.ref_idx[l] as i8;
+                        m.ref_poc[l] = r.poc;
+                    } else {
+                        m.ref_idx[l] = -1;
+                    }
+                }
+            }
+            mdata.push(m);
+        }
+    }
+    *field = MotionField { w16, h16, data: mdata };
+    *maps = Some(DecisionMaps {
+        pred4: std::mem::take(&mut pic.pred4),
+        mv4: std::mem::take(&mut pic.mv4),
+        nz4: std::mem::take(&mut pic.nz4),
+        cu_id4: std::mem::take(&mut pic.cu_id4),
+        depth4: std::mem::take(&mut pic.depth4),
+        cu_count: pic.next_cu_id,
+    });
+    *recon = wrecon;
+    // Escape row substreams sequentially so emulation-prevention bytes at a
+    // row boundary are counted in the correct entry-point delta.
+    let mut escaped_rows = Vec::new();
+    let mut sizes = Vec::with_capacity(ctb_h);
+    for row in &row_bytes {
+        let before = escaped_rows.len();
+        crate::nal::escape_into(row, &mut escaped_rows);
+        sizes.push(escaped_rows.len() - before);
+    }
+    let mut entry_offsets = Vec::with_capacity(ctb_h.saturating_sub(1));
+    let mut cumulative = 0usize;
+    for &sz in sizes.iter().take(ctb_h.saturating_sub(1)) {
+        cumulative += sz;
+        entry_offsets.push(cumulative as u32);
+    }
+    let params = headers::SliceHeaderParams {
+        kind: spec.kind,
+        poc: spec.poc,
+        first_slice: true,
+        slice_segment_address: 0,
+        pic_size_in_ctbs: 0,
+        rps_neg,
+        rps_pos,
+        active_l0: spec.l0.len() as u8,
+        active_l1: spec.l1.len() as u8,
+        weights: if spec.kind != SliceKind::I { weights } else { None },
+        collocated_from_l0: spec.collocated_from_l0,
+        collocated_ref_idx: spec.collocated_ref_idx,
+        sao_luma: h.sao,
+        sao_chroma: h.sao && h.chroma_format_idc != 0,
+        entry_point_offsets: &entry_offsets,
+    };
+    let hdr = headers::slice_header(h, &params);
+    let mut nal = Vec::with_capacity(2 + hdr.len() + escaped_rows.len());
+    nal.extend_from_slice(&headers::slice_nal_header(spec.kind));
+    crate::nal::escape_into(&hdr, &mut nal);
+    nal.extend_from_slice(&escaped_rows);
+    Ok(nal)
+}
+
+/// Per-CTB boundary data published by a WPP row for the row below it.
+#[derive(Clone)]
+struct WppBoundary {
+    luma: [u16; CTU_SIZE],
+    cb: [u16; CTU_SIZE],
+    cr: [u16; CTU_SIZE],
+    depth: [u8; 8],
+    mode: [u8; 8],
+    skip: [bool; 8],
+    pred: [u8; 8],
+    mv: [MotionEnc; 8],
+    nz: [u8; 8],
+    cu_id: [u32; 8],
+}
+
+impl WppBoundary {
+    fn from_pic(pic: &Pic<'_>, row: usize, x: usize) -> Self {
+        let mut out = Self {
+            luma: [0; CTU_SIZE],
+            cb: [0; CTU_SIZE],
+            cr: [0; CTU_SIZE],
+            depth: [0; 8],
+            mode: [0; 8],
+            skip: [false; 8],
+            pred: [0; 8],
+            mv: [MotionEnc::default(); 8],
+            nz: [0; 8],
+            cu_id: [0; 8],
+        };
+        let y = ((row + 1) * CTU_SIZE).min(pic.hgt) - 1;
+        let x0 = x * CTU_SIZE;
+        let n = (pic.w - x0).min(CTU_SIZE);
+        out.luma[..n].copy_from_slice(&pic.recon[0].data[y * pic.recon[0].stride + x0..][..n]);
+        let (sx, sy) = chroma_shift(pic.h.chroma_format_idc);
+        if pic.chroma {
+            let copy_chroma = |dst: &mut [u16; CTU_SIZE], c: usize| {
+                let cw = pic.recon[c].width;
+                let cx = x0 >> sx;
+                let cn = (cw - cx).min(CTU_SIZE >> sx);
+                let cy = (((row + 1) * CTU_SIZE) >> sy).min(pic.recon[c].height) - 1;
+                dst[..cn].copy_from_slice(&pic.recon[c].data[cy * pic.recon[c].stride + cx..][..cn]);
+            };
+            copy_chroma(&mut out.cb, 1);
+            copy_chroma(&mut out.cr, 2);
+        }
+        let y4 = ((row + 1) * 8).min(pic.hgt / 4) - 1;
+        let x4 = x * 8;
+        let n4 = (pic.w4 - x4).min(8);
+        let base = y4 * pic.w4 + x4;
+        out.depth[..n4].copy_from_slice(&pic.depth4[base..][..n4]);
+        out.mode[..n4].copy_from_slice(&pic.mode4[base..][..n4]);
+        out.skip[..n4].copy_from_slice(&pic.skip4[base..][..n4]);
+        out.pred[..n4].copy_from_slice(&pic.pred4[base..][..n4]);
+        out.mv[..n4].copy_from_slice(&pic.mv4[base..][..n4]);
+        out.nz[..n4].copy_from_slice(&pic.nz4[base..][..n4]);
+        out.cu_id[..n4].copy_from_slice(&pic.cu_id4[base..][..n4]);
+        out
+    }
+}
+
+struct WppRowState {
+    ctbs: Vec<Option<WppBoundary>>,
+    ctx: Option<Contexts>,
+}
+
+struct WppSync {
+    rows: Vec<(Mutex<WppRowState>, Condvar)>,
+    failed: AtomicBool,
+}
+
+fn wpp_lock(sync: &WppSync, row: usize) -> std::sync::MutexGuard<'_, WppRowState> {
+    sync.rows[row].0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn wait_wpp_ctb(sync: &WppSync, row: usize, x: usize) -> crate::Result<WppBoundary> {
+    let mut st = wpp_lock(sync, row);
+    loop {
+        if let Some(b) = &st.ctbs[x] {
+            return Ok(b.clone());
+        }
+        if sync.failed.load(Ordering::Acquire) {
+            return Err(crate::Error::invalid("encoder: WPP row failed"));
+        }
+        st = sync.rows[row].1.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn wait_wpp_ctx(sync: &WppSync, row: usize) -> crate::Result<Contexts> {
+    let mut st = wpp_lock(sync, row);
+    loop {
+        if let Some(c) = &st.ctx {
+            return Ok(c.clone());
+        }
+        if sync.failed.load(Ordering::Acquire) {
+            return Err(crate::Error::invalid("encoder: WPP row failed"));
+        }
+        st = sync.rows[row].1.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn publish_wpp_ctb(sync: &WppSync, row: usize, x: usize, boundary: WppBoundary, ctx: Option<Contexts>) {
+    {
+        let mut st = wpp_lock(sync, row);
+        st.ctbs[x] = Some(boundary);
+        if ctx.is_some() {
+            st.ctx = ctx;
+        }
+    }
+    sync.rows[row].1.notify_all();
+}
+
+fn copy_wpp_top(pic: &mut Pic<'_>, b: &WppBoundary, row: usize, x: usize) {
+    if row == 0 {
+        return;
+    }
+    let y4 = row * 8 - 1;
+    let x4 = x * 8;
+    let n4 = (pic.w4 - x4).min(8);
+    let base = y4 * pic.w4 + x4;
+    pic.depth4[base..][..n4].copy_from_slice(&b.depth[..n4]);
+    pic.mode4[base..][..n4].copy_from_slice(&b.mode[..n4]);
+    pic.skip4[base..][..n4].copy_from_slice(&b.skip[..n4]);
+    pic.pred4[base..][..n4].copy_from_slice(&b.pred[..n4]);
+    pic.mv4[base..][..n4].copy_from_slice(&b.mv[..n4]);
+    pic.nz4[base..][..n4].copy_from_slice(&b.nz[..n4]);
+    pic.cu_id4[base..][..n4].copy_from_slice(&b.cu_id[..n4]);
+    let y = row * CTU_SIZE - 1;
+    let x0 = x * CTU_SIZE;
+    let n = (pic.w - x0).min(CTU_SIZE);
+    let stride = pic.recon[0].stride;
+    pic.recon[0].data[y * stride + x0..][..n].copy_from_slice(&b.luma[..n]);
+    if pic.chroma {
+        let (sx, sy) = chroma_shift(pic.h.chroma_format_idc);
+        let cx = x0 >> sx;
+        let cy = ((row * CTU_SIZE) >> sy) - 1;
+        let cn = (pic.recon[1].width - cx).min(CTU_SIZE >> sx);
+        let stride = pic.recon[1].stride;
+        pic.recon[1].data[cy * stride + cx..][..cn].copy_from_slice(&b.cb[..cn]);
+        let stride = pic.recon[2].stride;
+        pic.recon[2].data[cy * stride + cx..][..cn].copy_from_slice(&b.cr[..cn]);
+    }
+}
+
+struct WppCommon<'a> {
+    h: &'a EncoderHeaders,
+    src: &'a [Plane; 3],
+    spec: &'a SliceSpec<'a>,
+    sao: Option<&'a [[SaoParams; 3]]>,
+    tile_id: &'a [u32],
+    slice_addr: &'a [i32],
+    weights: Option<&'a PredWeightTable>,
+    collocated: Option<&'a RefPic>,
+    no_backward_pred: bool,
+    qp_y: i32,
+    qp_c: i32,
+    emit_cabac: bool,
+    record: bool,
+    high_detail: bool,
+}
+
+struct WppBuffers {
+    recon: [Plane; 3],
+    pred4: Vec<u8>,
+    mv4: Vec<MotionEnc>,
+    nz4: Vec<u8>,
+    cu_id4: Vec<u32>,
+    depth4: Vec<u8>,
+    mode4: Vec<u8>,
+    skip4: Vec<bool>,
+}
+
+impl WppBuffers {
+    fn new(h: &EncoderHeaders) -> Self {
+        let w = h.coded_width;
+        let hgt = h.coded_height;
+        let w4 = w / 4;
+        let h4 = hgt / 4;
+        Self {
+            recon: super::alloc_recon(h),
+            pred4: vec![0u8; w4 * h4],
+            mv4: vec![MotionEnc::default(); w4 * h4],
+            nz4: vec![0u8; w4 * h4],
+            cu_id4: vec![0u32; w4 * h4],
+            depth4: vec![0u8; w4 * h4],
+            mode4: vec![1u8; w4 * h4],
+            skip4: vec![false; w4 * h4],
+        }
+    }
+}
+
+struct WppRowResult {
+    row: usize,
+    cabac: Vec<u8>,
+    recon_y: Vec<u16>,
+    recon_cb: Vec<u16>,
+    recon_cr: Vec<u16>,
+    pred4: Vec<u8>,
+    mv4: Vec<MotionEnc>,
+    nz4: Vec<u8>,
+    cu_id4: Vec<u32>,
+    depth4: Vec<u8>,
+    cu_count: u32,
+    cache: Vec<CachedLeaf>,
+}
+
+fn encode_wpp_row(common: &WppCommon<'_>, sync: &WppSync, row: usize, replay: Option<&[CachedLeaf]>, buf: &mut WppBuffers, cache: &mut Vec<CachedLeaf>) -> crate::Result<WppRowResult> {
+    let h = common.h;
+    let w = h.coded_width;
+    let hgt = h.coded_height;
+    let w4 = w / 4;
+    let h4 = hgt / 4;
+    let ctb_w = w.div_ceil(CTU_SIZE);
+    let ctb_h = hgt.div_ceil(CTU_SIZE);
+    let init_type = match common.spec.kind {
+        SliceKind::I => 0,
+        SliceKind::P => 1,
+        SliceKind::B => 2,
+    };
+    let mut pic = Pic {
+        h,
+        src: common.src,
+        recon: &mut buf.recon,
+        cab: CabacEncoder::new(Contexts::init(init_type, h.qp)),
+        w,
+        hgt,
+        w4,
+        ctb_w,
+        depth4: std::mem::take(&mut buf.depth4),
+        mode4: std::mem::take(&mut buf.mode4),
+        skip4: std::mem::take(&mut buf.skip4),
+        slice_kind: common.spec.kind,
+        high_detail: common.high_detail,
+        pred4: std::mem::take(&mut buf.pred4),
+        mv4: std::mem::take(&mut buf.mv4),
+        nz4: std::mem::take(&mut buf.nz4),
+        cu_id4: std::mem::take(&mut buf.cu_id4),
+        next_cu_id: row as u32 * 0x10_0000 + 1,
+        gx0: 0,
+        gy0: 0,
+        gw: w,
+        gh: hgt,
+        refs_l0: common.spec.l0,
+        refs_l1: common.spec.l1,
+        weights: common.weights.cloned(),
+        collocated: common.collocated,
+        collocated_from_l0: common.spec.collocated_from_l0,
+        no_backward_pred: common.no_backward_pred,
+        poc: common.spec.poc,
+        qp_dequant_y: common.qp_y,
+        qp_dequant_c: common.qp_c,
+        bd_y: h.bit_depth_luma,
+        bd_c: h.bit_depth_chroma,
+        sao: common.sao,
+        tile_id: common.tile_id,
+        slice_addr: common.slice_addr,
+        sse: 0,
+        chroma: h.chroma_format_idc != 0,
+        replay,
+        replay_idx: 0,
+        record: common.record,
+        cache: std::mem::take(cache),
+    };
+    pic.cab.active = common.emit_cabac;
+    if row > 0 {
+        let ctx = wait_wpp_ctx(sync, row - 1)?;
+        pic.cab = CabacEncoder::new(ctx);
+        pic.cab.active = common.emit_cabac;
+    }
+    for x in 0..ctb_w {
+        if row > 0 {
+            if x == 0 {
+                let b = wait_wpp_ctb(sync, row - 1, 0)?;
+                copy_wpp_top(&mut pic, &b, row, 0);
+            }
+            if x + 1 < ctb_w {
+                let b = wait_wpp_ctb(sync, row - 1, x + 1)?;
+                copy_wpp_top(&mut pic, &b, row, x + 1);
+            }
+        }
+        let rs = row * ctb_w + x;
+        pic.write_ctb_sao(rs);
+        pic.encode_quadtree(x * CTU_SIZE, row * CTU_SIZE, CTU_LOG2, 0)?;
+        let ctx = (x == 1 && ctb_w >= 2).then(|| pic.cab.ctx.clone());
+        publish_wpp_ctb(sync, row, x, WppBoundary::from_pic(&pic, row, x), ctx);
+        if x + 1 < ctb_w || row + 1 < ctb_h {
+            pic.cab.terminate_zero();
+        } else {
+            pic.cab.terminate();
+        }
+    }
+    if row + 1 < ctb_h {
+        pic.cab.terminate();
+    }
+    let cabac = if row + 1 < ctb_h { pic.cab.finish_substream() } else { pic.cab.finish() };
+    let pred4 = std::mem::take(&mut pic.pred4);
+    let mv4 = std::mem::take(&mut pic.mv4);
+    let nz4 = std::mem::take(&mut pic.nz4);
+    let cu_id4 = std::mem::take(&mut pic.cu_id4);
+    let depth4 = std::mem::take(&mut pic.depth4);
+    let mode4 = std::mem::take(&mut pic.mode4);
+    let skip4 = std::mem::take(&mut pic.skip4);
+    let cache = std::mem::take(&mut pic.cache);
+    let cu_count = pic.next_cu_id;
+    let y0 = row * CTU_SIZE;
+    let y1 = (y0 + CTU_SIZE).min(hgt);
+    let (sx, sy) = chroma_shift(h.chroma_format_idc);
+    let mut recon_y = Vec::with_capacity((y1 - y0) * w);
+    for y in y0..y1 {
+        recon_y.extend_from_slice(&buf.recon[0].data[y * buf.recon[0].stride..][..w]);
+    }
+    let mut recon_cb = Vec::new();
+    let mut recon_cr = Vec::new();
+    if h.chroma_format_idc != 0 {
+        let cw = w >> sx;
+        let cy0 = y0 >> sy;
+        let cy1 = y1 >> sy;
+        recon_cb.reserve((cy1 - cy0) * cw);
+        recon_cr.reserve((cy1 - cy0) * cw);
+        for y in cy0..cy1 {
+            recon_cb.extend_from_slice(&buf.recon[1].data[y * buf.recon[1].stride..][..cw]);
+            recon_cr.extend_from_slice(&buf.recon[2].data[y * buf.recon[2].stride..][..cw]);
+        }
+    }
+    let my0 = row * 8;
+    let my1 = ((row + 1) * 8).min(h4);
+    let band = (my1 - my0) * w4;
+    let mut pred_band = Vec::with_capacity(band);
+    let mut mv_band = Vec::with_capacity(band);
+    let mut nz_band = Vec::with_capacity(band);
+    let mut cu_band = Vec::with_capacity(band);
+    let mut depth_band = Vec::with_capacity(band);
+    for y in my0..my1 {
+        let base = y * w4;
+        pred_band.extend_from_slice(&pred4[base..base + w4]);
+        mv_band.extend_from_slice(&mv4[base..base + w4]);
+        nz_band.extend_from_slice(&nz4[base..base + w4]);
+        cu_band.extend_from_slice(&cu_id4[base..base + w4]);
+        depth_band.extend_from_slice(&depth4[base..base + w4]);
+    }
+    buf.pred4 = pred4;
+    buf.mv4 = mv4;
+    buf.nz4 = nz4;
+    buf.cu_id4 = cu_id4;
+    buf.depth4 = depth4;
+    buf.mode4 = mode4;
+    buf.skip4 = skip4;
+    Ok(WppRowResult {
+        row,
+        cabac,
+        recon_y,
+        recon_cb,
+        recon_cr,
+        pred4: pred_band,
+        mv4: mv_band,
+        nz4: nz_band,
+        cu_id4: cu_band,
+        depth4: depth_band,
+        cu_count,
+        cache,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_wpp_parallel(
+    h: &EncoderHeaders,
+    src: &[Plane; 3],
+    recon: &mut [Plane; 3],
+    spec: &SliceSpec<'_>,
+    field: &mut MotionField,
+    sao: Option<&[[SaoParams; 3]]>,
+    tile_id: &[u32],
+    slice_addr: &[i32],
+    maps: &mut Option<DecisionMaps>,
+    replay: Option<&[CachedLeaf]>,
+    leaf_cache: &mut Option<Vec<CachedLeaf>>,
+    tile_replay: Option<&[Vec<CachedLeaf>]>,
+    tile_cache: &mut Option<Vec<Vec<CachedLeaf>>>,
+    emit_cabac: bool,
+    weights: Option<&PredWeightTable>,
+    collocated: Option<&RefPic>,
+    no_backward_pred: bool,
+    qp_y: i32,
+    qp_c: i32,
+    rps_neg: &[(u32, bool)],
+    rps_pos: &[(u32, bool)],
+) -> crate::Result<Vec<u8>> {
+    let w = h.coded_width;
+    let hgt = h.coded_height;
+    let w4 = w / 4;
+    let h4 = hgt / 4;
+    let ctb_w = w.div_ceil(CTU_SIZE);
+    let ctb_h = hgt.div_ceil(CTU_SIZE);
+    let common = WppCommon {
+        h,
+        src,
+        spec,
+        sao,
+        tile_id,
+        slice_addr,
+        weights,
+        collocated,
+        no_backward_pred,
+        qp_y,
+        qp_c,
+        emit_cabac,
+        record: tile_cache.is_some() && replay.is_none(),
+        high_detail: luma_activity(&src[0], h.bit_depth_luma) > HIGH_DETAIL_ACTIVITY,
+    };
+    let sync = WppSync {
+        rows: (0..ctb_h).map(|_| (Mutex::new(WppRowState { ctbs: vec![None; ctb_w], ctx: None }), Condvar::new())).collect(),
+        failed: AtomicBool::new(false),
+    };
+    let next = AtomicUsize::new(0);
+    let nworkers = (h.threads as usize).clamp(1, ctb_h);
+    let mut all: Vec<WppRowResult> = Vec::with_capacity(ctb_h);
+    std::thread::scope(|scope| -> crate::Result<()> {
+        let mut handles = Vec::with_capacity(nworkers);
+        for _ in 0..nworkers {
+            let common = &common;
+            let sync = &sync;
+            let next = &next;
+            handles.push(scope.spawn(move || -> crate::Result<Vec<WppRowResult>> {
+                let mut buf = WppBuffers::new(h);
+                let mut cache = Vec::new();
+                let mut out = Vec::new();
+                loop {
+                    let row = next.fetch_add(1, Ordering::Relaxed);
+                    if row >= ctb_h {
+                        break;
+                    }
+                    let row_replay = tile_replay.and_then(|r| r.get(row)).map(Vec::as_slice);
+                    match encode_wpp_row(common, sync, row, row_replay, &mut buf, &mut cache) {
+                        Ok(t) => out.push(t),
+                        Err(e) => {
+                            sync.failed.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(out)
+            }));
+        }
+        for handle in handles {
+            let mut rows = handle.join().unwrap_or_else(|_| Err(crate::Error::invalid("encoder: WPP worker panicked")))?;
+            all.append(&mut rows);
+        }
+        Ok(())
+    })?;
+    all.sort_unstable_by_key(|r| r.row);
+    let mut wrecon = super::alloc_recon(h);
+    let mut pred4 = vec![0u8; w4 * h4];
+    let mut mv4 = vec![MotionEnc::default(); w4 * h4];
+    let mut nz4 = vec![0u8; w4 * h4];
+    let mut cu_id4 = vec![0u32; w4 * h4];
+    let mut depth4 = vec![0u8; w4 * h4];
+    let mut row_caches = Vec::with_capacity(ctb_h);
+    let mut max_cu_count = 0;
+    let mut row_cabac: Vec<Option<Vec<u8>>> = (0..ctb_h).map(|_| None).collect();
+    let mut flat_cache = Vec::new();
+    for r in all {
+        let row = r.row;
+        row_cabac[row] = Some(r.cabac);
+        let y0 = row * CTU_SIZE;
+        let y1 = (y0 + CTU_SIZE).min(hgt);
+        let (_, sy) = chroma_shift(h.chroma_format_idc);
+        for y in y0..y1 {
+            let dst = y * wrecon[0].stride;
+            let src = (y - y0) * w;
+            wrecon[0].data[dst..dst + w].copy_from_slice(&r.recon_y[src..src + w]);
+        }
+        if h.chroma_format_idc != 0 {
+            let cw = w >> 1;
+            let cy0 = y0 >> sy;
+            let cy1 = y1 >> sy;
+            for y in cy0..cy1 {
+                let src = (y - cy0) * cw;
+                let dst = y * wrecon[1].stride;
+                wrecon[1].data[dst..dst + cw].copy_from_slice(&r.recon_cb[src..src + cw]);
+                let dst = y * wrecon[2].stride;
+                wrecon[2].data[dst..dst + cw].copy_from_slice(&r.recon_cr[src..src + cw]);
+            }
+        }
+        let my0 = row * 8;
+        let my1 = ((row + 1) * 8).min(h4);
+        let band = (my1 - my0) * w4;
+        let base = my0 * w4;
+        pred4[base..base + band].copy_from_slice(&r.pred4);
+        mv4[base..base + band].copy_from_slice(&r.mv4);
+        nz4[base..base + band].copy_from_slice(&r.nz4);
+        cu_id4[base..base + band].copy_from_slice(&r.cu_id4);
+        depth4[base..base + band].copy_from_slice(&r.depth4);
+        max_cu_count = max_cu_count.max(r.cu_count);
+        row_caches.push(r.cache);
+    }
+    if let Some(out) = leaf_cache {
+        for row in &row_caches {
+            flat_cache.extend_from_slice(row);
+        }
+        *out = flat_cache;
+    }
+    if let Some(out) = tile_cache {
+        *out = row_caches;
+    }
+    let row_bytes: Vec<Vec<u8>> = row_cabac.into_iter().map(Option::unwrap_or_default).collect();
+    // Export the collocated motion field from the merged per-4x4 map.
+    let w16 = w.div_ceil(16);
+    let h16 = hgt.div_ceil(16);
+    let mut mdata = Vec::with_capacity(w16 * h16);
+    for by in 0..h16 {
+        for bx in 0..w16 {
+            let i = (by * 4) * w4 + bx * 4;
+            let mut m = Motion::default();
+            if pred4[i] != 0 {
+                let e = mv4[i];
+                m.pred_flags = e.flags;
+                for l in 0..2usize {
+                    if e.flags & (1 << l) != 0 {
+                        let r = if l == 0 { spec.l0[e.ref_idx[l] as usize] } else { spec.l1[e.ref_idx[l] as usize] };
+                        m.mv[l] = [e.mv[l][0] as i16, e.mv[l][1] as i16];
+                        m.ref_idx[l] = e.ref_idx[l] as i8;
+                        m.ref_poc[l] = r.poc;
+                    } else {
+                        m.ref_idx[l] = -1;
+                    }
+                }
+            }
+            mdata.push(m);
+        }
+    }
+    *field = MotionField { w16, h16, data: mdata };
+    *maps = Some(DecisionMaps {
+        pred4,
+        mv4,
+        nz4,
+        cu_id4,
+        depth4,
+        cu_count: max_cu_count,
+    });
+    *recon = wrecon;
+    // Escape row substreams in order so EPB state is continuous across row
+    // boundaries; entry offsets are the escaped byte sizes.
+    let mut escaped_rows = Vec::new();
+    let mut sizes = Vec::with_capacity(ctb_h);
+    for row in &row_bytes {
+        let before = escaped_rows.len();
+        crate::nal::escape_into(row, &mut escaped_rows);
+        sizes.push(escaped_rows.len() - before);
+    }
+    let mut entry_offsets = Vec::with_capacity(ctb_h.saturating_sub(1));
+    let mut cumulative = 0usize;
+    for &sz in sizes.iter().take(ctb_h.saturating_sub(1)) {
+        cumulative += sz;
+        entry_offsets.push(cumulative as u32);
+    }
+    let params = headers::SliceHeaderParams {
+        kind: spec.kind,
+        poc: spec.poc,
+        first_slice: true,
+        slice_segment_address: 0,
+        pic_size_in_ctbs: 0,
+        rps_neg,
+        rps_pos,
+        active_l0: spec.l0.len() as u8,
+        active_l1: spec.l1.len() as u8,
+        weights: if spec.kind != SliceKind::I { weights } else { None },
+        collocated_from_l0: spec.collocated_from_l0,
+        collocated_ref_idx: spec.collocated_ref_idx,
+        sao_luma: h.sao,
+        sao_chroma: h.sao && h.chroma_format_idc != 0,
+        entry_point_offsets: &entry_offsets,
+    };
+    let hdr = headers::slice_header(h, &params);
+    let mut nal = Vec::with_capacity(2 + hdr.len() + escaped_rows.len());
+    nal.extend_from_slice(&headers::slice_nal_header(spec.kind));
+    crate::nal::escape_into(&hdr, &mut nal);
+    nal.extend_from_slice(&escaped_rows);
+    Ok(nal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3471,6 +4313,60 @@ fn encode_picture_pass(
     } else {
         None
     };
+    if h.wpp {
+        // The replay pass is cheap (no mode search), so running it through the
+        // wavefront costs more than it saves. Encode it sequentially; the
+        // analysis/no-SAO passes still use row parallelism.
+        let replay_only = emit_cabac && tile_replay.is_some();
+        if h.threads > 1 && !replay_only {
+            return encode_wpp_parallel(
+                h,
+                src,
+                recon,
+                &spec,
+                field,
+                sao,
+                tile_id,
+                slice_addr,
+                maps,
+                replay,
+                leaf_cache,
+                tile_replay,
+                tile_cache,
+                emit_cabac,
+                weights.as_ref(),
+                collocated,
+                no_backward_pred,
+                qp_y,
+                qp_c,
+                &rps_neg,
+                &rps_pos,
+            );
+        }
+        return encode_wpp_pass(
+            h,
+            src,
+            recon,
+            &spec,
+            field,
+            sao,
+            tile_id,
+            slice_addr,
+            maps,
+            replay,
+            leaf_cache,
+            tile_replay,
+            tile_cache,
+            emit_cabac,
+            weights.as_ref(),
+            collocated,
+            no_backward_pred,
+            qp_y,
+            qp_c,
+            &rps_neg,
+            &rps_pos,
+        );
+    }
     let ncols = h.tiles.max(1) as usize;
     let nrows = h.tile_rows_eff() as usize;
     if ncols > 1 || nrows > 1 {
@@ -3898,6 +4794,7 @@ mod recon_tests {
             loop_filter: false,
             tiles: 1,
             tile_rows: 0,
+            wpp: false,
             refs: 1,
             threads: 1,
         }
