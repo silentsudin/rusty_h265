@@ -639,7 +639,9 @@ slices, reaching about 1.01 / 1.22 / 1.79 s on 1T P/B/AI. Round 37 makes
 the i32 dequant fast path branchless over row slices, bit-exact, for about
 0.98 / 1.18 / 1.77 s. Round 38 makes `forward_quant` generic over the
 transform size so all DCT/quant loop bounds and shifts are constants, giving
-about 0.96 / 1.16 / 1.74 s at the same bitstreams.
+about 0.96 / 1.16 / 1.74 s at the same bitstreams. Round 39 replaces the SAO
+edge-class `signum` calls with branchless comparisons (bit-exact, small P/B
+gain).
 See
 `target/bench/r34_ts1` and `r34_ts8` for the round-34 testsrc2 sweeps
 (after the round-20–33 speed work), `r7_rc` for the rate-control suite;

@@ -318,6 +318,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
   constants for each of 4/8/16/32 instead of runtime parameters. Streams are
   byte-identical; A/B QP26 1T moves P-only 0.98 -> 0.95-0.96 s, B(2)
   1.18 -> 1.15-1.17 s and all-intra 1.77 -> 1.74-1.75 s.
+- **Round-39 branchless SAO edge sign comparison (bit-exact):** the four
+  `signum` calls in the edge-candidate/parameter loops are replaced by
+  comparison terms `(v > a) as i32 - (v < a) as i32`, keeping the exact
+  category index range `0..=4` without sign-extension branches. Streams are
+  byte-identical; A/B QP26 1T gives small gains on P/B (about 0.95-0.96 s and
+  1.14-1.15 s). Const-specialised dequant and a table-driven band-offset
+  lookup were also measured this round and were timing-neutral, so they were
+  reverted.
 - README and encoder design notes updated for the encoder, multithreading and
   Apple Silicon performance.
 

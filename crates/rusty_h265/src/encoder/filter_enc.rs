@@ -366,7 +366,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
                         let v = i32::from(vrow[i]);
                         let a = i32::from(arow[i]);
                         let b = i32::from(brow[i]);
-                        let e = 2 + (v - a).signum() + (v - b).signum();
+                        let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
                         let k = EDGE_CATEGORY[e as usize];
                         if k != 0 {
                             let d = i32::from(srowd[i]) - v;
@@ -392,7 +392,7 @@ fn edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1:
                         let v = i32::from(rec.data[y * rstride + x]);
                         let a = i32::from(rec.data[ay * rstride + ax]);
                         let b = i32::from(rec.data[by * rstride + bx]);
-                        let e = 2 + (v - a).signum() + (v - b).signum();
+                        let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
                         let k = EDGE_CATEGORY[e as usize];
                         if k != 0 {
                             let d = i32::from(src.data[y * sstride + x]) - v;
@@ -554,7 +554,7 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
                             let v = i32::from(vrow[i]);
                             let a = i32::from(arow[i]);
                             let b = i32::from(brow[i]);
-                            let e = 2 + (v - a).signum() + (v - b).signum();
+                            let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
                             let k = EDGE_CATEGORY[e as usize];
                             let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
                             let d = s - vf;
@@ -574,7 +574,7 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
                                 if ctx.usable(x, y, ax, ay) && ctx.usable(x, y, bx, by) {
                                     let a = i32::from(rec.data[ay * rstride + ax]);
                                     let b = i32::from(rec.data[by * rstride + bx]);
-                                    let e = 2 + (v - a).signum() + (v - b).signum();
+                                    let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
                                     let k = EDGE_CATEGORY[e as usize];
                                     if k != 0 {
                                         vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
