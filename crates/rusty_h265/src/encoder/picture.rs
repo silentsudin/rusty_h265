@@ -1962,7 +1962,15 @@ impl Pic<'_> {
                 let plist = if ci == 0 { &preds.cb } else { &preds.cr };
                 let sp = &self.src[c];
                 let blocks = &mut out.chroma[ci];
-                blocks.clear();
+                if blocks.len() < plist.len() {
+                    blocks.resize_with(plist.len(), || ChromaBlock {
+                        x: 0,
+                        y: 0,
+                        n: 0,
+                        levels: Vec::new(),
+                        recon: Vec::new(),
+                    });
+                }
                 for (bi, bp) in plist.iter().enumerate() {
                     let (bx, by, bn, bdata) = (bp.0, bp.1, bp.2, &bp.3);
                     let area = bn * bn;
@@ -1976,15 +1984,6 @@ impl Pic<'_> {
                             rrow[xx] = d;
                             pred_sse += (d * d) as u64;
                         }
-                    }
-                    if blocks.len() <= bi {
-                        blocks.push(ChromaBlock {
-                            x: bx,
-                            y: by,
-                            n: bn,
-                            levels: Vec::new(),
-                            recon: Vec::new(),
-                        });
                     }
                     let blk = &mut blocks[bi];
                     blk.x = bx;
@@ -2010,6 +2009,7 @@ impl Pic<'_> {
                     total_abs += blk.levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                     sse += bsse;
                 }
+                blocks.truncate(plist.len());
             }
         } else {
             out.chroma.clear();
@@ -2028,17 +2028,27 @@ impl Pic<'_> {
                 for (ci, c) in (1..3usize).enumerate() {
                     let plist = if ci == 0 { &preds.cb } else { &preds.cr };
                     let blocks = &mut out.chroma[ci];
-                    blocks.clear();
-                    for bp in plist {
-                        let area = bp.2 * bp.2;
-                        blocks.push(ChromaBlock {
-                            x: bp.0,
-                            y: bp.1,
-                            n: bp.2,
-                            levels: vec![0; area],
-                            recon: bp.3.clone(),
+                    if blocks.len() < plist.len() {
+                        blocks.resize_with(plist.len(), || ChromaBlock {
+                            x: 0,
+                            y: 0,
+                            n: 0,
+                            levels: Vec::new(),
+                            recon: Vec::new(),
                         });
                     }
+                    for (bi, bp) in plist.iter().enumerate() {
+                        let area = bp.2 * bp.2;
+                        let blk = &mut blocks[bi];
+                        blk.x = bp.0;
+                        blk.y = bp.1;
+                        blk.n = bp.2;
+                        blk.levels.clear();
+                        blk.levels.resize(area, 0);
+                        blk.recon.clear();
+                        blk.recon.extend_from_slice(&bp.3);
+                    }
+                    blocks.truncate(plist.len());
                     let _ = c;
                 }
             } else {
