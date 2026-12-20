@@ -3,7 +3,7 @@
 //! crate's own decoder (and, when available, ffmpeg), and check geometry,
 //! frame count, determinism and reconstruction quality.
 
-use rusty_h265::encoder::{encode_all, Encoder, EncoderConfig};
+use rusty_h265::encoder::{encode_all, encode_slices, Encoder, EncoderConfig};
 use rusty_h265::Decoder;
 use std::path::PathBuf;
 use std::process::Command;
@@ -322,6 +322,66 @@ fn threads_produce_identical_output() {
     }
     enc.finish(&mut out).unwrap();
     assert_eq!(out, b, "streaming inter encoder must match encode_all");
+}
+
+#[test]
+fn parallel_groups_match_streaming_with_partial_tail() {
+    // Four full groups followed by one short group. The batch path
+    // changes the worker split for the tail, while streaming never does.
+    let frames = detail_clip(96, 64, 28);
+    for b_frames in [0, 2] {
+        let mut config = EncoderConfig {
+            refs: 2,
+            temporal_mvp: true,
+            loop_filter: true,
+            sao: true,
+            ..cfg_inter(96, 64, 1, 8, 26, 6, b_frames)
+        };
+        let expected = encode_all(&config, &frames).unwrap();
+        for threads in [3, 4] {
+            config.threads = threads;
+            let batch = encode_all(&config, &frames).unwrap();
+            assert_eq!(batch, expected, "batch, b={b_frames} threads={threads}");
+            let mut encoder = Encoder::new(config).unwrap();
+            let mut streamed = Vec::new();
+            for frame in &frames {
+                encoder.encode_frame(frame, None, &mut streamed).unwrap();
+            }
+            encoder.finish(&mut streamed).unwrap();
+            assert_eq!(streamed, expected, "streaming, b={b_frames} threads={threads}");
+        }
+    }
+}
+
+#[test]
+fn wavefront_sao_and_replay_match_serial() {
+    // 8 x 4 CTBs exercises the single-slice row merge path, including
+    // a worker processing multiple rows and a cropped bottom edge.
+    let frames = clip(256, 122, 1, 8, 6);
+    let mut config = EncoderConfig {
+        refs: 2,
+        temporal_mvp: true,
+        loop_filter: true,
+        sao: true,
+        ..cfg_inter(256, 122, 1, 8, 26, 6, 0)
+    };
+    let serial = encode_all(&config, &frames).unwrap();
+    config.threads = 4;
+    assert_eq!(encode_all(&config, &frames).unwrap(), serial);
+}
+
+#[test]
+fn batch_validates_every_frame_before_scheduling() {
+    let mut config = cfg_inter(64, 48, 1, 8, 26, 3, 0);
+    config.threads = 4;
+    let mut frames = clip(64, 48, 1, 8, 7);
+    let raw = frames.concat();
+    let slices: Vec<_> = raw.chunks_exact(frames[0].len()).collect();
+    assert_eq!(encode_slices(&config, &slices).unwrap(), encode_all(&config, &frames).unwrap());
+    frames[6].pop();
+    assert!(encode_all(&config, &frames).is_err());
+    frames[6].extend_from_slice(&[0, 0]);
+    assert!(encode_all(&config, &frames).is_err());
 }
 
 #[test]

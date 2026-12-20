@@ -57,8 +57,8 @@ pub struct EncoderConfig {
     /// default) keeps constant-QP encoding at [`EncoderConfig::qp`].
     pub bitrate_kbps: u32,
     /// Encoder worker threads. 0 or 1 encodes sequentially; values above 1
-    /// encode independent pictures in parallel (all-intra frames, B pictures
-    /// between already-coded anchors, and tiles when `tiles > 1`). Output is
+    /// encode independent GOPs in batch mode, all-intra frames, B pictures
+    /// between already-coded anchors, and tiles when `tiles > 1`. Output is
     /// bit-identical for every worker count and independent of it.
     pub threads: u32,
     /// Number of references used per list (1..=4; default 1). P pictures use
@@ -342,9 +342,34 @@ impl residual_enc::BinSink for cabac_enc::CabacEncoder {
 /// every frame is an independent IDR picture; inter configurations emit an
 /// IDR per GOP plus P/B `TRAIL_R` pictures in coding order.
 pub fn encode_all(config: &EncoderConfig, frames: &[Vec<u8>]) -> Result<Vec<u8>> {
-    config.validate()?;
+    let borrowed: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+    encode_slices(config, &borrowed)
+}
+
+/// Encode borrowed planar frames in the same format and order as [`encode_all`].
+/// This lets a caller pass slices of a contiguous YUV buffer without first
+/// allocating a separate owned buffer for every input frame.
+pub fn encode_slices(config: &EncoderConfig, frames: &[&[u8]]) -> Result<Vec<u8>> {
     let mut enc = Encoder::new(*config)?;
     let mut out = Vec::new();
+    // The batch API already owns complete, independent IDR groups. Borrow
+    // them directly instead of copying every plane into Encoder::pending.
+    // Rate control and the incremental API keep their original flush order.
+    if config.intra_period > 1 && config.bitrate_kbps == 0 && !frames.is_empty() {
+        let expected = enc.frame_bytes_len();
+        for frame in frames {
+            if frame.len() != expected {
+                return Err(crate::Error::invalid(if frame.len() < expected {
+                    "encoder: short input frame"
+                } else {
+                    "encoder: trailing bytes after last plane"
+                }));
+            }
+        }
+        Encoder::write_headers(&enc.headers, &mut out);
+        enc.encode_groups(frames, &mut out)?;
+        return Ok(out);
+    }
     for (i, f) in frames.iter().enumerate() {
         enc.encode_frame(f, Some(i as i64), &mut out)?;
     }
@@ -605,6 +630,7 @@ impl Encoder {
             self.emitted_headers = true;
         }
         let intra = self.config.intra_period == 1;
+        let inter_frames: Vec<_> = if intra { Vec::new() } else { frames.iter().map(Vec::as_slice).collect() };
         if self.config.bitrate_kbps > 0 && self.config.two_pass {
             // Pass 1: encode the buffered sequence at adaptive QPs to measure
             // per-picture complexity, throwing away the bitstream. Pass 2
@@ -614,18 +640,18 @@ impl Encoder {
             if intra {
                 self.encode_all_intra_chunk(&frames, &mut scratch, RcPhase::Pass1)?;
             } else {
-                self.encode_inter_chunk(&frames, &mut scratch, RcPhase::Pass1)?;
+                self.encode_inter_chunk(&inter_frames, &mut scratch, RcPhase::Pass1)?;
             }
             let _plan = self.rc.plan_two_pass();
             if intra {
                 self.encode_all_intra_chunk(&frames, out, RcPhase::Pass2)?;
             } else {
-                self.encode_inter_chunk(&frames, out, RcPhase::Pass2)?;
+                self.encode_inter_chunk(&inter_frames, out, RcPhase::Pass2)?;
             }
         } else if intra {
             self.encode_all_intra_chunk(&frames, out, RcPhase::Single)?;
         } else {
-            self.encode_inter_chunk(&frames, out, RcPhase::Single)?;
+            self.encode_inter_chunk(&inter_frames, out, RcPhase::Single)?;
         }
         Ok(())
     }
@@ -710,15 +736,142 @@ impl Encoder {
         Ok(())
     }
 
+    /// Fixed-QP batch encoding. Each group begins with an IDR and takes
+    /// no references from its neighbours. Emit the parameter sets once
+    /// and join in coding order, even if a short final group finishes first.
+    fn encode_groups(&mut self, frames: &[&[u8]], out: &mut Vec<u8>) -> Result<()> {
+        let config = self.config;
+        let budget = config.threads.max(1) as usize;
+        // Each active GOP has its own reference pool. Bound their combined
+        // picture area to eight 720p pictures (at least one GOP always runs).
+        let pixels = self.headers.coded_width * self.headers.coded_height;
+        let max_groups = if config.chroma_format_idc == 1 && config.bit_depth_luma == 8 && !config.wpp && config.tiles == 1 && self.headers.tile_rows_eff() == 1 {
+            let area_cap = (8 * 1280 * 720 / pixels).clamp(1, 8);
+            if config.b_frames == 0 {
+                budget.min(area_cap)
+            } else {
+                // A B-mode GOP already has picture-level parallelism: its B
+                // pictures can run together and overlap the next anchor.
+                // Two workers per GOP turn that into a better schedule than
+                // one worker per GOP at every budget; with two or fewer
+                // workers this still runs one GOP at a time.
+                (budget / 2).clamp(1, area_cap)
+            }
+        } else {
+            1
+        };
+        let mut groups = frames.chunks(config.intra_period as usize);
+        while groups.len() != 0 {
+            let count = max_groups.min(groups.len());
+            if count == 1 {
+                for group in groups {
+                    self.encode_inter_chunk(group, out, RcPhase::Single)?;
+                }
+                break;
+            }
+            // Prefer whole pictures over nested B / row parallelism.
+            // Reassign spare workers to the last wave of fewer GOPs.
+            std::thread::scope(|scope| -> Result<()> {
+                let mut handles = Vec::with_capacity(count);
+                for (i, group) in groups.by_ref().take(count).enumerate() {
+                    let threads = (budget / count + usize::from(i < budget % count)) as u32;
+                    handles.push(scope.spawn(move || -> Result<Vec<u8>> {
+                        let mut worker = Self::new(EncoderConfig { threads, ..config })?;
+                        let mut bytes = Vec::new();
+                        worker.encode_inter_chunk(group, &mut bytes, RcPhase::Single)?;
+                        Ok(bytes)
+                    }));
+                }
+                for handle in handles {
+                    let bytes = handle.join().map_err(|_| crate::Error::invalid("encoder GOP worker panicked"))??;
+                    out.extend_from_slice(&bytes);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn encode_p_pipeline(&self, frames: &[&[u8]], jobs: &[FramePlan], out: &mut Vec<u8>) -> Result<()> {
+        use std::sync::Arc;
+        let mut refs: Vec<Arc<picture::RefPic>> = Vec::new();
+        // The scope also drains an outstanding replay on an early error.
+        std::thread::scope(|scope| {
+            let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>> = None;
+            for (pos, job) in jobs.iter().enumerate() {
+                let qp = if job.kind == headers::SliceKind::I {
+                    (self.headers.qp + I_QP_OFFSET).clamp(0, 51)
+                } else {
+                    self.headers.qp
+                };
+                let h = EncoderHeaders {
+                    qp,
+                    threads: self.headers.threads.saturating_sub(1).max(2),
+                    ..self.headers.clone()
+                };
+                let src = build_planes(&h, frames[job.display])?;
+                let mut recon = alloc_recon(&h);
+                let mut field = picture::MotionField::default();
+                let mut deferred = None;
+                let find = |d: &usize| refs.iter().find(|r| r.poc == *d as i32).cloned().ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference"));
+                let l0: Vec<_> = job.l0.iter().map(find).collect::<Result<_>>()?;
+                let live: Vec<_> = live_displays(jobs, pos).iter().filter_map(|d| refs.iter().find(|r| r.poc == *d as i32).cloned()).collect();
+
+                let display = job.display;
+                let kind = job.kind;
+                let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
+                let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
+                let spec = picture::SliceSpec {
+                    kind,
+                    poc: display as i32,
+                    l0: &l,
+                    l1: &[],
+                    live: &v,
+                    collocated_from_l0: true,
+                    collocated_ref_idx: 0,
+                    weights: None,
+                };
+                picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, Some(&mut deferred), true)?;
+                if let Some(worker) = pending.take() {
+                    Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
+                }
+                pending = Some(scope.spawn(move || {
+                    let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
+                    let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
+                    let spec = picture::SliceSpec {
+                        kind,
+                        poc: display as i32,
+                        l0: &l,
+                        l1: &[],
+                        live: &v,
+                        collocated_from_l0: true,
+                        collocated_ref_idx: 0,
+                        weights: None,
+                    };
+                    deferred.ok_or_else(|| crate::Error::invalid("encoder: replay missing"))?.replay(&h, &src, spec)
+                }));
+                let after = live_displays(jobs, pos + 1);
+                refs.retain(|r| after.contains(&(r.poc as usize)));
+                if after.contains(&display) {
+                    refs.push(Arc::new(picture::RefPic::new(recon, display as i32, field)));
+                }
+            }
+            if let Some(worker) = pending {
+                Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
+            }
+            Ok(())
+        })
+    }
+
     /// Inter GOP chunk. Anchors (IDR/P) are encoded sequentially because each
     /// depends on the previous anchor; B pictures between two already-coded
     /// anchors are independent of each other and can be encoded in parallel
     /// when threading is on and rate control is off.
-    fn encode_inter_chunk(&mut self, frames: &[Vec<u8>], out: &mut Vec<u8>, phase: RcPhase) -> Result<()> {
+    fn encode_inter_chunk(&mut self, frames: &[&[u8]], out: &mut Vec<u8>, phase: RcPhase) -> Result<()> {
         let high_detail = self.config.bit_depth_luma == 8 && self.config.chroma_format_idc == 1 && !frames.is_empty() && {
             let w = self.config.width;
             let h = self.config.height;
-            let f = &frames[0];
+            let f = frames[0];
             let mut sum = 0u64;
             let mut n = 0u64;
             let mut y = 0usize;
@@ -750,6 +903,22 @@ impl Encoder {
         type AnchorOverlap = (Vec<Result<Vec<Vec<u8>>>>, Option<Result<EncodedAnchor>>);
         let threads = self.config.threads.max(1) as usize;
         let parallel_b = threads > 1 && self.config.bitrate_kbps == 0;
+        // Reserve one worker for ordered replay. Only fixed-QP, single-slice
+        // 8-bit 4:2:0 P runs can opt in here. All other jobs use the
+        // synchronous path or the existing parallel B scheduler.
+        if self.config.chroma_format_idc == 1
+            && self.config.bit_depth_luma == 8
+            && !self.config.weighted_pred
+            && self.config.b_frames == 0
+            && self.config.bitrate_kbps == 0
+            && threads > 2
+            && self.headers.sao
+            && !self.headers.wpp
+            && self.headers.tiles == 1
+            && self.headers.tile_rows_eff() == 1
+        {
+            return self.encode_p_pipeline(frames, &jobs, out);
+        }
         let mut dpb: Vec<picture::RefPic> = Vec::new();
         let mut pos = 0usize;
         while pos < jobs.len() {
@@ -775,7 +944,7 @@ impl Encoder {
                 // on the calling thread while the B workers run, then emit
                 // it after the B run (the same decoding order as the
                 // sequential path, so the bitstream is unchanged).
-                let overlap = end < jobs.len() && jobs[end].kind != headers::SliceKind::B && threads > workers;
+                let overlap = end < jobs.len() && jobs[end].kind != headers::SliceKind::B && threads > 1 && threads >= workers;
                 let (results, anchor_result): AnchorOverlap = std::thread::scope(|scope| {
                     // Spawn all B-picture workers before joining any (see
                     // encode_all_intra_chunk).
@@ -798,7 +967,7 @@ impl Encoder {
                                             .map(|d| dpb_ref.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L1 reference")))
                                             .collect::<Result<_>>()?;
                                     let live: Vec<&picture::RefPic> = part_lives[k].iter().filter_map(|d| dpb_ref.iter().find(|r| r.poc == *d as i32)).collect();
-                                    let src = build_planes(h, &frames[j.display])?;
+                                    let src = build_planes(h, frames[j.display])?;
                                     let mut recon = alloc_recon(h);
                                     let mut field = picture::MotionField::default();
                                     let spec = picture::SliceSpec {
@@ -811,7 +980,7 @@ impl Encoder {
                                         collocated_ref_idx: 0,
                                         weights: None,
                                     };
-                                    nals.push(picture::encode_picture_tracked(h, &src, &mut recon, spec, &mut field)?);
+                                    nals.push(picture::encode_tracked_inner(h, &src, &mut recon, spec, &mut field, None, false)?);
                                 }
                                 Ok(nals)
                             })
@@ -826,7 +995,7 @@ impl Encoder {
                         };
                         let ah = EncoderHeaders { qp, ..self.headers.clone() };
                         Some((|| -> Result<EncodedAnchor> {
-                            let src = build_planes(&ah, &frames[j.display])?;
+                            let src = build_planes(&ah, frames[j.display])?;
                             let mut recon = alloc_recon(&ah);
                             let l0: Vec<&picture::RefPic> =
                                 j.l0.iter()
@@ -897,7 +1066,7 @@ impl Encoder {
                 }
             };
             let h = EncoderHeaders { qp, ..self.headers.clone() };
-            let src = build_planes(&h, &frames[job.display])?;
+            let src = build_planes(&h, frames[job.display])?;
             let mut recon = alloc_recon(&h);
             let l0: Vec<&picture::RefPic> = job
                 .l0
@@ -922,7 +1091,9 @@ impl Encoder {
                 weights: None,
             };
             let mut field = picture::MotionField::default();
-            let nal = picture::encode_picture_tracked(&h, &src, &mut recon, spec, &mut field)?;
+            // plan_gop only references anchors. A B picture's filtered pixels
+            // and motion field are never used after its syntax is emitted.
+            let nal = picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, None, job.kind != headers::SliceKind::B)?;
             if self.config.bitrate_kbps > 0 {
                 let used = (nal.len() + 4) as f64 * 8.0;
                 let kind = frame_kind(job.kind);

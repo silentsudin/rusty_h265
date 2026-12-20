@@ -1,0 +1,159 @@
+{
+  "time_unit": "ms",
+  "note": "Fixed-tile QP26 8t batch encodes of 300-frame clips; rotating four-round medians including CLI I/O. x265 4.1+1 medium at QP22/QP24; matched time interpolates median time at our average PSNR using encoder-throughput.json PSNR values. Host timings vary by several percent between runs.",
+  "same_session_before_after": {
+    "mandelbrot_B": {
+      "before": [
+        2326.5,
+        2098.8,
+        2109.7,
+        2093.8
+      ],
+      "after": [
+        1865.0,
+        1683.9,
+        1750.0,
+        1816.4
+      ],
+      "x265_qp22": [
+        1966.0,
+        1970.7,
+        1985.1,
+        2013.7
+      ],
+      "x265_qp24": [
+        1847.2,
+        1849.7,
+        1868.0,
+        1884.3
+      ],
+      "median_before": 2104.25,
+      "median_after": 1783.2,
+      "median_x265_qp22": 1977.9,
+      "median_x265_qp24": 1858.85,
+      "matched_x265_time": 1921.27,
+      "psnr_interp_fraction": 0.5243,
+      "before_ratio": 1.095,
+      "after_ratio": 0.928
+    },
+    "testsrc2_B": {
+      "before": [
+        1668.4,
+        1641.4,
+        1645.7,
+        1672.6
+      ],
+      "after": [
+        1293.7,
+        1328.3,
+        1321.9,
+        1356.3
+      ],
+      "x265_qp22": [
+        1802.7,
+        1783.4,
+        1803.8,
+        1799.3
+      ],
+      "x265_qp24": [
+        1718.5,
+        1725.8,
+        1741.9,
+        1730.6
+      ],
+      "median_before": 1657.05,
+      "median_after": 1325.1,
+      "median_x265_qp22": 1801.0,
+      "median_x265_qp24": 1728.2,
+      "matched_x265_time": 1761.29,
+      "psnr_interp_fraction": 0.4545,
+      "before_ratio": 0.941,
+      "after_ratio": 0.752
+    }
+  },
+  "after_only_rotated": {
+    "mandelbrot_B": {
+      "ours": [
+        1705.2,
+        1698.7,
+        1708.9,
+        1718.0
+      ],
+      "x265_qp22": [
+        1972.4,
+        1995.9,
+        1976.5,
+        1970.4
+      ],
+      "x265_qp24": [
+        1874.6,
+        1876.1,
+        1845.1,
+        1869.7
+      ],
+      "median_after": 1707.05,
+      "median_x265_qp22": 1974.45,
+      "median_x265_qp24": 1872.15,
+      "matched_x265_time": 1925.79,
+      "after_ratio": 0.886
+    },
+    "testsrc2_B": {
+      "ours": [
+        1314.5,
+        1327.7,
+        1326.2,
+        1329.4
+      ],
+      "x265_qp22": [
+        1806.7,
+        1814.9,
+        1814.6,
+        1795.9
+      ],
+      "x265_qp24": [
+        1724.8,
+        1737.7,
+        1714.4,
+        1740.7
+      ],
+      "median_after": 1326.95,
+      "median_x265_qp22": 1810.65,
+      "median_x265_qp24": 1731.25,
+      "matched_x265_time": 1767.34,
+      "after_ratio": 0.751
+    }
+  },
+  "thread_scaling": {
+    "note": "300-frame mandelbrot B encode_ms, single run per cell",
+    "before": {
+      "1": 14144.8,
+      "2": 7702.4,
+      "4": 3789.7,
+      "8": 2034.2
+    },
+    "after": {
+      "1": 14131.8,
+      "2": 4536.4,
+      "4": 2387.5,
+      "8": 1594.9
+    }
+  },
+  "single_gop_30f_encode_ms": {
+    "before": {
+      "1": 1424.0,
+      "2": 625.2,
+      "3": 365.8,
+      "4": 300.2,
+      "6": 280.5,
+      "8": 273.7
+    },
+    "after": {
+      "1": 1416.5,
+      "2": 466.8,
+      "3": 346.0,
+      "4": 282.9,
+      "6": 266.9,
+      "8": 255.2
+    }
+  }
+}

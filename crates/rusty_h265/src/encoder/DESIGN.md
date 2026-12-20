@@ -2,7 +2,7 @@
 
 `rusty_h265::encoder` is a pure-Rust, `#![forbid(unsafe_code)]` HEVC encoder
 with no dependencies outside this crate. Public entry points live in `mod.rs`
-(`EncoderConfig`, `Encoder`, `encode_all`); this file records how the pieces
+(`EncoderConfig`, `Encoder`, `encode_all`, `encode_slices`); this file records how the pieces
 fit together.
 
 ## Configuration and stream layout
@@ -19,7 +19,7 @@ fit together.
 | `intra_period` | 1 | GOP length / IDR interval; 1 = all-intra |
 | `b_frames` | 0 | B pictures per anchor (requires `intra_period >= b_frames + 2`) |
 | `bitrate_kbps` | 0 | 0 = constant QP; >0 enables rate control |
-| `threads` | 1 | 0/1 sequential; >1 parallel tiles, all-intra frames and B pictures |
+| `threads` | 1 | 0/1 sequential, >1 parallel groups, pictures, tiles and rows |
 | `refs` | 1 | references per list, 1..=4 |
 | `weighted_pred` | false | explicit weighted prediction (PPS + slice tables); experimental |
 | `temporal_mvp` | true | temporal motion vector prediction |
@@ -132,21 +132,22 @@ points are needed because each tile is its own page-aligned NAL boundary.
 The encoder reuses the decoder's exact deblock/SAO kernels (`filters.rs`):
 `build_state` turns merged per-4x4 decisions (`FilterCell`: pred mode, nz, QP,
 CU id, motion/ref info) into the decoder `PicState` (boundary strengths on the
-8x8 grid, tile/slice rules, per-CTB filter params). With `loop_filter` and/or
-`sao` enabled, `encode_picture_tracked` runs the coding pass into temporary
-buffers, builds the filter state, applies deblocking, and - when `sao` is on -
-selects per-CTB SAO parameters against the source (`select_sao`), then runs the
-same deterministic coding pass again with SAO syntax (`write_sao_ctb`) and
-applies deblock+SAO to the final reconstruction/DPB picture. The first pass
-records each leaf's decision and reconstruction in a `CachedLeaf` slice; the
-second pass replays them, skipping all mode search and transform work, so it
-costs a few percent of the encode instead of repeating the full pass. SAO
-selection is RD-gated (syntax bits priced against distortion), scores band and
-edge candidates in one pass, and tries reusing the left/up CTB parameters
-against the local choice. The encoder's returned recon is the filtered picture
-and matches decoder output bit-for-bit; slice/tile encode order is identical
-between passes. When only deblocking is on a single pass suffices. Both filters
-off restores the filter-free path.
+8x8 grid, tile/slice rules, per-CTB filter params).
+
+When SAO is enabled, analysis records leaf decisions and reconstructs the
+picture. The encoder deblocks those pixels and scores local SAO choices
+against the source. A merge pass tries the final left and upper neighbours
+in a fixed order. For large enough single-tile, single-slice pictures each
+row can send completed CTB parameters down to the next row.
+
+CABAC replay emits the chosen SAO syntax and cached leaf decisions. The
+encoder keeps the first deblocked reconstruction and applies SAO once for
+the reference picture. The 4:4:4 path retains the original final deblock and
+SAO from replay because parallel row reassembly assumes half-width chroma.
+B pictures in the current GOP plan never become references, so after syntax
+selection their final filtered pixels can be discarded. The reconstruction
+test entry point still produces the complete filtered picture for comparison
+with decoder output.
 
 ### Rate control (`rate_control.rs`)
 
@@ -163,15 +164,33 @@ disables B-picture parallelism for determinism.
 
 ### Threading (`mod.rs`)
 
-- Tiles within a picture run on a scoped worker pool (`threads`).
-- Constant-QP all-intra frames are grouped into at most `threads` contiguous
-  chunks and encoded in parallel; output order is restored.
-- B pictures between already-coded anchors are split into contiguous chunks
-  and encoded in parallel when rate control is off; anchors/P chains stay
-  sequential.
-- Output bytes are deterministic for every worker count at a fixed tile grid;
-  with `threads > 1` or rate control `Encoder` buffers per GOP and flushes in
-  `finish`/chunks.
+- `encode_all` and `encode_slices` borrow the input for constant-QP inter
+  batches. `encode_slices` accepts slices of a single planar buffer, which
+  the CLI uses to avoid cloning the raw input. Streaming keeps its GOP
+  buffering and flush order.
+- Every fixed-QP GOP starts with an IDR and has an independent reference
+  pool. For single-tile 8-bit 4:2:0 without output WPP, batch mode runs
+  several GOPs at once. It divides the configured worker count across the
+  active groups and reassigns spare workers to the last batch. The maximum
+  group count is eight for P-only batches and half the worker budget for
+  B batches, scaled down for coded areas above 720p to limit simultaneous
+  reference pools. A B-mode GOP already has picture-level parallelism (its
+  B pictures run together and overlap the next anchor), so two workers per
+  GOP balance better than one worker per GOP; two workers or fewer still
+  run one GOP at a time. The caller joins groups in input order, with one
+  parameter-set prefix for the entire stream.
+- Within a GOP, B pictures can run alongside each other and the next
+  anchor when their references are ready; that overlap also applies to a
+  two-worker group, where the calling worker encodes the next anchor while
+  the B pictures run. Row and tile workers can nest inside picture workers,
+  so the thread setting is not an OS thread cap.
+- With at least three workers, unweighted single-tile 8-bit 4:2:0 P-only
+  constant-QP streams using SAO and no output WPP reserve a worker for
+  replay. The next picture can use the filtered reference and motion field
+  immediately. A scoped worker retains the references needed by the prior
+  picture until replay completes. Only one NAL is pending.
+- Rate control keeps the original feedback order. All-intra frames and
+  independent tiles retain their existing parallel paths.
 
 ## Tests
 

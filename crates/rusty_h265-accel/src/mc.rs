@@ -3311,3 +3311,146 @@ mod tests {
         }
     }
 }
+
+/// Interior 8-bit uni SAD, or None for the regular MC fallback.
+pub fn try_fused_sad(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize, fx: usize, fy: usize, limit: u32) -> Option<u32> {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if matches!(n, 8 | 16 | 32) && (fx | fy) != 0 && fx < 4 && fy < 4 && crate::fits(src.len(), ss, n, n) && crate::fits(r.len(), rs, n + 7, n + 7) && crate::isa() != crate::Isa::Scalar {
+        // SAFETY: the two footprint checks cover every eight-lane load.
+        return Some(unsafe { fused_sad_neon(src, ss, r, rs, n, fx, fy, limit) });
+    }
+    let _ = (src, ss, r, rs, n, fx, fy, limit);
+    None
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn fused_sad_neon(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize, fx: usize, fy: usize, limit: u32) -> u32 {
+    use std::arch::aarch64::*;
+    let h = &LUMA_FILTER[fx];
+    let v = &LUMA_FILTER[fy];
+    let mut acc = vdupq_n_u32(0);
+    // SAFETY: segment starts at x <= n-8. Tap 7 ends at x+14 <= n+6.
+    // Reference rows reach n+6 and source rows n-1, checked by the caller.
+    unsafe {
+        for x in (0..n).step_by(8) {
+            let row = |y: usize| {
+                let p = r.as_ptr().add(y * rs + x);
+                let at = |i| vreinterpretq_s16_u16(vld1q_u16(p.add(i)));
+                if fx == 0 {
+                    return at(3);
+                }
+                // Max absolute sum of weights is 112, so 8-bit samples fit i16.
+                let mut z = vmulq_n_s16(at(0), h[0]);
+                for i in 1..8 {
+                    z = vmlaq_n_s16(z, at(i), h[i]);
+                }
+                z
+            };
+            let mut a = if fy != 0 { row(0) } else { vdupq_n_s16(0) };
+            let mut b = if fy != 0 { row(1) } else { a };
+            let mut c = if fy != 0 { row(2) } else { a };
+            let mut d = if fy != 0 { row(3) } else { a };
+            let mut e = if fy != 0 { row(4) } else { a };
+            let mut f = if fy != 0 { row(5) } else { a };
+            let mut g = if fy != 0 { row(6) } else { a };
+            for y in 0..n {
+                let raw = if fy == 0 {
+                    row(y + 3)
+                } else {
+                    let t = row(y + 7);
+                    let vals = [a, b, c, d, e, f, g, t];
+                    let z = if fx == 0 {
+                        let mut z = vmulq_n_s16(a, v[0]);
+                        for j in 1..8 {
+                            z = vmlaq_n_s16(z, vals[j], v[j]);
+                        }
+                        z
+                    } else {
+                        let mut lo = vmull_n_s16(vget_low_s16(a), v[0]);
+                        let mut hi = vmull_high_n_s16(a, v[0]);
+                        for j in 1..8 {
+                            lo = vmlal_n_s16(lo, vget_low_s16(vals[j]), v[j]);
+                            hi = vmlal_high_n_s16(hi, vals[j], v[j]);
+                        }
+                        vcombine_s16(vqshrn_n_s32::<6>(lo), vqshrn_n_s32::<6>(hi))
+                    };
+                    a = b;
+                    b = c;
+                    c = d;
+                    d = e;
+                    e = f;
+                    f = g;
+                    g = t;
+                    z
+                };
+                let pred = vmovl_u8(vqrshrun_n_s16::<6>(raw));
+                acc = vpadalq_u16(acc, vabdq_u16(vld1q_u16(src.as_ptr().add(y * ss + x)), pred));
+                if y & 3 == 3 {
+                    let sad = vaddvq_u32(acc);
+                    if sad > limit {
+                        return sad;
+                    }
+                }
+            }
+        }
+    }
+    vaddvq_u32(acc)
+}
+
+#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
+#[test]
+fn fused_sad_matches_unfused() {
+    if crate::isa() == crate::Isa::Scalar {
+        return;
+    }
+    let mut seed = 789u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u16
+    };
+    for n in [8, 16, 32] {
+        for extra in [0, 2, 7] {
+            let rs = n + 7 + extra;
+            let ss = n + 3;
+            for pattern in 0..6 {
+                let src: Vec<_> = (0..n * ss).map(|_| next()).collect();
+                let mut r: Vec<_> = (0..rs * (n + 7))
+                    .map(|_| match pattern {
+                        0 => 0,
+                        1 => 255,
+                        2 => 255 * (next() & 1),
+                        _ => next(),
+                    })
+                    .collect();
+                for fx in 0..4 {
+                    for fy in 0..4 {
+                        if pattern == 5 {
+                            for i in 0..8 {
+                                for j in 0..8 {
+                                    r[i * rs + j] = if LUMA_FILTER[fx][j] * LUMA_FILTER[fy][i] > 0 { 255 } else { 0 };
+                                }
+                            }
+                        }
+                        let mut out = vec![0; n * n];
+                        interp_luma(&r, rs, fx, fy, n, n, 8, &mut vec![0; n * n], &mut vec![0; n * (n + 7)], Out::Uni { pic: &mut out, stride: n });
+                        let expected = crate::pixel::sad_u16_limit(&src, ss, &out, n, n, n, u32::MAX);
+                        for limit in [0, expected / 2, expected.saturating_sub(1), expected, expected + 1, u32::MAX] {
+                            let got = try_fused_sad(&src, ss, &r, rs, n, fx, fy, limit);
+                            if fx == 0 && fy == 0 {
+                                assert_eq!(got, None);
+                                continue;
+                            }
+                            if expected > limit {
+                                assert!(got.unwrap() > limit);
+                            } else {
+                                assert_eq!(got, Some(expected));
+                            }
+                        }
+                        assert_eq!(try_fused_sad(&src, ss, &r[..rs * (n + 6) + n + 6], rs, n, fx, fy, 0), None);
+                    }
+                }
+            }
+        }
+    }
+}

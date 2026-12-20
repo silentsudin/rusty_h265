@@ -792,7 +792,9 @@ impl Pic<'_> {
                         let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                         let num = i64::from(f).wrapping_shl(num_shift);
                         let bias = denom.wrapping_mul(qoff) / 1000;
-                        let c = if num >= 0 {
+                        let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
+                            0
+                        } else if num >= 0 {
                             num.wrapping_add(bias) / denom
                         } else {
                             -((num.wrapping_neg().wrapping_add(bias)) / denom)
@@ -825,7 +827,9 @@ impl Pic<'_> {
                         let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                         let num = i64::from(f).wrapping_shl(num_shift);
                         let bias = denom.wrapping_mul(qoff) / 1000;
-                        let c = if num >= 0 {
+                        let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
+                            0
+                        } else if num >= 0 {
                             num.wrapping_add(bias) / denom
                         } else {
                             -((num.wrapping_neg().wrapping_add(bias)) / denom)
@@ -864,7 +868,9 @@ impl Pic<'_> {
                 let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
                 let num = i64::from(out[l]).wrapping_shl(num_shift);
                 let bias = denom.wrapping_mul(qoff) / 1000;
-                let c = if num >= 0 {
+                let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
+                    0
+                } else if num >= 0 {
                     num.wrapping_add(bias) / denom
                 } else {
                     -((num.wrapping_neg().wrapping_add(bias)) / denom)
@@ -1525,6 +1531,20 @@ impl Pic<'_> {
             let yr = yi as usize;
             return accel::pixel::sad_u16_limit(&src.data[y * src.stride + x..], src.stride, &rp.data[yr * rp.stride + xr..], rp.stride, n, n, limit);
         }
+        if self.bd_y == 8 && xi >= 3 && yi >= 3 && xi as usize + n + 4 <= rp.width && yi as usize + n + 4 <= rp.height {
+            if let Some(sad) = accel::mc::try_fused_sad(
+                &src.data[y * src.stride + x..],
+                src.stride,
+                &rp.data[(yi as usize - 3) * rp.stride + xi as usize - 3..],
+                rp.stride,
+                n,
+                fx,
+                fy,
+                limit,
+            ) {
+                return sad;
+            }
+        }
         match n {
             4 => self.luma_sad_subpel::<4, 16, 44>(rp, src, x, y, xi, yi, fx, fy, limit),
             8 => self.luma_sad_subpel::<8, 64, 120>(rp, src, x, y, xi, yi, fx, fy, limit),
@@ -1905,7 +1925,7 @@ impl Pic<'_> {
     /// through merge index `i` (skip is then allowed if the residual is all
     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
-    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, preds: &mut PredSet, out: &mut InterEval) {
+    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, cutoff: f64, preds: &mut PredSet, out: &mut InterEval) {
         let lambda = self.lambda();
         self.motion_predict_into(x, y, n, &motion, preds);
         // Prediction SSE (used when the residual quantises to zero) is
@@ -1949,6 +1969,14 @@ impl Pic<'_> {
             &mut out.luma_recon[..n * n],
         );
         let mut total_abs: i64 = out.luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
+        // A nonzero luma level rules out skip. Chroma can only add
+        // distortion and absolute levels. Ties keep the earlier candidate.
+        let luma_zero = total_abs == 0;
+        if !luma_zero && lambda.mul_add(4.0 + total_abs as f64 + motion_bits, luma_sse as f64) >= cutoff {
+            out.skip = false;
+            out.cost = f64::INFINITY;
+            return;
+        }
         let mut sse = luma_sse;
         // Chroma residual, in the same block layout as intra. Reuse the
         // candidate's outer/inner Vec allocations across RD trials.
@@ -2010,9 +2038,7 @@ impl Pic<'_> {
         } else {
             out.chroma.clear();
         }
-        let luma_zero = out.luma_levels.iter().all(|&l| l == 0);
-        let chroma_zero = out.chroma.iter().flatten().all(|b| b.levels.iter().all(|&l| l == 0));
-        if luma_zero && chroma_zero {
+        if total_abs == 0 {
             // No residual at all: skip for merge, rqt_root_cbf = 0 for AMVP.
             out.luma_levels.clear();
             out.luma_recon.clear();
@@ -2069,16 +2095,18 @@ impl Pic<'_> {
         out.cost = cost;
     }
 
-    /// Multi-scale coordinate-descent integer motion search on luma SAD for
-    /// one reference list. MVs are in quarter-luma units and multiples of 8
-    /// (2 luma samples), so every component prediction is integer-pel.
-    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
+    /// Multi-scale search in quarter-luma units. Both schedules end
+    /// with full-resolution SAD, so the caller can reuse the winning score.
+    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> (u32, [i32; 2]) {
         self.search_mv_steps(l, ref_idx, x, y, n, starts, &ME_STEPS)
     }
 
-    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> [i32; 2] {
+    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> (u32, [i32; 2]) {
         let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
-        for &mv in starts.iter().skip(1) {
+        for (i, &mv) in starts.iter().enumerate().skip(1) {
+            if starts[..i].contains(&mv) {
+                continue;
+            }
             let sad = self.luma_sad_single_limit(l, ref_idx, x, y, n, mv, best.0);
             if sad < best.0 {
                 best = (sad, mv);
@@ -2086,6 +2114,7 @@ impl Pic<'_> {
         }
         let sub = ME_COARSE_SUBSAMPLE;
         let dirs: &[(i32, i32)] = &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+        let mut was_coarse = false;
         for &step in steps {
             // Coarse integer stages may use a subsampled SAD. From here on
             // the centre is integer-pel, so every neighbour stays integer.
@@ -2098,7 +2127,9 @@ impl Pic<'_> {
                     this.luma_sad_single_limit(l, ref_idx, x, y, n, mv, limit)
                 }
             };
-            let mut cur_sad = sad_of(self, best_mv, u32::MAX);
+            let mut cur_sad = if coarse == was_coarse && best_mv == best.1 { best.0 } else { sad_of(self, best_mv, u32::MAX) };
+            was_coarse = coarse;
+            let mut previous: Option<[i32; 2]> = None;
             let iterations = if step >= 8 { 6 } else { 4 };
             for _ in 0..iterations {
                 let cur = best_mv;
@@ -2108,6 +2139,14 @@ impl Pic<'_> {
                     if mv == cur {
                         continue;
                     }
+                    // Same metric and step: the previous neighbourhood
+                    // cannot beat the incumbent, even for a partial SAD
+                    // rejected above the earlier (higher) threshold.
+                    if let Some(p) = previous {
+                        if [0, 1].iter().all(|&i| mv[i] == p[i] || mv[i] == p[i] + step || mv[i] == p[i] - step) {
+                            continue;
+                        }
+                    }
                     let sad = sad_of(self, mv, cur_sad);
                     if sad < cur_sad {
                         best_mv = mv;
@@ -2115,13 +2154,14 @@ impl Pic<'_> {
                         improved = true;
                     }
                 }
+                previous = Some(cur);
                 if !improved {
                     break;
                 }
             }
-            best.1 = best_mv;
+            best = (cur_sad, best_mv);
         }
-        best.1
+        best
     }
 
     /// Choose the best inter candidate for a CU. Merge candidates and the
@@ -2203,7 +2243,7 @@ impl Pic<'_> {
                 // from ref0's motion and the ordinary predictors, then refine
                 // locally: motion is highly correlated across references, so
                 // the full [32,8,2] sweep is redundant on refs 1..3.
-                let mv = if r > 0 {
+                let (sad, mv) = if r > 0 {
                     let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
                     self.search_mv_steps(0, r, x, y, n, &local_starts, &[4, 2])
                 } else {
@@ -2212,7 +2252,7 @@ impl Pic<'_> {
                 if r == 0 {
                     shared_mv = mv;
                 }
-                *slot = (self.luma_sad_single(0, r, x, y, n, mv), r, mv);
+                *slot = (sad, r, mv);
             }
             let l0_len = self.refs_l0.len();
             best_l0[..l0_len].sort_unstable_by_key(|e| e.0);
@@ -2225,7 +2265,7 @@ impl Pic<'_> {
                     let r = r as u8;
                     let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
                     let starts = [[0, 0], mvps[0], mvps[1]];
-                    let mv = if r > 0 {
+                    let (sad, mv) = if r > 0 {
                         let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
                         self.search_mv_steps(1, r, x, y, n, &local_starts, &[4, 2])
                     } else {
@@ -2234,7 +2274,7 @@ impl Pic<'_> {
                     if r == 0 {
                         shared_mv = mv;
                     }
-                    *slot = (self.luma_sad_single(1, r, x, y, n, mv), r, mv);
+                    *slot = (sad, r, mv);
                 }
                 l1_len = self.refs_l1.len();
                 best_l1[..l1_len].sort_unstable_by_key(|e| e.0);
@@ -2311,7 +2351,7 @@ impl Pic<'_> {
         let mut preds = PredSet::empty();
         let mut have_best = false;
         for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
-            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, &mut preds, &mut scratch);
+            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, if have_best { best.cost } else { f64::INFINITY }, &mut preds, &mut scratch);
             let is_skip = scratch.skip;
             if !have_best || scratch.cost < best.cost {
                 std::mem::swap(&mut best, &mut scratch);
@@ -3338,6 +3378,49 @@ fn filter_cells(maps: &DecisionMaps, spec: &SliceSpec<'_>, qp: i32) -> Vec<super
 /// SAO syntax and writes the final NAL. Decisions are deterministic and
 /// independent of CABAC state, so both passes pick identical coding modes.
 pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3], spec: SliceSpec<'_>, field: &mut MotionField) -> crate::Result<Vec<u8>> {
+    encode_tracked_inner(h, src, recon, spec, field, None, true)
+}
+
+/// Decision data owned by a pending single-slice CABAC pass.
+pub(super) struct Deferred {
+    chosen: Vec<[SaoParams; 3]>,
+    tile_id: Vec<u32>,
+    slice_addr: Vec<i32>,
+    rows: Vec<Vec<CachedLeaf>>,
+}
+impl Deferred {
+    pub(super) fn replay(self, h: &EncoderHeaders, src: &[Plane; 3], spec: SliceSpec<'_>) -> crate::Result<Vec<u8>> {
+        let replay: Vec<_> = self.rows.into_iter().flatten().collect();
+        let mut recon = super::alloc_recon(h);
+        encode_picture_pass(
+            h,
+            src,
+            &mut recon,
+            spec,
+            &mut MotionField::default(),
+            Some(&self.chosen),
+            &self.tile_id,
+            &self.slice_addr,
+            &mut None,
+            Some(&replay),
+            &mut None,
+            None,
+            &mut None,
+            true,
+        )
+    }
+}
+/// Deferring transfers the reference now and emits the NAL via replay.
+/// Only disposable B pictures may set `keep_reference` to false.
+pub(super) fn encode_tracked_inner(
+    h: &EncoderHeaders,
+    src: &[Plane; 3],
+    recon: &mut [Plane; 3],
+    spec: SliceSpec<'_>,
+    field: &mut MotionField,
+    defer: Option<&mut Option<Deferred>>,
+    keep_reference: bool,
+) -> crate::Result<Vec<u8>> {
     if !h.loop_filter && !h.sao {
         let mut maps = None;
         let mut unused_cache = None;
@@ -3419,7 +3502,7 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             sao: &[],
         };
         let st = super::filter_enc::build_state(&sps, &pps, &info);
-        let mut deblocked = raw_recon.clone();
+        let mut deblocked = raw_recon;
         let mut scratch = Vec::new();
         super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
         // SAO edge search: the four edge classes cost the most on low-detail
@@ -3436,6 +3519,31 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             4
         };
         let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux, h.threads as usize);
+        // The WPP row assembler currently assumes half-width chroma.
+        // In 4:4:4 the replay reconstruction remains authoritative.
+        if keep_reference && h.chroma_format_idc != 3 {
+            // Apply SAO once to the first-pass reference. CABAC replay
+            // needs its own unfiltered picture, even on the synchronous path.
+            let mut st = st;
+            for f in &mut st.ctb_filter {
+                f.deblock_disabled = true;
+                f.sao_luma = true;
+                f.sao_chroma = h.chroma_format_idc != 0;
+            }
+            st.sao.copy_from_slice(&chosen);
+            super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
+        }
+        if let Some(slot) = defer {
+            *field = raw_field;
+            *recon = deblocked;
+            *slot = Some(Deferred {
+                chosen,
+                tile_id,
+                slice_addr,
+                rows: tile_cache.take().ok_or_else(|| crate::Error::invalid("encoder: missing decision rows"))?,
+            });
+            return Ok(Vec::new());
+        }
         let flat_replay = if parallel_decisions {
             Some(tile_cache.take().unwrap_or_default().into_iter().flatten().collect::<Vec<_>>())
         } else {
@@ -3459,20 +3567,29 @@ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon
             &mut None,
             true,
         )?;
-        let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
-        let info = super::filter_enc::EncFilterInfo {
-            width: h.coded_width,
-            height: h.coded_height,
-            cells: &cells,
-            qp: h.qp,
-            deblock: h.loop_filter,
-            sao_luma: true,
-            sao_chroma: h.chroma_format_idc != 0,
-            sao: &chosen,
-        };
-        let st = super::filter_enc::build_state(&sps, &pps, &info);
-        let mut scratch = Vec::new();
-        super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
+        // The deblocked picture was needed for SAO selection, but no
+        // final filter pass is needed on non-reference B pictures.
+        if !keep_reference {
+            return Ok(nal);
+        }
+        if h.chroma_format_idc == 3 {
+            let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
+            let info = super::filter_enc::EncFilterInfo {
+                width: h.coded_width,
+                height: h.coded_height,
+                cells: &cells,
+                qp: h.qp,
+                deblock: h.loop_filter,
+                sao_luma: true,
+                sao_chroma: h.chroma_format_idc != 0,
+                sao: &chosen,
+            };
+            let st = super::filter_enc::build_state(&sps, &pps, &info);
+            let mut scratch = Vec::new();
+            super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
+        } else {
+            *recon = deblocked;
+        }
         Ok(nal)
     } else {
         let mut unused_cache = None;
@@ -4743,11 +4860,11 @@ fn encode_picture_pass(
     }
     *field = MotionField { w16, h16, data: mdata };
     *maps = Some(DecisionMaps {
-        pred4: pic.pred4.clone(),
-        mv4: pic.mv4.clone(),
-        nz4: pic.nz4.clone(),
-        cu_id4: pic.cu_id4.clone(),
-        depth4: pic.depth4.clone(),
+        pred4: pic.pred4,
+        mv4: pic.mv4,
+        nz4: pic.nz4,
+        cu_id4: pic.cu_id4,
+        depth4: pic.depth4,
         cu_count: pic.next_cu_id,
     });
     let cab_bytes = pic.cab.finish();

@@ -293,9 +293,12 @@ On the encoding side (see [Encoding](#encoding)):
   multi-threaded tile-free encodes use a parallel decision pass followed by a
   full-picture CABAC replay, so thread count never changes the bitstream.
   Frame-level threading also parallelises independent all-intra frames and B
-  pictures. Output is bit-identical for every thread count.
+  pictures. For fixed-QP, single-tile 8-bit 4:2:0 without output WPP,
+  `encode_all` and `encode_slices` can process independent GOPs concurrently.
+  The CLI passes borrowed frame slices to `encode_slices`. See the
+  [encoder scheduling notes](crates/rusty_h265/src/encoder/DESIGN.md#threading-modrs).
 - **Rate control:** constant QP, feedback ABR, two-pass ABR and CBR/VBV rate
-  control. P-only chains and rate-controlled encodes stay sequential.
+  control. Rate-control feedback and P-picture references stay in coding order.
 - **Output:** Annex-B VPS/SPS/PPS, one slice NAL per picture (or one per tile
   when tiled) — IDR_W_RADL for I, TRAIL_R for P/B. Still out of scope in the
   encoder: full RDO mode/partition search, transform skip/PCM, strict VBV

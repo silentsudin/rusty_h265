@@ -1,0 +1,189 @@
+--- a/crates/rusty_h265/src/encoder/picture.rs
++++ b/crates/rusty_h265/src/encoder/picture.rs
+@@ -1905,7 +1905,7 @@
+     /// through merge index `i` (skip is then allowed if the residual is all
+     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
+     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
+-    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, preds: &mut PredSet, out: &mut InterEval) {
++    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, cutoff: f64, preds: &mut PredSet, out: &mut InterEval) {
+         let lambda = self.lambda();
+         self.motion_predict_into(x, y, n, &motion, preds);
+         // Prediction SSE (used when the residual quantises to zero) is
+@@ -1949,6 +1949,14 @@
+             &mut out.luma_recon[..n * n],
+         );
+         let mut total_abs: i64 = out.luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
++        // A nonzero luma level rules out skip. Chroma can only add
++        // distortion and absolute levels. Ties keep the earlier candidate.
++        let luma_zero = total_abs == 0;
++        if !luma_zero && lambda.mul_add(4.0 + total_abs as f64 + motion_bits, luma_sse as f64) >= cutoff {
++            out.skip = false;
++            out.cost = f64::INFINITY;
++            return;
++        }
+         let mut sse = luma_sse;
+         // Chroma residual, in the same block layout as intra. Reuse the
+         // candidate's outer/inner Vec allocations across RD trials.
+@@ -2010,9 +2018,7 @@
+         } else {
+             out.chroma.clear();
+         }
+-        let luma_zero = out.luma_levels.iter().all(|&l| l == 0);
+-        let chroma_zero = out.chroma.iter().flatten().all(|b| b.levels.iter().all(|&l| l == 0));
+-        if luma_zero && chroma_zero {
++        if total_abs == 0 {
+             // No residual at all: skip for merge, rqt_root_cbf = 0 for AMVP.
+             out.luma_levels.clear();
+             out.luma_recon.clear();
+@@ -2072,13 +2078,16 @@
+     /// Multi-scale coordinate-descent integer motion search on luma SAD for
+     /// one reference list. MVs are in quarter-luma units and multiples of 8
+     /// (2 luma samples), so every component prediction is integer-pel.
+-    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
++    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> (u32, [i32; 2]) {
+         self.search_mv_steps(l, ref_idx, x, y, n, starts, &ME_STEPS)
+     }
+ 
+-    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> [i32; 2] {
++    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> (u32, [i32; 2]) {
+         let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
+-        for &mv in starts.iter().skip(1) {
++        for (i, &mv) in starts.iter().enumerate().skip(1) {
++            if starts[..i].contains(&mv) {
++                continue;
++            }
+             let sad = self.luma_sad_single_limit(l, ref_idx, x, y, n, mv, best.0);
+             if sad < best.0 {
+                 best = (sad, mv);
+@@ -2086,6 +2095,7 @@
+         }
+         let sub = ME_COARSE_SUBSAMPLE;
+         let dirs: &[(i32, i32)] = &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
++        let mut was_coarse = false;
+         for &step in steps {
+             // Coarse integer stages may use a subsampled SAD. From here on
+             // the centre is integer-pel, so every neighbour stays integer.
+@@ -2098,7 +2108,9 @@
+                     this.luma_sad_single_limit(l, ref_idx, x, y, n, mv, limit)
+                 }
+             };
+-            let mut cur_sad = sad_of(self, best_mv, u32::MAX);
++            let mut cur_sad = if coarse == was_coarse && best_mv == best.1 { best.0 } else { sad_of(self, best_mv, u32::MAX) };
++            was_coarse = coarse;
++            let mut previous: Option<[i32; 2]> = None;
+             let iterations = if step >= 8 { 6 } else { 4 };
+             for _ in 0..iterations {
+                 let cur = best_mv;
+@@ -2108,6 +2120,11 @@
+                     if mv == cur {
+                         continue;
+                     }
++                    if let Some(p) = previous {
++                        if [0, 1].iter().all(|&i| mv[i] == p[i] || mv[i] == p[i] + step || mv[i] == p[i] - step) {
++                            continue;
++                        }
++                    }
+                     let sad = sad_of(self, mv, cur_sad);
+                     if sad < cur_sad {
+                         best_mv = mv;
+@@ -2115,13 +2132,14 @@
+                         improved = true;
+                     }
+                 }
++                previous = Some(cur);
+                 if !improved {
+                     break;
+                 }
+             }
+-            best.1 = best_mv;
++            best = (cur_sad, best_mv);
+         }
+-        best.1
++        best
+     }
+ 
+     /// Choose the best inter candidate for a CU. Merge candidates and the
+@@ -2203,7 +2221,7 @@
+                 // from ref0's motion and the ordinary predictors, then refine
+                 // locally: motion is highly correlated across references, so
+                 // the full [32,8,2] sweep is redundant on refs 1..3.
+-                let mv = if r > 0 {
++                let (sad, mv) = if r > 0 {
+                     let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                     self.search_mv_steps(0, r, x, y, n, &local_starts, &[4, 2])
+                 } else {
+@@ -2212,7 +2230,7 @@
+                 if r == 0 {
+                     shared_mv = mv;
+                 }
+-                *slot = (self.luma_sad_single(0, r, x, y, n, mv), r, mv);
++                *slot = (sad, r, mv);
+             }
+             let l0_len = self.refs_l0.len();
+             best_l0[..l0_len].sort_unstable_by_key(|e| e.0);
+@@ -2225,7 +2243,7 @@
+                     let r = r as u8;
+                     let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
+                     let starts = [[0, 0], mvps[0], mvps[1]];
+-                    let mv = if r > 0 {
++                    let (sad, mv) = if r > 0 {
+                         let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                         self.search_mv_steps(1, r, x, y, n, &local_starts, &[4, 2])
+                     } else {
+@@ -2234,7 +2252,7 @@
+                     if r == 0 {
+                         shared_mv = mv;
+                     }
+-                    *slot = (self.luma_sad_single(1, r, x, y, n, mv), r, mv);
++                    *slot = (sad, r, mv);
+                 }
+                 l1_len = self.refs_l1.len();
+                 best_l1[..l1_len].sort_unstable_by_key(|e| e.0);
+@@ -2311,7 +2329,7 @@
+         let mut preds = PredSet::empty();
+         let mut have_best = false;
+         for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
+-            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, &mut preds, &mut scratch);
++            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, if have_best { best.cost } else { f64::INFINITY }, &mut preds, &mut scratch);
+             let is_skip = scratch.skip;
+             if !have_best || scratch.cost < best.cost {
+                 std::mem::swap(&mut best, &mut scratch);
+@@ -3419,7 +3437,7 @@
+             sao: &[],
+         };
+         let st = super::filter_enc::build_state(&sps, &pps, &info);
+-        let mut deblocked = raw_recon.clone();
++        let mut deblocked = raw_recon;
+         let mut scratch = Vec::new();
+         super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
+         // SAO edge search: the four edge classes cost the most on low-detail
+@@ -3459,20 +3477,15 @@
+             &mut None,
+             true,
+         )?;
+-        let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
+-        let info = super::filter_enc::EncFilterInfo {
+-            width: h.coded_width,
+-            height: h.coded_height,
+-            cells: &cells,
+-            qp: h.qp,
+-            deblock: h.loop_filter,
+-            sao_luma: true,
+-            sao_chroma: h.chroma_format_idc != 0,
+-            sao: &chosen,
+-        };
+-        let st = super::filter_enc::build_state(&sps, &pps, &info);
+-        let mut scratch = Vec::new();
+-        super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
++        let mut st = st;
++        for f in &mut st.ctb_filter {
++            f.deblock_disabled = true;
++            f.sao_luma = true;
++            f.sao_chroma = h.chroma_format_idc != 0;
++        }
++        st.sao.copy_from_slice(&chosen);
++        super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
++        *recon = deblocked;
+         Ok(nal)
+     } else {
+         let mut unused_cache = None;

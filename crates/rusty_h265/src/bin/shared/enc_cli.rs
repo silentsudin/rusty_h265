@@ -328,9 +328,9 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         eprintln!("{prog}: input is {} bytes, not a whole number of {width}x{height} {fmt} frames ({frame_bytes} bytes each)", data.len());
         std::process::exit(2);
     }
-    let frames: Vec<Vec<u8>> = data.chunks_exact(frame_bytes).map(<[u8]>::to_vec).collect();
+    let frames: Vec<&[u8]> = data.chunks_exact(frame_bytes).collect();
     let t0 = std::time::Instant::now();
-    let stream = match rusty_h265::encoder::encode_all(&cfg_for_size, &frames) {
+    let stream = match rusty_h265::encoder::encode_slices(&cfg_for_size, &frames) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{prog}: encode failed: {e}");

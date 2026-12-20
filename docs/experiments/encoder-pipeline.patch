@@ -1,0 +1,609 @@
+--- a/crates/rusty_h265/src/encoder/filter_enc.rs
++++ b/crates/rusty_h265/src/encoder/filter_enc.rs
+@@ -1057,6 +1057,37 @@
+                 return out;
+             }
+         }
++    }
++
++    if !pps.tiles_enabled && nthreads > 1 && ctb_h >= 4 && ctb_w >= 8 && (slice_addr.is_empty() || slice_addr.iter().all(|&s| s == 0)) && (tile_id.is_empty() || tile_id.iter().all(|&s| s == 0)) {
++        let workers = nthreads.min(ctb_h).min(5);
++        let mut tasks: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
++        let mut above = None;
++        for (ry, row) in out.chunks_mut(ctb_w).enumerate() {
++            let (tx, rx) = std::sync::mpsc::channel::<[SaoParams; 3]>();
++            tasks[ry % workers].push((ry, row, above, tx));
++            above = Some(rx);
++        }
++        let merge_ref = &merge;
++        let locals = &local;
++        std::thread::scope(|scope| {
++            for rows in tasks {
++                scope.spawn(move || {
++                    for (ry, row, above, tx) in rows {
++                        let mut left = None;
++                        for (rx, dst) in row.iter_mut().enumerate() {
++                            let up = above.as_ref().map(|q: &std::sync::mpsc::Receiver<_>| q.recv().unwrap());
++                            *dst = merge_ref(rx, ry, left, up, locals[ry * ctb_w + rx]);
++                            left = Some(*dst);
++                            if ry + 1 < ctb_h {
++                                tx.send(*dst).unwrap();
++                            }
++                        }
++                    }
++                });
++            }
++        });
++        return out;
+     }
+     for rs in 0..nctb {
+         let rx = rs % ctb_w;
+--- a/crates/rusty_h265/src/encoder/mod.rs
++++ b/crates/rusty_h265/src/encoder/mod.rs
+@@ -750,6 +750,86 @@
+         type AnchorOverlap = (Vec<Result<Vec<Vec<u8>>>>, Option<Result<EncodedAnchor>>);
+         let threads = self.config.threads.max(1) as usize;
+         let parallel_b = threads > 1 && self.config.bitrate_kbps == 0;
++        // Reserve one worker for ordered replay. Only fixed-QP, single-slice
++        // 8-bit 4:2:0 P runs can opt in here. All other jobs use the
++        // synchronous path or the existing parallel B scheduler.
++        if self.config.chroma_format_idc == 1
++            && self.config.bit_depth_luma == 8
++            && !self.config.weighted_pred
++            && self.config.b_frames == 0
++            && self.config.bitrate_kbps == 0
++            && threads > 2
++            && self.headers.sao
++            && !self.headers.wpp
++            && self.headers.tiles == 1
++            && self.headers.tile_rows_eff() == 1
++        {
++            use std::sync::Arc;
++            let mut refs: Vec<Arc<picture::RefPic>> = Vec::new();
++            let mut pending: Option<std::thread::JoinHandle<Result<Vec<u8>>>> = None;
++            for (pos, job) in jobs.iter().enumerate() {
++                let qp = if job.kind == headers::SliceKind::I {
++                    (self.headers.qp + I_QP_OFFSET).clamp(0, 51)
++                } else {
++                    self.headers.qp
++                };
++                let h = EncoderHeaders {
++                    qp,
++                    threads: self.headers.threads.saturating_sub(1).max(2),
++                    ..self.headers.clone()
++                };
++                let src = build_planes(&h, &frames[job.display])?;
++                let mut recon = alloc_recon(&h);
++                let mut field = picture::MotionField::default();
++                let mut deferred = None;
++                let find = |d: &usize| refs.iter().find(|r| r.poc == *d as i32).cloned().ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference"));
++                let l0: Vec<_> = job.l0.iter().map(find).collect::<Result<_>>()?;
++                let live: Vec<_> = live_displays(&jobs, pos).iter().filter_map(|d| refs.iter().find(|r| r.poc == *d as i32).cloned()).collect();
++
++                let display = job.display;
++                let kind = job.kind;
++                let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
++                let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
++                let spec = picture::SliceSpec {
++                    kind,
++                    poc: display as i32,
++                    l0: &l,
++                    l1: &[],
++                    live: &v,
++                    collocated_from_l0: true,
++                    collocated_ref_idx: 0,
++                    weights: None,
++                };
++                picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, Some(&mut deferred))?;
++                if let Some(worker) = pending.take() {
++                    Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
++                }
++                pending = Some(std::thread::spawn(move || {
++                    let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
++                    let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
++                    let spec = picture::SliceSpec {
++                        kind,
++                        poc: display as i32,
++                        l0: &l,
++                        l1: &[],
++                        live: &v,
++                        collocated_from_l0: true,
++                        collocated_ref_idx: 0,
++                        weights: None,
++                    };
++                    deferred.ok_or_else(|| crate::Error::invalid("encoder: replay missing"))?.replay(&h, &src, spec)
++                }));
++                let after = live_displays(&jobs, pos + 1);
++                refs.retain(|r| after.contains(&(r.poc as usize)));
++                if after.contains(&display) {
++                    refs.push(Arc::new(picture::RefPic::new(recon, display as i32, field)));
++                }
++            }
++            if let Some(worker) = pending {
++                Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
++            }
++            return Ok(());
++        }
+         let mut dpb: Vec<picture::RefPic> = Vec::new();
+         let mut pos = 0usize;
+         while pos < jobs.len() {
+--- a/crates/rusty_h265/src/encoder/picture.rs
++++ b/crates/rusty_h265/src/encoder/picture.rs
+@@ -792,7 +792,9 @@
+                         let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                         let num = i64::from(f).wrapping_shl(num_shift);
+                         let bias = denom.wrapping_mul(qoff) / 1000;
+-                        let c = if num >= 0 {
++                        let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
++                            0
++                        } else if num >= 0 {
+                             num.wrapping_add(bias) / denom
+                         } else {
+                             -((num.wrapping_neg().wrapping_add(bias)) / denom)
+@@ -825,7 +827,9 @@
+                         let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                         let num = i64::from(f).wrapping_shl(num_shift);
+                         let bias = denom.wrapping_mul(qoff) / 1000;
+-                        let c = if num >= 0 {
++                        let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
++                            0
++                        } else if num >= 0 {
+                             num.wrapping_add(bias) / denom
+                         } else {
+                             -((num.wrapping_neg().wrapping_add(bias)) / denom)
+@@ -864,7 +868,9 @@
+                 let denom = scale.wrapping_mul(norms_u[k]).wrapping_mul(norms_u[l]);
+                 let num = i64::from(out[l]).wrapping_shl(num_shift);
+                 let bias = denom.wrapping_mul(qoff) / 1000;
+-                let c = if num >= 0 {
++                let c = if num.unsigned_abs().wrapping_add(bias as u64) < denom as u64 {
++                    0
++                } else if num >= 0 {
+                     num.wrapping_add(bias) / denom
+                 } else {
+                     -((num.wrapping_neg().wrapping_add(bias)) / denom)
+@@ -1525,6 +1531,20 @@
+             let yr = yi as usize;
+             return accel::pixel::sad_u16_limit(&src.data[y * src.stride + x..], src.stride, &rp.data[yr * rp.stride + xr..], rp.stride, n, n, limit);
+         }
++        if self.bd_y == 8 && xi >= 3 && yi >= 3 && xi as usize + n + 4 <= rp.width && yi as usize + n + 4 <= rp.height {
++            if let Some(sad) = accel::mc::try_fused_sad(
++                &src.data[y * src.stride + x..],
++                src.stride,
++                &rp.data[(yi as usize - 3) * rp.stride + xi as usize - 3..],
++                rp.stride,
++                n,
++                fx,
++                fy,
++                limit,
++            ) {
++                return sad;
++            }
++        }
+         match n {
+             4 => self.luma_sad_subpel::<4, 16, 44>(rp, src, x, y, xi, yi, fx, fy, limit),
+             8 => self.luma_sad_subpel::<8, 64, 120>(rp, src, x, y, xi, yi, fx, fy, limit),
+@@ -1905,7 +1925,7 @@
+     /// through merge index `i` (skip is then allowed if the residual is all
+     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
+     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
+-    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, preds: &mut PredSet, out: &mut InterEval) {
++    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, cutoff: f64, preds: &mut PredSet, out: &mut InterEval) {
+         let lambda = self.lambda();
+         self.motion_predict_into(x, y, n, &motion, preds);
+         // Prediction SSE (used when the residual quantises to zero) is
+@@ -1949,6 +1969,14 @@
+             &mut out.luma_recon[..n * n],
+         );
+         let mut total_abs: i64 = out.luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
++        // A nonzero luma level rules out skip. Chroma can only add
++        // distortion and absolute levels. Ties keep the earlier candidate.
++        let luma_zero = total_abs == 0;
++        if !luma_zero && lambda.mul_add(4.0 + total_abs as f64 + motion_bits, luma_sse as f64) >= cutoff {
++            out.skip = false;
++            out.cost = f64::INFINITY;
++            return;
++        }
+         let mut sse = luma_sse;
+         // Chroma residual, in the same block layout as intra. Reuse the
+         // candidate's outer/inner Vec allocations across RD trials.
+@@ -2010,9 +2038,7 @@
+         } else {
+             out.chroma.clear();
+         }
+-        let luma_zero = out.luma_levels.iter().all(|&l| l == 0);
+-        let chroma_zero = out.chroma.iter().flatten().all(|b| b.levels.iter().all(|&l| l == 0));
+-        if luma_zero && chroma_zero {
++        if total_abs == 0 {
+             // No residual at all: skip for merge, rqt_root_cbf = 0 for AMVP.
+             out.luma_levels.clear();
+             out.luma_recon.clear();
+@@ -2072,13 +2098,16 @@
+     /// Multi-scale coordinate-descent integer motion search on luma SAD for
+     /// one reference list. MVs are in quarter-luma units and multiples of 8
+     /// (2 luma samples), so every component prediction is integer-pel.
+-    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> [i32; 2] {
++    fn search_mv(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]]) -> (u32, [i32; 2]) {
+         self.search_mv_steps(l, ref_idx, x, y, n, starts, &ME_STEPS)
+     }
+ 
+-    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> [i32; 2] {
++    fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> (u32, [i32; 2]) {
+         let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
+-        for &mv in starts.iter().skip(1) {
++        for (i, &mv) in starts.iter().enumerate().skip(1) {
++            if starts[..i].contains(&mv) {
++                continue;
++            }
+             let sad = self.luma_sad_single_limit(l, ref_idx, x, y, n, mv, best.0);
+             if sad < best.0 {
+                 best = (sad, mv);
+@@ -2086,6 +2115,7 @@
+         }
+         let sub = ME_COARSE_SUBSAMPLE;
+         let dirs: &[(i32, i32)] = &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
++        let mut was_coarse = false;
+         for &step in steps {
+             // Coarse integer stages may use a subsampled SAD. From here on
+             // the centre is integer-pel, so every neighbour stays integer.
+@@ -2098,7 +2128,9 @@
+                     this.luma_sad_single_limit(l, ref_idx, x, y, n, mv, limit)
+                 }
+             };
+-            let mut cur_sad = sad_of(self, best_mv, u32::MAX);
++            let mut cur_sad = if coarse == was_coarse && best_mv == best.1 { best.0 } else { sad_of(self, best_mv, u32::MAX) };
++            was_coarse = coarse;
++            let mut previous: Option<[i32; 2]> = None;
+             let iterations = if step >= 8 { 6 } else { 4 };
+             for _ in 0..iterations {
+                 let cur = best_mv;
+@@ -2108,6 +2140,11 @@
+                     if mv == cur {
+                         continue;
+                     }
++                    if let Some(p) = previous {
++                        if [0, 1].iter().all(|&i| mv[i] == p[i] || mv[i] == p[i] + step || mv[i] == p[i] - step) {
++                            continue;
++                        }
++                    }
+                     let sad = sad_of(self, mv, cur_sad);
+                     if sad < cur_sad {
+                         best_mv = mv;
+@@ -2115,13 +2152,14 @@
+                         improved = true;
+                     }
+                 }
++                previous = Some(cur);
+                 if !improved {
+                     break;
+                 }
+             }
+-            best.1 = best_mv;
+-        }
+-        best.1
++            best = (cur_sad, best_mv);
++        }
++        best
+     }
+ 
+     /// Choose the best inter candidate for a CU. Merge candidates and the
+@@ -2203,7 +2241,7 @@
+                 // from ref0's motion and the ordinary predictors, then refine
+                 // locally: motion is highly correlated across references, so
+                 // the full [32,8,2] sweep is redundant on refs 1..3.
+-                let mv = if r > 0 {
++                let (sad, mv) = if r > 0 {
+                     let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                     self.search_mv_steps(0, r, x, y, n, &local_starts, &[4, 2])
+                 } else {
+@@ -2212,7 +2250,7 @@
+                 if r == 0 {
+                     shared_mv = mv;
+                 }
+-                *slot = (self.luma_sad_single(0, r, x, y, n, mv), r, mv);
++                *slot = (sad, r, mv);
+             }
+             let l0_len = self.refs_l0.len();
+             best_l0[..l0_len].sort_unstable_by_key(|e| e.0);
+@@ -2225,7 +2263,7 @@
+                     let r = r as u8;
+                     let mvps = self.amvp_mvps(x, y, n, 1, r as usize);
+                     let starts = [[0, 0], mvps[0], mvps[1]];
+-                    let mv = if r > 0 {
++                    let (sad, mv) = if r > 0 {
+                         let local_starts = [shared_mv, starts[0], starts[1], starts[2]];
+                         self.search_mv_steps(1, r, x, y, n, &local_starts, &[4, 2])
+                     } else {
+@@ -2234,7 +2272,7 @@
+                     if r == 0 {
+                         shared_mv = mv;
+                     }
+-                    *slot = (self.luma_sad_single(1, r, x, y, n, mv), r, mv);
++                    *slot = (sad, r, mv);
+                 }
+                 l1_len = self.refs_l1.len();
+                 best_l1[..l1_len].sort_unstable_by_key(|e| e.0);
+@@ -2311,7 +2349,7 @@
+         let mut preds = PredSet::empty();
+         let mut have_best = false;
+         for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
+-            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, &mut preds, &mut scratch);
++            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, if have_best { best.cost } else { f64::INFINITY }, &mut preds, &mut scratch);
+             let is_skip = scratch.skip;
+             if !have_best || scratch.cost < best.cost {
+                 std::mem::swap(&mut best, &mut scratch);
+@@ -3338,6 +3376,45 @@
+ /// SAO syntax and writes the final NAL. Decisions are deterministic and
+ /// independent of CABAC state, so both passes pick identical coding modes.
+ pub(crate) fn encode_picture_tracked(h: &EncoderHeaders, src: &[Plane; 3], recon: &mut [Plane; 3], spec: SliceSpec<'_>, field: &mut MotionField) -> crate::Result<Vec<u8>> {
++    encode_tracked_inner(h, src, recon, spec, field, None)
++}
++
++pub(super) struct Deferred {
++    chosen: Vec<[SaoParams; 3]>,
++    tile_id: Vec<u32>,
++    slice_addr: Vec<i32>,
++    rows: Vec<Vec<CachedLeaf>>,
++}
++impl Deferred {
++    pub(super) fn replay(self, h: &EncoderHeaders, src: &[Plane; 3], spec: SliceSpec<'_>) -> crate::Result<Vec<u8>> {
++        let replay: Vec<_> = self.rows.into_iter().flatten().collect();
++        let mut recon = super::alloc_recon(h);
++        encode_picture_pass(
++            h,
++            src,
++            &mut recon,
++            spec,
++            &mut MotionField::default(),
++            Some(&self.chosen),
++            &self.tile_id,
++            &self.slice_addr,
++            &mut None,
++            Some(&replay),
++            &mut None,
++            None,
++            &mut None,
++            true,
++        )
++    }
++}
++pub(crate) fn encode_tracked_inner(
++    h: &EncoderHeaders,
++    src: &[Plane; 3],
++    recon: &mut [Plane; 3],
++    spec: SliceSpec<'_>,
++    field: &mut MotionField,
++    defer: Option<&mut Option<Deferred>>,
++) -> crate::Result<Vec<u8>> {
+     if !h.loop_filter && !h.sao {
+         let mut maps = None;
+         let mut unused_cache = None;
+@@ -3419,7 +3496,7 @@
+             sao: &[],
+         };
+         let st = super::filter_enc::build_state(&sps, &pps, &info);
+-        let mut deblocked = raw_recon.clone();
++        let mut deblocked = raw_recon;
+         let mut scratch = Vec::new();
+         super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
+         // SAO edge search: the four edge classes cost the most on low-detail
+@@ -3436,6 +3513,31 @@
+             4
+         };
+         let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux, h.threads as usize);
++        // The WPP row assembler currently assumes half-width chroma.
++        // In 4:4:4 the replay reconstruction remains authoritative.
++        if h.chroma_format_idc != 3 {
++            // Apply SAO once to the first-pass reference. CABAC replay
++            // needs its own unfiltered picture, even on the synchronous path.
++            let mut st = st;
++            for f in &mut st.ctb_filter {
++                f.deblock_disabled = true;
++                f.sao_luma = true;
++                f.sao_chroma = h.chroma_format_idc != 0;
++            }
++            st.sao.copy_from_slice(&chosen);
++            super::filter_enc::apply_loop_filters(&mut deblocked, &sps, &pps, &st, &mut scratch);
++        }
++        if let Some(slot) = defer {
++            *field = raw_field;
++            *recon = deblocked;
++            *slot = Some(Deferred {
++                chosen,
++                tile_id,
++                slice_addr,
++                rows: tile_cache.take().ok_or_else(|| crate::Error::invalid("encoder: missing decision rows"))?,
++            });
++            return Ok(Vec::new());
++        }
+         let flat_replay = if parallel_decisions {
+             Some(tile_cache.take().unwrap_or_default().into_iter().flatten().collect::<Vec<_>>())
+         } else {
+@@ -3459,20 +3561,24 @@
+             &mut None,
+             true,
+         )?;
+-        let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
+-        let info = super::filter_enc::EncFilterInfo {
+-            width: h.coded_width,
+-            height: h.coded_height,
+-            cells: &cells,
+-            qp: h.qp,
+-            deblock: h.loop_filter,
+-            sao_luma: true,
+-            sao_chroma: h.chroma_format_idc != 0,
+-            sao: &chosen,
+-        };
+-        let st = super::filter_enc::build_state(&sps, &pps, &info);
+-        let mut scratch = Vec::new();
+-        super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
++        if h.chroma_format_idc == 3 {
++            let cells = filter_cells(maps.as_ref().expect("maps from pass 2"), &spec, h.qp);
++            let info = super::filter_enc::EncFilterInfo {
++                width: h.coded_width,
++                height: h.coded_height,
++                cells: &cells,
++                qp: h.qp,
++                deblock: h.loop_filter,
++                sao_luma: true,
++                sao_chroma: h.chroma_format_idc != 0,
++                sao: &chosen,
++            };
++            let st = super::filter_enc::build_state(&sps, &pps, &info);
++            let mut scratch = Vec::new();
++            super::filter_enc::apply_loop_filters(recon, &sps, &pps, &st, &mut scratch);
++        } else {
++            *recon = deblocked;
++        }
+         Ok(nal)
+     } else {
+         let mut unused_cache = None;
+--- a/crates/rusty_h265-accel/src/mc.rs
++++ b/crates/rusty_h265-accel/src/mc.rs
+@@ -3311,3 +3311,146 @@
+         }
+     }
+ }
++
++/// Interior 8-bit uni SAD, or None for the regular MC fallback.
++pub fn try_fused_sad(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize, fx: usize, fy: usize, limit: u32) -> Option<u32> {
++    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
++    if matches!(n, 8 | 16 | 32) && (fx | fy) != 0 && fx < 4 && fy < 4 && crate::fits(src.len(), ss, n, n) && crate::fits(r.len(), rs, n + 7, n + 7) && crate::isa() != crate::Isa::Scalar {
++        // SAFETY: the two footprint checks cover every eight-lane load.
++        return Some(unsafe { fused_sad_neon(src, ss, r, rs, n, fx, fy, limit) });
++    }
++    let _ = (src, ss, r, rs, n, fx, fy, limit);
++    None
++}
++
++#[cfg(all(feature = "simd", target_arch = "aarch64"))]
++#[target_feature(enable = "neon")]
++unsafe fn fused_sad_neon(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize, fx: usize, fy: usize, limit: u32) -> u32 {
++    use std::arch::aarch64::*;
++    let h = &LUMA_FILTER[fx];
++    let v = &LUMA_FILTER[fy];
++    let mut acc = vdupq_n_u32(0);
++    // SAFETY: segment starts at x <= n-8. Tap 7 ends at x+14 <= n+6.
++    // Reference rows reach n+6 and source rows n-1, checked by the caller.
++    unsafe {
++        for x in (0..n).step_by(8) {
++            let row = |y: usize| {
++                let p = r.as_ptr().add(y * rs + x);
++                let at = |i| vreinterpretq_s16_u16(vld1q_u16(p.add(i)));
++                if fx == 0 {
++                    return at(3);
++                }
++                // Max absolute sum of weights is 112, so 8-bit samples fit i16.
++                let mut z = vmulq_n_s16(at(0), h[0]);
++                for i in 1..8 {
++                    z = vmlaq_n_s16(z, at(i), h[i]);
++                }
++                z
++            };
++            let mut a = if fy != 0 { row(0) } else { vdupq_n_s16(0) };
++            let mut b = if fy != 0 { row(1) } else { a };
++            let mut c = if fy != 0 { row(2) } else { a };
++            let mut d = if fy != 0 { row(3) } else { a };
++            let mut e = if fy != 0 { row(4) } else { a };
++            let mut f = if fy != 0 { row(5) } else { a };
++            let mut g = if fy != 0 { row(6) } else { a };
++            for y in 0..n {
++                let raw = if fy == 0 {
++                    row(y + 3)
++                } else {
++                    let t = row(y + 7);
++                    let vals = [a, b, c, d, e, f, g, t];
++                    let z = if fx == 0 {
++                        let mut z = vmulq_n_s16(a, v[0]);
++                        for j in 1..8 {
++                            z = vmlaq_n_s16(z, vals[j], v[j]);
++                        }
++                        z
++                    } else {
++                        let mut lo = vmull_n_s16(vget_low_s16(a), v[0]);
++                        let mut hi = vmull_high_n_s16(a, v[0]);
++                        for j in 1..8 {
++                            lo = vmlal_n_s16(lo, vget_low_s16(vals[j]), v[j]);
++                            hi = vmlal_high_n_s16(hi, vals[j], v[j]);
++                        }
++                        vcombine_s16(vqshrn_n_s32::<6>(lo), vqshrn_n_s32::<6>(hi))
++                    };
++                    a = b;
++                    b = c;
++                    c = d;
++                    d = e;
++                    e = f;
++                    f = g;
++                    g = t;
++                    z
++                };
++                let pred = vmovl_u8(vqrshrun_n_s16::<6>(raw));
++                acc = vpadalq_u16(acc, vabdq_u16(vld1q_u16(src.as_ptr().add(y * ss + x)), pred));
++                if y & 3 == 3 {
++                    let sad = vaddvq_u32(acc);
++                    if sad > limit {
++                        return sad;
++                    }
++                }
++            }
++        }
++    }
++    vaddvq_u32(acc)
++}
++
++#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
++#[test]
++fn fused_sad_matches_unfused() {
++    if crate::isa() == crate::Isa::Scalar {
++        return;
++    }
++    let mut seed = 789u32;
++    let mut next = || {
++        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++        (seed >> 24) as u16
++    };
++    for n in [8, 16, 32] {
++        for extra in [0, 2, 7] {
++            let rs = n + 7 + extra;
++            let ss = n + 3;
++            for pattern in 0..6 {
++                let src: Vec<_> = (0..n * ss).map(|_| next()).collect();
++                let mut r: Vec<_> = (0..rs * (n + 7))
++                    .map(|_| match pattern {
++                        0 => 0,
++                        1 => 255,
++                        2 => 255 * (next() & 1),
++                        _ => next(),
++                    })
++                    .collect();
++                for fx in 0..4 {
++                    for fy in 0..4 {
++                        if pattern == 5 {
++                            for i in 0..8 {
++                                for j in 0..8 {
++                                    r[i * rs + j] = if LUMA_FILTER[fx][j] * LUMA_FILTER[fy][i] > 0 { 255 } else { 0 };
++                                }
++                            }
++                        }
++                        let mut out = vec![0; n * n];
++                        interp_luma(&r, rs, fx, fy, n, n, 8, &mut vec![0; n * n], &mut vec![0; n * (n + 7)], Out::Uni { pic: &mut out, stride: n });
++                        let expected = crate::pixel::sad_u16_limit(&src, ss, &out, n, n, n, u32::MAX);
++                        for limit in [0, expected / 2, expected.saturating_sub(1), expected, expected + 1, u32::MAX] {
++                            let got = try_fused_sad(&src, ss, &r, rs, n, fx, fy, limit);
++                            if fx == 0 && fy == 0 {
++                                assert_eq!(got, None);
++                                continue;
++                            }
++                            if expected > limit {
++                                assert!(got.unwrap() > limit);
++                            } else {
++                                assert_eq!(got, Some(expected));
++                            }
++                        }
++                        assert_eq!(try_fused_sad(&src, ss, &r[..rs * (n + 6) + n + 6], rs, n, fx, fy, 0), None);
++                    }
++                }
++            }
++        }
++    }
++}
