@@ -1,90 +1,31 @@
 {
   "time_unit": "ms",
-  "note": "encode_ms from the encoder's own report, single run per cell; host noise is a few percent. Host: Apple M3 Max, 16 threads (12 performance + 4 efficiency cores), 128 GB. 'before' is commit 05492b5; 'after' adds the many-core scaling changes (CLI default auto, unlimited auto up to 64, budget-split all-intra, area allowance scaled above 16 workers).",
-  "thread_scaling": {
+  "note": "encode_ms from the encoder's own report; host noise is several percent (one run per cell unless stated). Host: Apple M3 Max, 16 threads (12 performance + 4 efficiency cores), 128 GB. 'before' is commit 05492b5. Final state: CLI default auto + 64-worker auto cap + all-intra budget split + 4:4:4 WPP fix. The budget-scaled GOP allowance from e18c59a was reverted after the long-clip regression below.",
+  "default_no_threads_flag": {
+    "note": "Before the CLI defaulted to 1 worker; after it defaults to available_parallelism().min(64) = 16 on this host. 300-frame clips, QP26, tiles=1, refs=4; for P/B, intra-period 30 and b-frames 0/2.",
     "mandelbrot_P": {
-      "threads": [
-        8,
-        16,
-        32,
-        64
-      ],
-      "before": [
-        1958,
-        1361,
-        1346,
-        1397
-      ],
-      "after": [
-        1998,
-        1382,
-        1209,
-        1240
-      ]
+      "before": 13067,
+      "after": 1394
     },
     "mandelbrot_B": {
-      "threads": [
-        8,
-        16,
-        32,
-        64
-      ],
-      "before": [
-        1618,
-        1435,
-        1516,
-        1543
-      ],
-      "after": [
-        1662,
-        1489,
-        1442,
-        1445
-      ]
+      "before": 14145,
+      "after": 1478
     },
     "testsrc2_P": {
-      "threads": [
-        8,
-        16,
-        32,
-        64
-      ],
-      "before": [
-        1497,
-        1133,
-        1092,
-        1137
-      ],
-      "after": [
-        1482,
-        1104,
-        945,
-        949
-      ]
+      "before": 8791,
+      "after": 1118
     },
     "testsrc2_B": {
-      "threads": [
-        8,
-        16,
-        32,
-        64
-      ],
-      "before": [
-        1255,
-        1191,
-        1240,
-        1273
-      ],
-      "after": [
-        1264,
-        1209,
-        1179,
-        1200
-      ]
+      "before": 10142,
+      "after": 1227
+    },
+    "mandelbrot_AI": {
+      "before": 20391,
+      "after": 2029
     }
   },
   "all_intra_mandelbrot": {
-    "note": "Before, all-intra gave every frame worker the full thread count again for its row workers, so the old T8 actually ran about 13 threads on this 16-core host and T64 could ask for thousands. After, the worker budget is split across frames. T1 is the same sequential path in both.",
+    "note": "Before, all-intra gave every frame worker the full thread count again for its row workers, so old T8 actually ran about 13 threads on this 16-core host and T64 could ask for thousands. After, the worker budget is split across frames. T1 is the same sequential path in both.",
     "threads": [
       1,
       2,
@@ -113,27 +54,199 @@
       1987
     ]
   },
-  "default_no_threads_flag": {
-    "note": "Before the CLI defaulted to 1 worker; after it defaults to available_parallelism().min(64) = 16 on this host. 300-frame clips, QP26, tiles=1, refs=4; for P/B, intra-period 30 and b-frames 0/2.",
+  "final_pb_thread_scaling": {
+    "note": "After the revert, P/B at explicit thread counts use the pre-existing schedule; numbers equal 'before' within noise. Listed for reference.",
     "mandelbrot_P": {
-      "before": 13067,
-      "after": 1394
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1958,
+        1361,
+        1346,
+        1397
+      ]
     },
     "mandelbrot_B": {
-      "before": 14145,
-      "after": 1478
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1618,
+        1435,
+        1516,
+        1543
+      ]
     },
     "testsrc2_P": {
-      "before": 8791,
-      "after": 1118
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1497,
+        1133,
+        1092,
+        1137
+      ]
     },
     "testsrc2_B": {
-      "before": 10142,
-      "after": 1227
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1255,
+        1191,
+        1240,
+        1273
+      ]
+    }
+  },
+  "reverted_area_scaling_experiment": {
+    "description": "e18c59a multiplied the batch area allowance by the worker budget. On 300f clips (10 GOPs) that was 5-13% faster at T32/T64, but on long 250-frame-GOP clips it was slower. Reported server command: --qp 27 --intra-period 250 --b-frames 2 --refs 3 --threads 64 (720p; refs=3+b=2 is rejected above ~1.1MP by the DPB level limit).",
+    "long_gop_720p_7200f_29gops_T64": {
+      "clip": "7200 frames, 1280x720, QP27, intra-period 250, b-frames 2, refs 3, threads 64",
+      "groups": [
+        8,
+        10,
+        12,
+        16,
+        20,
+        24,
+        29
+      ],
+      "encode_ms": [
+        34080,
+        36254,
+        37120,
+        37137,
+        37055,
+        37336,
+        37194
+      ],
+      "user_s": [
+        471.33,
+        504.64,
+        517.38,
+        522.56,
+        519.31,
+        520.34,
+        526.28
+      ],
+      "peak_rss_mb": [
+        11442,
+        11714,
+        11887,
+        12267,
+        12361,
+        13304,
+        13160
+      ]
     },
-    "mandelbrot_AI": {
-      "before": 20391,
-      "after": 2029
+    "long_P_only_720p_3600f_15gops_T64": {
+      "clip": "3600 frames, 1280x720, QP27, intra-period 250, b-frames 0, refs 3, threads 64",
+      "groups": [
+        8,
+        12,
+        15,
+        16,
+        24,
+        32,
+        64
+      ],
+      "encode_ms": [
+        14289,
+        15028,
+        14373,
+        15800,
+        15832,
+        16778,
+        17520
+      ],
+      "user_s": [
+        196.05,
+        196.13,
+        202.04,
+        210.05,
+        213.32,
+        217.42,
+        216.65
+      ],
+      "peak_rss_mb": [
+        5625,
+        5807,
+        5902,
+        6125,
+        6291,
+        6264,
+        5924
+      ]
+    },
+    "short_300f_10gops_T64": {
+      "note": "On the short clip the scaled schedule (10 groups, one wave) was faster; 8 groups leaves an 8+2 tail wave.",
+      "clip": "300 frames, 1280x720, QP26, intra-period 30, b-frames 2, refs 4, threads 64",
+      "groups": [
+        8,
+        10
+      ],
+      "encode_ms_range": {
+        "8": [
+          1648.8,
+          1631.3
+        ],
+        "10": [
+          1515.1,
+          1499.4
+        ]
+      },
+      "user_s_range": {
+        "8": [
+          19.29,
+          19.21
+        ],
+        "10": [
+          19.21,
+          18.7
+        ]
+      }
+    },
+    "parity_after_revert_7200f_T64": {
+      "note": "Alternating prev/new runs after the revert; output md5 identical.",
+      "prev_encode_ms": [
+        42940.7,
+        39815.0
+      ],
+      "new_encode_ms": [
+        40088.7,
+        41383.8
+      ],
+      "prev_user_s": [
+        532.27,
+        540.14
+      ],
+      "new_user_s": [
+        536.96,
+        542.24
+      ],
+      "prev_rss_mb": [
+        11751,
+        11623
+      ],
+      "new_rss_mb": [
+        11746,
+        11644
+      ]
     }
   }
 }

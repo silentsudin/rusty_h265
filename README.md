@@ -297,10 +297,9 @@ On the encoding side (see [Encoding](#encoding)):
   `encode_all` and `encode_slices` can process independent GOPs concurrently.
   The CLI passes borrowed frame slices to `encode_slices` and defaults
   `--threads` to the machine's available CPUs (up to the 64-worker limit);
-  the library default stays 1 (sequential). Above sixteen workers the batch
-  scheduler keeps more than eight GOPs in flight, and all-intra batches
-  divide the budget across frames instead of multiplying workers per
-  picture, so every core has work on large machines. See the
+  the library default stays 1 (sequential). All-intra batches divide the
+  budget across frames instead of multiplying workers per picture, so every
+  core has work on large machines. See the
   [encoder scheduling notes](crates/rusty_h265/src/encoder/DESIGN.md#threading-modrs).
 - **Rate control:** constant QP, feedback ABR, two-pass ABR and CBR/VBV rate
   control. Rate-control feedback and P-picture references stay in coding order.

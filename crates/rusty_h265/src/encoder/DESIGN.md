@@ -178,9 +178,11 @@ disables B-picture parallelism for determinism.
   active groups and reassigns spare workers to the last batch. The maximum
   group count is eight for P-only batches and half the worker budget for
   B batches, scaled down for coded areas above 720p to limit simultaneous
-  reference pools; above sixteen workers the area allowance grows with the
-  worker budget so many-core machines keep more GOPs in flight. A B-mode
-  GOP already has picture-level parallelism (its
+  reference pools. Do not scale this allowance with the worker budget: on
+  long 250-frame GOP clips, spreading 64 workers over 10-32 groups measured
+  6-13% slower than eight groups, because the machine is already saturated
+  at eight groups and the thinner groups raise total CPU work and memory.
+  A B-mode GOP already has picture-level parallelism (its
   B pictures run together and overlap the next anchor), so two workers per
   GOP balance better than one worker per GOP; two workers or fewer still
   run one GOP at a time. The caller joins groups in input order, with one

@@ -753,16 +753,17 @@ impl Encoder {
         // picture area to eight 720p pictures (at least one GOP always runs).
         let pixels = self.headers.coded_width * self.headers.coded_height;
         let max_groups = if config.chroma_format_idc == 1 && config.bit_depth_luma == 8 && !config.wpp && config.tiles == 1 && self.headers.tile_rows_eff() == 1 {
-            // Bound concurrent picture area to eight 720p pictures at eight
-            // workers; above sixteen workers grow the allowance with the
-            // worker budget so many-core machines keep more GOPs in flight
-            // (and have the memory for their reference pools). Below that
-            // budget, more GOPs in flight with fewer workers each measured
-            // slower, not faster. P batches run one worker per GOP; B batches
-            // use two, since a B GOP already has picture-level parallelism
-            // (its B pictures run together and overlap the next anchor). With
-            // two or fewer workers this still runs one GOP.
-            let area_cap = (8 * 1280 * 720 / pixels).clamp(1, 8) * (budget / 16).max(1);
+            // Bound concurrent picture area to eight 720p pictures. Do not
+            // grow this allowance with the worker budget: at 64 workers on a
+            // long clip, spreading the budget over more (thinner) GOPs
+            // measured 6-13% slower (total CPU work +13%, RSS +17%) because
+            // the machine is already saturated at eight groups; the shorter
+            // 300-frame clips only gained 5-13% when their 10 GOPs fit in one
+            // wave instead of eight plus a tail. P batches use one worker per
+            // GOP; B batches use two, since a B GOP already has picture-level
+            // parallelism (its B pictures run together and overlap the next
+            // anchor); two workers or fewer still run one GOP at a time.
+            let area_cap = (8 * 1280 * 720 / pixels).clamp(1, 8);
             if config.b_frames == 0 {
                 budget.min(area_cap)
             } else {

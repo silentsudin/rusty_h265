@@ -53,19 +53,16 @@ measurement's 2.2% mandelbrot-B deficit at 8T is now a lead at all budgets.
 
 ## Many-core scaling follow-up
 
-On a 32-core/64-thread Linux server the encoder did not use the whole machine.
-Four limits were responsible:
+On a 32-core/64-thread Linux server the encoder did not use the whole machine
+with its default/`auto` invocation:
 
 * The encoder CLI defaulted to **one** worker. `--threads N` was the only way
   to use more, and `--threads auto` capped at 16.
-* The GOP scheduler capped concurrent groups at eight (fewer above 720p), so
-  a large worker budget could only be spent by squeezing more threads into
-  each of eight GOPs — where per-GOP scaling already saturates around 8.
 * All-intra gave every frame worker the full thread count *again* as row
   workers. `--threads 16` ran up to 16x16 threads and `--threads 64` could ask
   for 4096, which is slower than a correct split, not faster.
 
-Changes in `enc_cli.rs` and `mod.rs`:
+Changes kept (`enc_cli.rs`, `mod.rs`, `picture.rs`):
 
 * `--threads` now defaults to `auto`: every available CPU, capped at the
   encoder's 64-worker limit. `--threads 1` still selects the sequential path
@@ -75,27 +72,57 @@ Changes in `enc_cli.rs` and `mod.rs`:
   picture up to the frame count, and a picture gets only the share left over
   when there are fewer frames than workers. A 64-worker run now uses about 64
   threads instead of multiplying.
-* Above 16 workers the batch area allowance grows with the budget (`8 x 720p`
-  groups at 16 workers, double at 32, four times at 64). On the 300-frame
-  clips that lets all ten GOPs run in one wave at 64 workers instead of eight
-  plus a tail. P batches keep one worker per GOP; B batches keep two.
 
-Measured on the 16-core M3 Max (12 performance + 4 efficiency cores), one run
-per cell, `encode_ms`; raw lists in `encoder-scaling.json`:
+### Reverted: growing the GOP allowance above 16 workers
 
-| clip | mode | default (no `--threads`) before → after | T8 before → after | T16 | T32 | T64 |
+The first version of this change also multiplied the batch area allowance by
+the worker budget (`8 x 720p` groups at 16 workers, double at 32, four times
+at 64), so a 64-worker `--intra-period 250 --b-frames 2` run spread over up to
+32 GOPs. On the short 300-frame clip (10 GOPs) that let all ten run in one
+wave and measured 5-13% faster at T32/T64. On long clips it made the
+conversion slower, which is what the server reported. With the reported
+long-GOP command (`--qp 27 --intra-period 250 --b-frames 2 --refs 3 --threads
+64`) on this 16-core host, one run per cell:
+
+| input | groups | encode ms | user s | peak RSS |
+|---|---:|---:|---:|---:|
+| 7200f (29 GOPs) | 8 (fixed cap) | 34,080 | 471 | 11.4 GB |
+| | 10 | 36,254 | 505 | 11.7 GB |
+| | 12 | 37,120 | 517 | 11.9 GB |
+| | 16 | 37,137 | 523 | 12.3 GB |
+| | 20 | 37,055 | 519 | 12.4 GB |
+| | 24 | 37,336 | 520 | 13.3 GB |
+| | 29 (the scaled schedule) | 37,194 | 526 | 13.2 GB |
+
+P-only batches show the same pattern (3600f at T64: 8 groups 14.3 s,
+16 groups 15.8 s, 32 groups 16.8 s, 64 groups 17.5 s). The reason is that a B
+group already runs about `3 x threads` OS threads (two B pictures plus the
+overlapped anchor, each with its row workers), so at 64 workers the machine is
+saturated with either 8 or 29 groups. Extra groups only buy thinner per-GOP
+thread counts (2-3 workers), which raises total CPU work (+13% user) and the
+working set (+17% RSS) and so makes wall time worse. The short-clip gain came
+only from avoiding the 8+2 tail wave.
+
+The area allowance therefore stays the original fixed bound (eight 720p
+pictures, fewer above 720p); scaling it with the budget is a measured loss on
+long clips and has been reverted.
+
+Measured final state on the 16-core M3 Max (12 performance + 4 efficiency
+cores), `encode_ms`, one run per cell; raw lists in `encoder-scaling.json`.
+P/B at explicit thread counts use the pre-existing schedule and are unchanged
+from before at T8-T64 (a few percent of run noise, both directions):
+
+| clip | mode | no flags: before → after | T8 | T16 | T32 | T64 |
 |---|---|---:|---:|---:|---:|---:|
-| mandelbrot | P | 13,067 → 1,394 | 1,958 → 1,998 | 1,361 → 1,382 | 1,346 → 1,209 | 1,397 → 1,240 |
-| mandelbrot | B | 14,145 → 1,478 | 1,618 → 1,662 | 1,435 → 1,489 | 1,516 → 1,442 | 1,543 → 1,445 |
-| testsrc2 | P | 8,791 → 1,118 | 1,497 → 1,482 | 1,133 → 1,104 | 1,092 → 945 | 1,137 → 949 |
-| testsrc2 | B | 10,142 → 1,227 | 1,255 → 1,264 | 1,191 → 1,209 | 1,240 → 1,179 | 1,273 → 1,200 |
+| mandelbrot | P | 13,067 → 1,394 | 1,958 | 1,361 | 1,346 | 1,397 |
+| mandelbrot | B | 14,145 → 1,478 | 1,618 | 1,435 | 1,516 | 1,543 |
+| testsrc2 | P | 8,791 → 1,118 | 1,497 | 1,133 | 1,092 | 1,137 |
+| testsrc2 | B | 10,142 → 1,227 | 1,255 | 1,191 | 1,240 | 1,273 |
 
 The default column is the largest change: on a 64-thread server that is 64
-workers out of the box instead of one (or 16 with `auto`). At explicit thread
-counts ≤16 the P/B numbers are unchanged (a few percent of run noise, both
-directions); T32 and T64 improve because ten GOPs now fit in one wave. Both
-short clips were also measured at 1/2/4/8 threads before and after: outputs
-stayed byte-identical.
+workers out of the box instead of one (or 16 with `auto`). Both short clips
+were also measured at 1/2/4/8 threads before and after: outputs stayed
+byte-identical.
 
 All-intra behaves differently because its old numbers came from the
 oversubscription: `--threads 8` actually ran about 13 threads on this 16-core
@@ -163,6 +190,11 @@ The timing work leaves encoder decisions intact. Closing that compression gap wo
   match the patched encoder's sequential output; the Rust decoder reported
   zero errors on the new default-thread Mandelbrot B stream and its YUV
   matched FFmpeg's decode.
+* After reverting the budget-scaled GOP allowance, the reported long-GOP
+  command (`7200f`, 720p, `--qp 27 --intra-period 250 --b-frames 2 --refs 3
+  --threads 64`) matched the previous binary within noise again (alternating
+  runs: 41.4 vs 40.1 s medians, user CPU 536 vs 540 s, peak RSS 11.7 GB), with
+  bit-identical output.
 
 ## Reproduce
 
