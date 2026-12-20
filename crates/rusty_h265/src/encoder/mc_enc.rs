@@ -258,7 +258,6 @@ fn predict_block_scratch_into(
     cb: &mut Vec<(usize, usize, usize, Vec<u16>)>,
     cr: &mut Vec<(usize, usize, usize, Vec<u16>)>,
 ) {
-    luma.clear();
     luma.resize(n * n, 0);
     predict_component(rp, 0, x, y, n, n, motion, weights, 0, 0, bit_depth_luma, force_weighted, scratch, luma);
 
@@ -281,14 +280,12 @@ fn predict_block_scratch_into(
             cbe.0 = xb;
             cbe.1 = yc;
             cbe.2 = nc;
-            cbe.3.clear();
             cbe.3.resize(nc * nc, 0);
             predict_component(rp, 1, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut cbe.3);
             let cre = &mut cr[sub];
             cre.0 = xb;
             cre.1 = yc;
             cre.2 = nc;
-            cre.3.clear();
             cre.3.resize(nc * nc, 0);
             predict_component(rp, 2, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut cre.3);
         }

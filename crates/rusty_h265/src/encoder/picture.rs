@@ -1933,9 +1933,7 @@ impl Pic<'_> {
                 pred_sse += (d * d) as u64;
             }
         }
-        out.luma_levels.clear();
         out.luma_levels.resize(n * n, 0);
-        out.luma_recon.clear();
         out.luma_recon.resize(n * n, 0);
         let luma_sse = Self::quant_recon(
             residual,
@@ -1989,9 +1987,7 @@ impl Pic<'_> {
                     blk.x = bx;
                     blk.y = by;
                     blk.n = bn;
-                    blk.levels.clear();
                     blk.levels.resize(area, 0);
-                    blk.recon.clear();
                     blk.recon.resize(area, 0);
                     let bsse = Self::quant_recon(
                         &residual_buf[..area],
