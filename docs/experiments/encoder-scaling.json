@@ -248,5 +248,42 @@
         11644
       ]
     }
+  },
+  "sao_merge_sequential": {
+    "note": "select_sao merge post-pass (raster chain, each CTB needs left/up neighbour's final params) ran in a row-pipelined worker set with one mpsc handoff per CTB. Profiled on 3600f 720p B with the reported long-GOP flags at --threads 64: the merge was latency-bound waiting on channel handoffs under 24 concurrent select_sao calls (8 GOPs x 3 pictures). It is now run in the calling thread (the former non-parallel fallback); output bytes unchanged (md5 a50110af5f3f5f5c575d0d9aa998995b both).",
+    "host_load_note": "Wall-clock A/B on this contended 16-core host (load average 17-89 from other tenants) is inside noise; user CPU is unchanged because the merge was waiting, not burning CPU.",
+    "3600f_T64": {
+      "select_sao_wall_sum_ms_before": 110988.62,
+      "select_sao_wall_sum_ms_after": 41717.22,
+      "sao_phase2_wall_sum_ms_before": 85296.13,
+      "sao_phase2_wall_sum_ms_after": 13800,
+      "sao_phase1_wall_sum_ms_before": 25521.58,
+      "sao_phase1_wall_sum_ms_after": 27936.79,
+      "merge_per_picture_ms_before": 23.7,
+      "merge_per_picture_ms_after": 11.6,
+      "threads_spawned_for_merge_per_picture_before": 5,
+      "threads_spawned_for_merge_per_picture_after": 0
+    },
+    "paired_wall_clock_1800s_3600f_7200f_T64": {
+      "note": "one run per cell; host load drifting; medians not meaningful at this noise level",
+      "3600f_head_ms": [
+        17988.4,
+        20223.0,
+        21050.7
+      ],
+      "3600f_fix_ms": [
+        18825.5,
+        20588.2,
+        20575.9
+      ],
+      "7200f_head_ms": [
+        34824.3,
+        42226.4
+      ],
+      "7200f_fix_ms": [
+        38997.6,
+        40956.3
+      ]
+    }
   }
 }

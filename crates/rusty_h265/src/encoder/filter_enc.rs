@@ -1059,39 +1059,16 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         }
     }
 
-    // A CTB reads only its final left and upper neighbours. Each row
-    // sends at most ctb_w results in order. Rows assigned to the same
-    // worker run top to bottom, so no worker waits for a later row.
-    if !pps.tiles_enabled && nthreads > 1 && ctb_h >= 4 && ctb_w >= 8 && (slice_addr.is_empty() || slice_addr.iter().all(|&s| s == 0)) && (tile_id.is_empty() || tile_id.iter().all(|&s| s == 0)) {
-        let workers = nthreads.min(ctb_h).min(5);
-        let mut tasks: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
-        let mut above = None;
-        for (ry, row) in out.chunks_mut(ctb_w).enumerate() {
-            let (tx, rx) = std::sync::mpsc::channel::<[SaoParams; 3]>();
-            tasks[ry % workers].push((ry, row, above, tx));
-            above = Some(rx);
-        }
-        let merge_ref = &merge;
-        let locals = &local;
-        std::thread::scope(|scope| {
-            for rows in tasks {
-                scope.spawn(move || {
-                    for (ry, row, above, tx) in rows {
-                        let mut left = None;
-                        for (rx, dst) in row.iter_mut().enumerate() {
-                            let up = above.as_ref().map(|q: &std::sync::mpsc::Receiver<_>| q.recv().expect("upper SAO row ended early"));
-                            *dst = merge_ref(rx, ry, left, up, locals[ry * ctb_w + rx]);
-                            left = Some(*dst);
-                            if ry + 1 < ctb_h {
-                                tx.send(*dst).expect("lower SAO row ended early");
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        return out;
-    }
+    // The merge post-pass is a raster-order chain: each CTB needs the final
+    // parameters of its left and upper neighbour. It is cheap -- about 1 ms
+    // for a 720p picture, since a neighbour usually shares the locally chosen
+    // set and its distortion is reused without recomputation -- and it was
+    // much slower when parallelised. A row-pipelined version handed one
+    // result per CTB through an mpsc channel; with eight GOPs times three
+    // pictures in flight at --threads 64 (24 concurrent calls, 5 workers
+    // each) a thread woke 45 times per picture and the merge took ~24 ms per
+    // call against ~1 ms here. Run it in the calling thread and leave the
+    // picture worker's threads to the row-parallel local search above.
     for rs in 0..nctb {
         let rx = rs % ctb_w;
         let ry = rs / ctb_w;

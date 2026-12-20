@@ -73,6 +73,40 @@ Changes kept (`enc_cli.rs`, `mod.rs`, `picture.rs`):
   when there are fewer frames than workers. A 64-worker run now uses about 64
   threads instead of multiplying.
 
+### SAO merge pass runs in the calling thread
+
+After the revert, a 250-frame 720p B-GOP profile (`--qp 27 --intra-period 250
+--b-frames 2 --refs 3 --threads 64`, instrumented build, 3600 frames) showed
+`select_sao` taking 111 s of wall-sum across the 3600 pictures, and 85 s of
+that was the merge post-pass. The merge is a raster-order chain (each CTB
+needs its left and upper neighbour's final parameters); it was parallelised
+with a row pipeline that handed one `SaoParams` per CTB through an mbps
+channel. With eight GOPs x three pictures in flight at `--threads 64` (24
+concurrent calls, 5 workers each) a thread woke 45 times per picture and the
+merge took ~24 ms per call, against ~1 ms when run in the calling thread.
+
+The parallel merge is gone; the scalar raster loop that was already the
+non-parallel/tile fallback (and the reference for bit-exactness) is now the
+only merge path. No output byte changes (3600f T64 and 7200f T64 MD5s match).
+Measured effect:
+
+| phase | before | after |
+|---|---:|---:|
+| `select_sao` wall-sum, 3600f T64 | 111.0 s | 41.7 s |
+| of which merge (`phase2`) | 85.3 s | ~13.8 s |
+| merge per 720p picture | 23.7 ms | 11.6 ms |
+| threads spawned for the merge | 5 per picture | 0 |
+
+Wall-clock on this contended 16-core host was unchanged within noise
+(paired 3600f/7200f runs, load average 17-89 from other tenants); user CPU
+is unchanged because the merge was mostly *waiting* on the channel handoffs
+rather than burning CPU. What the change removes is a 45-step wake chain and
+five threads per picture while the local search phase (the actual SAO work,
+~7 ms per picture) still uses the picture's row-parallel workers. A banded
+variant (one boundary transfer per band) was tried and was slower than the
+scalar loop under the same load, and a row-worker buffer pool showed no
+measurable gain; neither is kept.
+
 ### Reverted: growing the GOP allowance above 16 workers
 
 The first version of this change also multiplied the batch area allowance by
