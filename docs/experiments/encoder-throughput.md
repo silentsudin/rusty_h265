@@ -51,6 +51,73 @@ in ms: 1T 1424 → 1424 (path unchanged), 2T 625 → 467, 3T 366 → 346,
 1T stayed at 14.2 s. The 4T and 2T fixes are speed only; the earlier
 measurement's 2.2% mandelbrot-B deficit at 8T is now a lead at all budgets.
 
+## Many-core scaling follow-up
+
+On a 32-core/64-thread Linux server the encoder did not use the whole machine.
+Four limits were responsible:
+
+* The encoder CLI defaulted to **one** worker. `--threads N` was the only way
+  to use more, and `--threads auto` capped at 16.
+* The GOP scheduler capped concurrent groups at eight (fewer above 720p), so
+  a large worker budget could only be spent by squeezing more threads into
+  each of eight GOPs — where per-GOP scaling already saturates around 8.
+* All-intra gave every frame worker the full thread count *again* as row
+  workers. `--threads 16` ran up to 16x16 threads and `--threads 64` could ask
+  for 4096, which is slower than a correct split, not faster.
+
+Changes in `enc_cli.rs` and `mod.rs`:
+
+* `--threads` now defaults to `auto`: every available CPU, capped at the
+  encoder's 64-worker limit. `--threads 1` still selects the sequential path
+  and the library default stays 1. The same `auto_threads()` is used for an
+  explicit `--threads auto`.
+* All-intra batches split the worker budget across frames: one worker per
+  picture up to the frame count, and a picture gets only the share left over
+  when there are fewer frames than workers. A 64-worker run now uses about 64
+  threads instead of multiplying.
+* Above 16 workers the batch area allowance grows with the budget (`8 x 720p`
+  groups at 16 workers, double at 32, four times at 64). On the 300-frame
+  clips that lets all ten GOPs run in one wave at 64 workers instead of eight
+  plus a tail. P batches keep one worker per GOP; B batches keep two.
+
+Measured on the 16-core M3 Max (12 performance + 4 efficiency cores), one run
+per cell, `encode_ms`; raw lists in `encoder-scaling.json`:
+
+| clip | mode | default (no `--threads`) before → after | T8 before → after | T16 | T32 | T64 |
+|---|---|---:|---:|---:|---:|---:|
+| mandelbrot | P | 13,067 → 1,394 | 1,958 → 1,998 | 1,361 → 1,382 | 1,346 → 1,209 | 1,397 → 1,240 |
+| mandelbrot | B | 14,145 → 1,478 | 1,618 → 1,662 | 1,435 → 1,489 | 1,516 → 1,442 | 1,543 → 1,445 |
+| testsrc2 | P | 8,791 → 1,118 | 1,497 → 1,482 | 1,133 → 1,104 | 1,092 → 945 | 1,137 → 949 |
+| testsrc2 | B | 10,142 → 1,227 | 1,255 → 1,264 | 1,191 → 1,209 | 1,240 → 1,179 | 1,273 → 1,200 |
+
+The default column is the largest change: on a 64-thread server that is 64
+workers out of the box instead of one (or 16 with `auto`). At explicit thread
+counts ≤16 the P/B numbers are unchanged (a few percent of run noise, both
+directions); T32 and T64 improve because ten GOPs now fit in one wave. Both
+short clips were also measured at 1/2/4/8 threads before and after: outputs
+stayed byte-identical.
+
+All-intra behaves differently because its old numbers came from the
+oversubscription: `--threads 8` actually ran about 13 threads on this 16-core
+host. With the budget split, small thread counts are slower than that old
+behaviour, while T16 is unchanged and T32/T64 improve (mandelbrot 300f,
+`encode_ms`): 2T 6,269 → 10,860; 4T 2,445 → 5,613; 8T 2,018 → 3,008;
+16T 2,072 → 2,011; 32T 2,193 → 1,988; 64T 2,513 → 1,987. The default
+all-intra (no flags) goes from 20.4 s at one thread to 2.03 s at auto/16.
+The bound is what makes the 64-worker case safe on a 64-thread server.
+
+Re-running the format checks after the all-intra split exposed a pre-existing
+4:4:4 bug. The WPP row assembler copied chroma rows at `w >> 1` (half width)
+while row extraction used the format's shift (`w >> sx`; full width in 4:4:4).
+Threaded 4:4:4 output therefore differed from sequential and was worse: on the
+256x160 12-frame check clip, all-intra 4:4:4 at 4T was 42.43 dB vs 45.18 dB
+sequential, and P/B inter 4:4:4 at 4T was 42.48 dB vs 46.06 dB at 1T. The
+assembler now uses `w >> sx`; 4:4:4 threaded output is byte-identical to
+sequential at 1/4/8 threads and matches the 1T quality. The format-check
+script compares threaded 4:4:4 against the patched encoder's own sequential
+output (the old threaded base is the buggy reference); the other five formats
+still match the original binary byte for byte (50 comparisons).
+
 ## Compression
 
 Byte identity with the original Rust encoder preserves its compression exactly. At the QP26 operating point the Rust files differed from interpolated x265 sizes as follows.
@@ -87,6 +154,15 @@ The timing work leaves encoder decisions intact. Closing that compression gap wo
   binary byte for byte; the Rust decoder reported zero errors on the new
   300-frame Mandelbrot B stream and its YUV matched FFmpeg's decode; all 60
   extra format/configuration comparisons passed.
+* Re-verified after the many-core scaling follow-up and the 4:4:4 WPP
+  assembler fix: formatting, release Clippy with warnings denied and the 209
+  release tests passed; the four QP26 8T baseline MD5s and the 1/2/4/8-thread
+  P/B sweeps were unchanged; the four 300-frame outputs stayed byte-identical
+  to the original; all-intra `yuv444p` at 1/4/8 threads is now byte-identical
+  too; the 50 comparison formats match the base binary and the 10 4:4:4 cases
+  match the patched encoder's sequential output; the Rust decoder reported
+  zero errors on the new default-thread Mandelbrot B stream and its YUV
+  matched FFmpeg's decode.
 
 ## Reproduce
 

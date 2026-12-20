@@ -676,7 +676,13 @@ impl Encoder {
         let threads = self.config.threads.max(1) as usize;
         if threads > 1 && frames.len() > 1 && self.config.bitrate_kbps == 0 {
             let workers = threads.min(frames.len());
-            let h = &self.headers;
+            // The worker count already divides the budget across pictures.
+            // Handing every worker the full thread count as well would
+            // multiply into frame-workers x row-workers threads; give the
+            // pictures only the share left over when there are fewer frames
+            // than workers.
+            let per_picture = (threads / workers).max(1) as u32;
+            let base = &self.headers;
             let chunk = frames.len().div_ceil(workers);
             let results: Vec<Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
                 // Collect every handle before joining any: the spawn iterator
@@ -687,11 +693,12 @@ impl Encoder {
                     .chunks(chunk)
                     .map(|part| {
                         scope.spawn(move || -> Result<Vec<Vec<u8>>> {
+                            let h = EncoderHeaders { threads: per_picture, ..base.clone() };
                             let mut nals = Vec::with_capacity(part.len());
                             for yuv in part {
-                                let src = build_planes(h, yuv)?;
-                                let mut recon = alloc_recon(h);
-                                nals.push(picture::encode_idr_picture(h, &src, &mut recon)?);
+                                let src = build_planes(&h, yuv)?;
+                                let mut recon = alloc_recon(&h);
+                                nals.push(picture::encode_idr_picture(&h, &src, &mut recon)?);
                             }
                             Ok(nals)
                         })
@@ -746,15 +753,19 @@ impl Encoder {
         // picture area to eight 720p pictures (at least one GOP always runs).
         let pixels = self.headers.coded_width * self.headers.coded_height;
         let max_groups = if config.chroma_format_idc == 1 && config.bit_depth_luma == 8 && !config.wpp && config.tiles == 1 && self.headers.tile_rows_eff() == 1 {
-            let area_cap = (8 * 1280 * 720 / pixels).clamp(1, 8);
+            // Bound concurrent picture area to eight 720p pictures at eight
+            // workers; above sixteen workers grow the allowance with the
+            // worker budget so many-core machines keep more GOPs in flight
+            // (and have the memory for their reference pools). Below that
+            // budget, more GOPs in flight with fewer workers each measured
+            // slower, not faster. P batches run one worker per GOP; B batches
+            // use two, since a B GOP already has picture-level parallelism
+            // (its B pictures run together and overlap the next anchor). With
+            // two or fewer workers this still runs one GOP.
+            let area_cap = (8 * 1280 * 720 / pixels).clamp(1, 8) * (budget / 16).max(1);
             if config.b_frames == 0 {
                 budget.min(area_cap)
             } else {
-                // A B-mode GOP already has picture-level parallelism: its B
-                // pictures can run together and overlap the next anchor.
-                // Two workers per GOP turn that into a better schedule than
-                // one worker per GOP at every budget; with two or fewer
-                // workers this still runs one GOP at a time.
                 (budget / 2).clamp(1, area_cap)
             }
         } else {

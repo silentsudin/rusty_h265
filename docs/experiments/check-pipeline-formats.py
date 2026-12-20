@@ -2,6 +2,12 @@
 
 Usage: python3 docs/experiments/check-pipeline-formats.py BASE FAST
 Requires ffmpeg. Runs each encoder against the same generated source.
+
+For every format but 4:4:4 the patched encoder must reproduce BASE byte for
+byte. The pre-fix threaded path assembled 4:4:4 chroma at half width, so its
+threaded 4:4:4 output was neither sequential-equivalent nor deterministic;
+for 4:4:4 the threaded output is instead compared with FAST's own
+single-threaded (sequential) output, which is the reference.
 """
 
 import argparse
@@ -31,19 +37,29 @@ def main():
                 fmt, "-f", "rawvideo", raw,
             ], check=True)
             for options in OPTIONS:
-                streams = []
-                for i, binary in enumerate((args.base, args.fast)):
-                    output = Path(scratch) / f"{i}.hevc"
+                def run(binary, threads, name):
+                    output = Path(scratch) / name
                     subprocess.run([
                         binary.resolve(), raw, output, "--width", "256",
                         "--height", "160", "--input-format", fmt, "--refs", "4",
-                        "--intra-period", "6", "--threads", "4", *options.split(),
+                        "--intra-period", "6", "--threads", str(threads),
+                        *options.split(),
                     ], check=True, stdout=subprocess.DEVNULL)
-                    streams.append(output.read_bytes())
+                    data = output.read_bytes()
                     output.unlink()
-                if not streams[0] or streams[0] != streams[1]:
-                    raise RuntimeError(f"output mismatch for {fmt} {options}")
-            print(f"{fmt} passed {len(OPTIONS)} comparisons")
+                    return data
+
+                threaded = run(args.fast, 4, "fast.hevc")
+                if fmt == "yuv444p":
+                    reference = run(args.fast, 1, "fast-1t.hevc")
+                    if not threaded or threaded != reference:
+                        raise RuntimeError(f"4:4:4 thread mismatch for {options}")
+                else:
+                    reference = run(args.base, 4, "base.hevc")
+                    if not threaded or threaded != reference:
+                        raise RuntimeError(f"output mismatch for {fmt} {options}")
+            kind = "sequential-reference comparisons" if fmt == "yuv444p" else "comparisons"
+            print(f"{fmt} passed {len(OPTIONS)} {kind}")
 
 
 if __name__ == "__main__":

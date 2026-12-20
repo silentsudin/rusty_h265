@@ -14,7 +14,7 @@ fn usage(prog: &str) {
     eprintln!("                            yuv422p10le, yuv422p12le, yuv444p, yuv444p10le, yuv444p12le,");
     eprintln!("                            gray, gray10le, gray12le");
     eprintln!("  --bit-depth B             must match the input format's bit depth (8/10/12)");
-    eprintln!("  --threads N|auto          encoder worker count (tiles, all-intra frames and B pictures; output deterministic)");
+    eprintln!("  --threads N|auto          encoder worker count (default auto: available CPUs up to 64; output deterministic)");
     eprintln!("  --intra-period N          IDR interval in frames (default 1 = all-intra; >1 enables P/B inter)");
     eprintln!("  --b-frames N              B pictures between anchors (requires --intra-period >= N+2)");
     eprintln!("  --bitrate K               target bitrate in kbit/s (ABR feedback; default 0 = constant QP)");
@@ -29,6 +29,12 @@ fn usage(prog: &str) {
     eprintln!("  --two-pass                two-pass rate-control analysis (requires --bitrate)");
     eprintln!("  --cbr                     CBR/VBV rate control (requires --bitrate)");
     eprintln!("  --help                    this text");
+}
+
+/// Default worker count: every available CPU, capped at the encoder's
+/// supported maximum (64). Output is bit-identical for every thread count.
+fn auto_threads() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(64) as u32)
 }
 
 fn parse_usize(flag: &str, v: Option<&String>) -> usize {
@@ -81,7 +87,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut intra_period: u32 = 1;
     let mut b_frames: u32 = 0;
     let mut bitrate_kbps: u32 = 0;
-    let mut threads: u32 = 1;
+    let mut threads: u32 = auto_threads();
     let mut refs: u32 = 1;
     let mut weighted_pred = false;
     let mut temporal_mvp = true;
@@ -155,7 +161,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
             "--threads" | "-t" => {
                 let v = take_value(&mut i, inline).unwrap_or_default();
                 if v == "auto" {
-                    threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(16) as u32;
+                    threads = auto_threads();
                 } else {
                     match v.parse::<u32>() {
                         Ok(n) => threads = n.max(1),

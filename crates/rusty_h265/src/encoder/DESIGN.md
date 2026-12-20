@@ -143,7 +143,8 @@ row can send completed CTB parameters down to the next row.
 CABAC replay emits the chosen SAO syntax and cached leaf decisions. The
 encoder keeps the first deblocked reconstruction and applies SAO once for
 the reference picture. The 4:4:4 path retains the original final deblock and
-SAO from replay because parallel row reassembly assumes half-width chroma.
+SAO from replay. Parallel row reassembly rebuilds chroma at the format's
+width (full width in 4:4:4), so threaded 4:4:4 matches the sequential path.
 B pictures in the current GOP plan never become references, so after syntax
 selection their final filtered pixels can be discarded. The reconstruction
 test entry point still produces the complete filtered picture for comparison
@@ -164,6 +165,9 @@ disables B-picture parallelism for determinism.
 
 ### Threading (`mod.rs`)
 
+- The encoder CLI defaults `--threads` to the machine's available CPUs
+  (capped at the encoder's 64-worker limit); the library default stays 1
+  (sequential), and `--threads N` / `threads` sets the worker budget.
 - `encode_all` and `encode_slices` borrow the input for constant-QP inter
   batches. `encode_slices` accepts slices of a single planar buffer, which
   the CLI uses to avoid cloning the raw input. Streaming keeps its GOP
@@ -174,11 +178,18 @@ disables B-picture parallelism for determinism.
   active groups and reassigns spare workers to the last batch. The maximum
   group count is eight for P-only batches and half the worker budget for
   B batches, scaled down for coded areas above 720p to limit simultaneous
-  reference pools. A B-mode GOP already has picture-level parallelism (its
+  reference pools; above sixteen workers the area allowance grows with the
+  worker budget so many-core machines keep more GOPs in flight. A B-mode
+  GOP already has picture-level parallelism (its
   B pictures run together and overlap the next anchor), so two workers per
   GOP balance better than one worker per GOP; two workers or fewer still
   run one GOP at a time. The caller joins groups in input order, with one
   parameter-set prefix for the entire stream.
+- All-intra batches split the worker budget across frames: one worker per
+  picture up to the frame count, and a picture gets only the share left
+  over when there are fewer frames than workers. Frame workers do not
+  inherit the full thread count again, so the budget does not multiply
+  into frames x rows threads.
 - Within a GOP, B pictures can run alongside each other and the next
   anchor when their references are ready; that overlap also applies to a
   two-worker group, where the calling worker encodes the next anchor while

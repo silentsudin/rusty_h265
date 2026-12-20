@@ -3519,8 +3519,8 @@ pub(super) fn encode_tracked_inner(
             4
         };
         let chosen = super::filter_enc::select_sao(src, &deblocked, &sps, &pps, enc_lambda(h.qp), &tile_id, &slice_addr, edge_aux, h.threads as usize);
-        // The WPP row assembler currently assumes half-width chroma.
-        // In 4:4:4 the replay reconstruction remains authoritative.
+        // 4:4:4 keeps the replay reconstruction as the reference and runs the
+        // final filter pass on it; its WPP chroma rows are full width.
         if keep_reference && h.chroma_format_idc != 3 {
             // Apply SAO once to the first-pass reference. CABAC replay
             // needs its own unfiltered picture, even on the synchronous path.
@@ -4322,14 +4322,15 @@ fn encode_wpp_parallel(
         row_cabac[row] = Some(r.cabac);
         let y0 = row * CTU_SIZE;
         let y1 = (y0 + CTU_SIZE).min(hgt);
-        let (_, sy) = chroma_shift(h.chroma_format_idc);
+        let (sx, sy) = chroma_shift(h.chroma_format_idc);
         for y in y0..y1 {
             let dst = y * wrecon[0].stride;
             let src = (y - y0) * w;
             wrecon[0].data[dst..dst + w].copy_from_slice(&r.recon_y[src..src + w]);
         }
         if h.chroma_format_idc != 0 {
-            let cw = w >> 1;
+            // Rows carry `w >> sx` chroma samples (4:4:4 is full width).
+            let cw = w >> sx;
             let cy0 = y0 >> sy;
             let cy1 = y1 >> sy;
             for y in cy0..cy1 {

@@ -1,0 +1,139 @@
+{
+  "time_unit": "ms",
+  "note": "encode_ms from the encoder's own report, single run per cell; host noise is a few percent. Host: Apple M3 Max, 16 threads (12 performance + 4 efficiency cores), 128 GB. 'before' is commit 05492b5; 'after' adds the many-core scaling changes (CLI default auto, unlimited auto up to 64, budget-split all-intra, area allowance scaled above 16 workers).",
+  "thread_scaling": {
+    "mandelbrot_P": {
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1958,
+        1361,
+        1346,
+        1397
+      ],
+      "after": [
+        1998,
+        1382,
+        1209,
+        1240
+      ]
+    },
+    "mandelbrot_B": {
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1618,
+        1435,
+        1516,
+        1543
+      ],
+      "after": [
+        1662,
+        1489,
+        1442,
+        1445
+      ]
+    },
+    "testsrc2_P": {
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1497,
+        1133,
+        1092,
+        1137
+      ],
+      "after": [
+        1482,
+        1104,
+        945,
+        949
+      ]
+    },
+    "testsrc2_B": {
+      "threads": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "before": [
+        1255,
+        1191,
+        1240,
+        1273
+      ],
+      "after": [
+        1264,
+        1209,
+        1179,
+        1200
+      ]
+    }
+  },
+  "all_intra_mandelbrot": {
+    "note": "Before, all-intra gave every frame worker the full thread count again for its row workers, so the old T8 actually ran about 13 threads on this 16-core host and T64 could ask for thousands. After, the worker budget is split across frames. T1 is the same sequential path in both.",
+    "threads": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "before": [
+      20391,
+      6269,
+      2445,
+      2018,
+      2072,
+      2193,
+      2513
+    ],
+    "after": [
+      20017,
+      10860,
+      5613,
+      3008,
+      2011,
+      1988,
+      1987
+    ]
+  },
+  "default_no_threads_flag": {
+    "note": "Before the CLI defaulted to 1 worker; after it defaults to available_parallelism().min(64) = 16 on this host. 300-frame clips, QP26, tiles=1, refs=4; for P/B, intra-period 30 and b-frames 0/2.",
+    "mandelbrot_P": {
+      "before": 13067,
+      "after": 1394
+    },
+    "mandelbrot_B": {
+      "before": 14145,
+      "after": 1478
+    },
+    "testsrc2_P": {
+      "before": 8791,
+      "after": 1118
+    },
+    "testsrc2_B": {
+      "before": 10142,
+      "after": 1227
+    },
+    "mandelbrot_AI": {
+      "before": 20391,
+      "after": 2029
+    }
+  }
+}
