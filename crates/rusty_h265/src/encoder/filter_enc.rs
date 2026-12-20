@@ -255,23 +255,45 @@ fn best_band(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize, y1: usiz
         // per-sample statistics pass.
         let mut sum32 = [0i32; 32];
         let mut sumsq32 = [0i32; 32];
+        // Four independent accumulator banks break the loop-carried store
+        // dependency on the variable band index.
+        let mut count4 = [[0u32; 32]; 4];
+        let mut sum4 = [[0i32; 32]; 4];
+        let mut sumsq4 = [[0i32; 32]; 4];
         let n = x1 - x0;
+        macro_rules! accum {
+            ($bank:expr, $i:expr, $rrowd:expr, $srowd:expr) => {{
+                let r = i32::from($rrowd[$i]);
+                let s = i32::from($srowd[$i]);
+                let b = (r >> shift) as usize;
+                let d = s - r;
+                count4[$bank][b] += 1;
+                sum4[$bank][b] += d;
+                sumsq4[$bank][b] += d * d;
+            }};
+        }
         for y in y0..y1 {
             let srow = y * src.stride + x0;
             let rrow = y * rec.stride + x0;
             let srowd = &src.data[srow..srow + n];
             let rrowd = &rec.data[rrow..rrow + n];
-            for i in 0..n {
-                let r = i32::from(rrowd[i]);
-                let s = i32::from(srowd[i]);
-                let b = (r >> shift) as usize;
-                let d = s - r;
-                count[b] += 1;
-                sum32[b] += d;
-                sumsq32[b] += d * d;
+            let mut i = 0usize;
+            while i + 4 <= n {
+                accum!(0, i, rrowd, srowd);
+                accum!(1, i + 1, rrowd, srowd);
+                accum!(2, i + 2, rrowd, srowd);
+                accum!(3, i + 3, rrowd, srowd);
+                i += 4;
+            }
+            while i < n {
+                accum!(0, i, rrowd, srowd);
+                i += 1;
             }
         }
         for b in 0..32 {
+            count[b] = count4[0][b] + count4[1][b] + count4[2][b] + count4[3][b];
+            sum32[b] = sum4[0][b] + sum4[1][b] + sum4[2][b] + sum4[3][b];
+            sumsq32[b] = sumsq4[0][b] + sumsq4[1][b] + sumsq4[2][b] + sumsq4[3][b];
             sum[b] = i64::from(sum32[b]);
             sumsq[b] = i64::from(sumsq32[b]);
         }
@@ -440,12 +462,11 @@ fn best_edge_candidate(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usize
     let mut sumsq = [[0i64; 4]; 4];
     let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
     if interior && bit_depth <= 8 {
+        let stats = accel::sao_stats::edge_stats_8bit4(&src.data, src.stride, &rec.data, rec.stride, rec.width, rec.height, x0, y0, x1, y1, &dirs[..aux_n]);
         for a in 0..aux_n {
-            let (da, db) = dirs[a];
-            let stats = accel::sao_stats::edge_stats_8bit(&src.data, src.stride, &rec.data, rec.stride, rec.width, rec.height, x0, y0, x1, y1, da, db);
-            counts[a] = stats.count;
-            sums[a] = stats.sum;
-            sumsq[a] = stats.sumsq;
+            counts[a] = stats[a].count;
+            sums[a] = stats[a].sum;
+            sumsq[a] = stats[a].sumsq;
         }
     } else if interior {
         let offsets: [(isize, isize); 4] = std::array::from_fn(|a| {
@@ -639,24 +660,49 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
             if params.type_idx == 1 {
                 let shift = u32::from(bit_depth - 5);
                 let n = x1 - x0;
-                for y in y0..y1 {
-                    let srow = y * sstride + x0;
-                    let rrow = y * rstride + x0;
-                    let srowd = &src.data[srow..srow + n];
-                    let rrowd = &rec.data[rrow..rrow + n];
-                    for i in 0..n {
-                        let r = i32::from(rrowd[i]);
-                        let b = (r >> shift) as usize;
+                if bit_depth <= 8 {
+                    let mut lut = [0i32; 256];
+                    for (r, f) in lut.iter_mut().enumerate() {
+                        let b = (r as u32 >> shift) as usize;
                         let k = (b + 32 - (params.aux as usize & 31)) & 31;
-                        let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
-                        let d = i32::from(srowd[i]) - f;
-                        sse += (d * d) as $acc;
+                        *f = if k < 4 { (r as i32 + i32::from(params.offset[k])).clamp(0, max) } else { r as i32 };
+                    }
+                    for y in y0..y1 {
+                        let srow = y * sstride + x0;
+                        let rrow = y * rstride + x0;
+                        let srowd = &src.data[srow..srow + n];
+                        let rrowd = &rec.data[rrow..rrow + n];
+                        for i in 0..n {
+                            let f = lut[rrowd[i] as usize];
+                            let d = i32::from(srowd[i]) - f;
+                            sse += (d * d) as $acc;
+                        }
+                    }
+                } else {
+                    for y in y0..y1 {
+                        let srow = y * sstride + x0;
+                        let rrow = y * rstride + x0;
+                        let srowd = &src.data[srow..srow + n];
+                        let rrowd = &rec.data[rrow..rrow + n];
+                        for i in 0..n {
+                            let r = i32::from(rrowd[i]);
+                            let b = (r >> shift) as usize;
+                            let k = (b + 32 - (params.aux as usize & 31)) & 31;
+                            let f = if k < 4 { (r + i32::from(params.offset[k])).clamp(0, max) } else { r };
+                            let d = i32::from(srowd[i]) - f;
+                            sse += (d * d) as $acc;
+                        }
                     }
                 }
             } else {
                 let (da, db) = edge_dirs(params.aux);
                 let (pw, ph) = (rec.width, rec.height);
                 let interior = ctx.tile_ids.is_none() && x0 > 0 && y0 > 0 && x1 < pw && y1 < ph;
+                let mut edge_off = [0i32; 5];
+                for (e, slot) in edge_off.iter_mut().enumerate() {
+                    let k = EDGE_CATEGORY[e];
+                    *slot = if k != 0 { i32::from(params.offset[k as usize - 1]) } else { 0 };
+                }
                 if interior {
                     let off_a = da.1 as isize * rstride as isize + da.0 as isize;
                     let off_b = db.1 as isize * rstride as isize + db.0 as isize;
@@ -676,8 +722,7 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
                             let a = i32::from(arow[i]);
                             let b = i32::from(brow[i]);
                             let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
-                            let k = EDGE_CATEGORY[e as usize];
-                            let vf = if k != 0 { (v + i32::from(params.offset[k as usize - 1])).clamp(0, max) } else { v };
+                            let vf = (v + edge_off[e as usize]).clamp(0, max);
                             let d = s - vf;
                             sse += (d * d) as $acc;
                         }
@@ -696,9 +741,9 @@ fn component_params_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, x1: usiz
                                     let a = i32::from(rec.data[ay * rstride + ax]);
                                     let b = i32::from(rec.data[by * rstride + bx]);
                                     let e = 2 + (v > a) as i32 - (v < a) as i32 + (v > b) as i32 - (v < b) as i32;
-                                    let k = EDGE_CATEGORY[e as usize];
-                                    if k != 0 {
-                                        vf = (v + i32::from(params.offset[k as usize - 1])).clamp(0, max);
+                                    let off = edge_off[e as usize];
+                                    if off != 0 {
+                                        vf = (v + off).clamp(0, max);
                                     }
                                 }
                             }

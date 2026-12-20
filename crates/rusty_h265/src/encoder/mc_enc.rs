@@ -130,6 +130,45 @@ pub(crate) fn predict_block(
     predict_block_impl(l0, l1, motion, weights, x, y, n, chroma_format_idc, bit_depth_luma, bit_depth_chroma, false)
 }
 
+/// Motion-compensated prediction into caller-owned buffers. The vectors are
+/// reused across RD trials; only their contents are overwritten.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_block_into_parts(
+    l0: &[&[Plane; 3]],
+    l1: &[&[Plane; 3]],
+    motion: McMotion,
+    weights: Option<&McWeights<'_>>,
+    x: usize,
+    y: usize,
+    n: usize,
+    chroma_format_idc: u8,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
+    luma: &mut Vec<u16>,
+    cb: &mut Vec<(usize, usize, usize, Vec<u16>)>,
+    cr: &mut Vec<(usize, usize, usize, Vec<u16>)>,
+) {
+    debug_assert!(chroma_format_idc <= 3, "unsupported chroma_format_idc {chroma_format_idc}");
+    let rp = [
+        if motion.flags & 1 != 0 {
+            let idx = motion.ref_idx[0] as usize;
+            Some(*l0.get(idx).unwrap_or_else(|| panic!("L0 ref_idx {idx} out of range for list of length {}", l0.len())))
+        } else {
+            None
+        },
+        if motion.flags & 2 != 0 {
+            let idx = motion.ref_idx[1] as usize;
+            Some(*l1.get(idx).unwrap_or_else(|| panic!("L1 ref_idx {idx} out of range for list of length {}", l1.len())))
+        } else {
+            None
+        },
+    ];
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        predict_block_scratch_into(rp, &motion, weights, x, y, n, chroma_format_idc, bit_depth_luma, bit_depth_chroma, false, &mut scratch, luma, cb, cr);
+    });
+}
+
 /// Like [`predict_block`], with `force_weighted` bypassing the neutral-weight
 /// collapse (the decoder's `RH265_NO_NEUTRAL_WP=1` route). Kept private so
 /// tests can exercise the weighted write with neutral entries.
@@ -182,11 +221,49 @@ fn predict_block_scratch(
     force_weighted: bool,
     scratch: &mut McScratch,
 ) -> McBlock {
-    let mut luma = vec![0u16; n * n];
-    predict_component(rp, 0, x, y, n, n, motion, weights, 0, 0, bit_depth_luma, force_weighted, scratch, &mut luma);
+    let mut out = McBlock::default();
+    predict_block_scratch_into(
+        rp,
+        motion,
+        weights,
+        x,
+        y,
+        n,
+        chroma_format_idc,
+        bit_depth_luma,
+        bit_depth_chroma,
+        force_weighted,
+        scratch,
+        &mut out.luma,
+        &mut out.cb,
+        &mut out.cr,
+    );
+    out
+}
 
-    let mut cb = Vec::new();
-    let mut cr = Vec::new();
+#[allow(clippy::too_many_arguments)]
+fn predict_block_scratch_into(
+    rp: [Option<&[Plane; 3]>; 2],
+    motion: &McMotion,
+    weights: Option<&McWeights<'_>>,
+    x: usize,
+    y: usize,
+    n: usize,
+    chroma_format_idc: u8,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
+    force_weighted: bool,
+    scratch: &mut McScratch,
+    luma: &mut Vec<u16>,
+    cb: &mut Vec<(usize, usize, usize, Vec<u16>)>,
+    cr: &mut Vec<(usize, usize, usize, Vec<u16>)>,
+) {
+    luma.clear();
+    luma.resize(n * n, 0);
+    predict_component(rp, 0, x, y, n, n, motion, weights, 0, 0, bit_depth_luma, force_weighted, scratch, luma);
+
+    cb.clear();
+    cr.clear();
     if chroma_format_idc != 0 {
         let (sx, sy) = chroma_subsampling(chroma_format_idc);
         let nc = n >> sx;
@@ -198,15 +275,28 @@ fn predict_block_scratch(
         cr.reserve(nblocks);
         for sub in 0..nblocks {
             let yc = yb + sub * nc;
-            let mut cbd = vec![0u16; nc * nc];
-            predict_component(rp, 1, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut cbd);
-            cb.push((xb, yc, nc, cbd));
-            let mut crd = vec![0u16; nc * nc];
-            predict_component(rp, 2, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut crd);
-            cr.push((xb, yc, nc, crd));
+            if cb.len() <= sub {
+                cb.push((xb, yc, nc, Vec::new()));
+            }
+            let cbe = &mut cb[sub];
+            cbe.0 = xb;
+            cbe.1 = yc;
+            cbe.2 = nc;
+            cbe.3.clear();
+            cbe.3.resize(nc * nc, 0);
+            predict_component(rp, 1, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut cbe.3);
+            if cr.len() <= sub {
+                cr.push((xb, yc, nc, Vec::new()));
+            }
+            let cre = &mut cr[sub];
+            cre.0 = xb;
+            cre.1 = yc;
+            cre.2 = nc;
+            cre.3.clear();
+            cre.3.resize(nc * nc, 0);
+            predict_component(rp, 2, xb, yc, nc, nc, motion, weights, sx, sy, bit_depth_chroma, force_weighted, scratch, &mut cre.3);
         }
     }
-    McBlock { luma, cb, cr }
 }
 
 /// One component block of one prediction: the per-component body of

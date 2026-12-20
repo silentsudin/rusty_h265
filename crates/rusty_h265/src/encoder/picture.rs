@@ -212,18 +212,22 @@ fn same_motion(a: &MotionEnc, b: &MotionEnc) -> bool {
 }
 
 /// A chroma prediction block produced by motion compensation.
-struct ChromaPred {
-    x: usize,
-    y: usize,
-    n: usize,
-    data: Vec<u16>,
-}
-
-/// Motion-compensated prediction for all components of a CU.
+/// Motion-compensated prediction for all components of a CU. Chroma tuples
+/// are (x, y, n, samples) in local chroma-plane coordinates.
 struct PredSet {
     luma: Vec<u16>,
-    cb: Vec<ChromaPred>,
-    cr: Vec<ChromaPred>,
+    cb: Vec<(usize, usize, usize, Vec<u16>)>,
+    cr: Vec<(usize, usize, usize, Vec<u16>)>,
+}
+
+impl PredSet {
+    fn empty() -> Self {
+        Self {
+            luma: Vec::new(),
+            cb: Vec::new(),
+            cr: Vec::new(),
+        }
+    }
 }
 
 /// One decoded reference picture: its filtered reconstruction, POC, and the
@@ -302,6 +306,20 @@ struct InterEval {
     luma_recon: Vec<u16>,
     chroma: Vec<Vec<ChromaBlock>>,
     cost: f64,
+}
+
+impl InterEval {
+    fn empty() -> Self {
+        Self {
+            motion: MotionEnc::default(),
+            merge_idx: None,
+            skip: false,
+            luma_levels: Vec::new(),
+            luma_recon: Vec::new(),
+            chroma: Vec::new(),
+            cost: f64::INFINITY,
+        }
+    }
 }
 
 /// Combined bi-predictive merge candidate index tables (same as the
@@ -739,7 +757,6 @@ impl Pic<'_> {
             }
             return (nz_w, nz_h);
         }
-        let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
         let log2n = N.trailing_zeros();
         // `DCT32` row norms over this transform's `n` columns: row 0 is
         // 4096*n, the AC rows are close to 4096*n/2 but not exactly equal
@@ -763,6 +780,7 @@ impl Pic<'_> {
             table
         });
         let norms_u = &norms_all[log2n as usize];
+        let scale = i64::from(LEVEL_SCALE[(q_dequant.rem_euclid(6)) as usize]) << (q_dequant / 6);
         if N == 8 {
             let mut coef = [0i32; 64];
             if accel::fdct::fdct8(res, &mut coef[..]) {
@@ -1393,12 +1411,12 @@ impl Pic<'_> {
 
     /// Motion-compensated prediction of all components of one CU (luma and
     /// the matching chroma blocks), exact with the decoder's kernels.
-    fn motion_predict(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> PredSet {
+    fn motion_predict_into(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, out: &mut PredSet) {
         let weights = self.mc_weights();
-        self.motion_predict_weighted(x, y, n, motion, weights.as_ref())
+        self.motion_predict_weighted_into(x, y, n, motion, weights.as_ref(), out);
     }
 
-    fn motion_predict_weighted(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, weights: Option<&McWeights<'_>>) -> PredSet {
+    fn motion_predict_weighted_into(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, weights: Option<&McWeights<'_>>, out: &mut PredSet) {
         // Reference count is at most four; use stack slices instead of two
         // heap Vecs per prediction trial. The dummy entry is never read when
         // a list is unused.
@@ -1417,21 +1435,44 @@ impl Pic<'_> {
         // Motion compensation samples the full reference picture: a tile's
         // local (x, y) is offset by the tile origin (`gx0`, `gy0`) there.
         let (gx, gy) = (self.gx0 + x, self.gy0 + y);
-        let blk = mc_enc::predict_block(&l0[..n0], &l1[..n1], *motion, weights, gx, gy, n, self.h.chroma_format_idc, self.bd_y, self.bd_c);
+        mc_enc::predict_block_into_parts(
+            &l0[..n0],
+            &l1[..n1],
+            *motion,
+            weights,
+            gx,
+            gy,
+            n,
+            self.h.chroma_format_idc,
+            self.bd_y,
+            self.bd_c,
+            &mut out.luma,
+            &mut out.cb,
+            &mut out.cr,
+        );
         let (sx, sy, _) = self.chroma_geo(n);
         let (ox, oy) = (self.gx0 >> sx, self.gy0 >> sy);
-        let cb = blk.cb.into_iter().map(|(x, y, n, data)| ChromaPred { x: x - ox, y: y - oy, n, data }).collect();
-        let cr = blk.cr.into_iter().map(|(x, y, n, data)| ChromaPred { x: x - ox, y: y - oy, n, data }).collect();
-        PredSet { luma: blk.luma, cb, cr }
+        for b in &mut out.cb {
+            b.0 -= ox;
+            b.1 -= oy;
+        }
+        for b in &mut out.cr {
+            b.0 -= ox;
+            b.1 -= oy;
+        }
     }
 
     fn luma_sad_motion(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> u32 {
+        self.luma_sad_motion_limit(x, y, n, motion, u32::MAX)
+    }
+
+    fn luma_sad_motion_limit(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, limit: u32) -> u32 {
         if self.weights.is_none() {
             if motion.flags == 1 {
-                return self.luma_sad_single_fast(0, motion.ref_idx[0], x, y, n, motion.mv[0]);
+                return self.luma_sad_single_fast_limit(0, motion.ref_idx[0], x, y, n, motion.mv[0], limit);
             }
             if motion.flags == 2 {
-                return self.luma_sad_single_fast(1, motion.ref_idx[1], x, y, n, motion.mv[1]);
+                return self.luma_sad_single_fast_limit(1, motion.ref_idx[1], x, y, n, motion.mv[1], limit);
             }
             if motion.flags == 3 {
                 let r0 = &self.refs_l0[motion.ref_idx[0] as usize].planes;
@@ -1465,6 +1506,10 @@ impl Pic<'_> {
     /// stack footprint near the picture edge. Default (unweighted) streams
     /// take this path for nearly every motion-search trial.
     fn luma_sad_single_fast(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
+        self.luma_sad_single_fast_limit(l, ref_idx, x, y, n, mv, u32::MAX)
+    }
+
+    fn luma_sad_single_fast_limit(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2], limit: u32) -> u32 {
         let rp = if l == 0 {
             &self.refs_l0[ref_idx as usize].planes[0]
         } else {
@@ -1478,13 +1523,13 @@ impl Pic<'_> {
         if fx == 0 && fy == 0 && xi >= 0 && yi >= 0 && xi as usize + n <= rp.width && yi as usize + n <= rp.height {
             let xr = xi as usize;
             let yr = yi as usize;
-            return accel::pixel::sad_u16(&src.data[y * src.stride + x..], src.stride, &rp.data[yr * rp.stride + xr..], rp.stride, n, n);
+            return accel::pixel::sad_u16_limit(&src.data[y * src.stride + x..], src.stride, &rp.data[yr * rp.stride + xr..], rp.stride, n, n, limit);
         }
         match n {
-            4 => self.luma_sad_subpel::<4, 16, 44>(rp, src, x, y, xi, yi, fx, fy),
-            8 => self.luma_sad_subpel::<8, 64, 120>(rp, src, x, y, xi, yi, fx, fy),
-            16 => self.luma_sad_subpel::<16, 256, 368>(rp, src, x, y, xi, yi, fx, fy),
-            32 => self.luma_sad_subpel::<32, 1024, 1248>(rp, src, x, y, xi, yi, fx, fy),
+            4 => self.luma_sad_subpel::<4, 16, 44>(rp, src, x, y, xi, yi, fx, fy, limit),
+            8 => self.luma_sad_subpel::<8, 64, 120>(rp, src, x, y, xi, yi, fx, fy, limit),
+            16 => self.luma_sad_subpel::<16, 256, 368>(rp, src, x, y, xi, yi, fx, fy, limit),
+            32 => self.luma_sad_subpel::<32, 1024, 1248>(rp, src, x, y, xi, yi, fx, fy, limit),
             _ => unreachable!("luma block size must be 4, 8, 16 or 32"),
         }
     }
@@ -1493,7 +1538,7 @@ impl Pic<'_> {
     /// exactly to `N` so the common 8x8/16x16 trails do not zero several
     /// kilobytes of unused 32x32 buffers on every motion-search evaluation.
     #[allow(clippy::too_many_arguments)]
-    fn luma_sad_subpel<const N: usize, const NN: usize, const TMP: usize>(&self, rp: &Plane, src: &Plane, x: usize, y: usize, xi: i32, yi: i32, fx: usize, fy: usize) -> u32 {
+    fn luma_sad_subpel<const N: usize, const NN: usize, const TMP: usize>(&self, rp: &Plane, src: &Plane, x: usize, y: usize, xi: i32, yi: i32, fx: usize, fy: usize, limit: u32) -> u32 {
         let mut out = [0u16; NN];
         let mut tmp = [0i16; TMP];
         let mut dst = [0i16; NN];
@@ -1529,13 +1574,13 @@ impl Pic<'_> {
                 accel::mc::Out::Uni { pic: &mut out[..NN], stride: N },
             );
         }
-        accel::pixel::sad_u16(&src.data[y * src.stride + x..], src.stride, &out[..NN], N, N, N)
+        accel::pixel::sad_u16_limit(&src.data[y * src.stride + x..], src.stride, &out[..NN], N, N, N, limit)
     }
 
     /// Integer-pel luma SAD over a regular pixel subsample, used only for the
     /// coarse motion-search stages. The metric scale is consistent within a
     /// stage; the fine stages always use the full-pixel SAD.
-    fn luma_sad_single_coarse(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2], sub: usize) -> u32 {
+    fn luma_sad_single_coarse(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2], sub: usize, limit: u32) -> u32 {
         let rp = if l == 0 {
             &self.refs_l0[ref_idx as usize].planes[0]
         } else {
@@ -1561,6 +1606,9 @@ impl Pic<'_> {
                 sad = sad.wrapping_add(u32::from(srowd[xx].abs_diff(rrowd[xx])));
                 xx += sub;
             }
+            if sad > limit {
+                return sad;
+            }
             yy += sub;
         }
         sad
@@ -1569,8 +1617,12 @@ impl Pic<'_> {
     /// Luma SAD of a single-list motion vector (used by the search; any
     /// quarter-luma-sample vector is evaluated with the decoder's filters).
     fn luma_sad_single(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2]) -> u32 {
+        self.luma_sad_single_limit(l, ref_idx, x, y, n, mv, u32::MAX)
+    }
+
+    fn luma_sad_single_limit(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, mv: [i32; 2], limit: u32) -> u32 {
         if self.weights.is_none() {
-            return self.luma_sad_single_fast(l, ref_idx, x, y, n, mv);
+            return self.luma_sad_single_fast_limit(l, ref_idx, x, y, n, mv, limit);
         }
         let motion = if l == 0 {
             MotionEnc {
@@ -1853,24 +1905,22 @@ impl Pic<'_> {
     /// through merge index `i` (skip is then allowed if the residual is all
     /// zero); `None` means explicit AMVP motion. An all-zero residual for AMVP
     /// is represented as `skip == true, merge_idx == None` (`rqt_root_cbf` = 0).
-    fn eval_inter(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64) -> InterEval {
+    fn eval_inter_into(&self, x: usize, y: usize, n: usize, motion: MotionEnc, merge_idx: Option<usize>, motion_bits: f64, preds: &mut PredSet, out: &mut InterEval) {
         let lambda = self.lambda();
-        let preds = self.motion_predict(x, y, n, &motion);
+        self.motion_predict_into(x, y, n, &motion, preds);
         // Prediction SSE (used when the residual quantises to zero) is
         // accumulated in the residual-extraction loops below: the previous
         // code walked source and prediction a second time just to sum d*d for
         // luma and both chroma components on every RD trial.
         let src0 = &self.src[0];
         let mut pred_sse = 0u64;
-        let (sx, sy, subs) = self.chroma_geo(n);
+        let (sx, sy, _) = self.chroma_geo(n);
         let nc = n >> sx;
         let xb = x >> sx;
         // Luma residual. One stack residual/levels/recon scratch set is reused
         // for luma and every chroma block; only the candidate's final blocks
         // are copied into owned `Vec`s.
         let mut residual_buf = [0i32; 1024];
-        let mut levels_buf = [0i32; 1024];
-        let mut recon_buf = [0u16; 1024];
         let residual = &mut residual_buf[..n * n];
         for yy in 0..n {
             let sr = (y + yy) * src0.stride + x;
@@ -1883,6 +1933,10 @@ impl Pic<'_> {
                 pred_sse += (d * d) as u64;
             }
         }
+        out.luma_levels.clear();
+        out.luma_levels.resize(n * n, 0);
+        out.luma_recon.clear();
+        out.luma_recon.resize(n * n, 0);
         let luma_sse = Self::quant_recon(
             residual,
             &preds.luma,
@@ -1893,95 +1947,108 @@ impl Pic<'_> {
             x,
             y,
             TransformKind::Dct,
-            &mut levels_buf[..n * n],
-            &mut recon_buf[..n * n],
+            &mut out.luma_levels[..n * n],
+            &mut out.luma_recon[..n * n],
         );
-        let luma_levels = levels_buf[..n * n].to_vec();
-        let luma_recon = recon_buf[..n * n].to_vec();
-        let mut total_abs: i64 = luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
+        let mut total_abs: i64 = out.luma_levels.iter().map(|&l| i64::from(l.abs())).sum();
         let mut sse = luma_sse;
-        // Chroma residual, in the same block layout as intra.
-        let mut comps: Vec<Vec<ChromaBlock>> = Vec::with_capacity(2);
+        // Chroma residual, in the same block layout as intra. Reuse the
+        // candidate's outer/inner Vec allocations across RD trials.
         if self.chroma {
+            if out.chroma.len() < 2 {
+                out.chroma.resize_with(2, Vec::new);
+            }
             for (ci, c) in (1..3usize).enumerate() {
                 let plist = if ci == 0 { &preds.cb } else { &preds.cr };
                 let sp = &self.src[c];
-                let mut blocks = Vec::with_capacity(subs);
-                for bp in plist {
-                    let area = bp.n * bp.n;
-                    for yy in 0..bp.n {
-                        let sr = (bp.y + yy) * sp.stride + bp.x;
-                        let srow = &sp.data[sr..sr + bp.n];
-                        let prow = &bp.data[yy * bp.n..(yy + 1) * bp.n];
-                        let rrow = &mut residual_buf[yy * bp.n..(yy + 1) * bp.n];
-                        for xx in 0..bp.n {
+                let blocks = &mut out.chroma[ci];
+                blocks.clear();
+                for (bi, bp) in plist.iter().enumerate() {
+                    let (bx, by, bn, bdata) = (bp.0, bp.1, bp.2, &bp.3);
+                    let area = bn * bn;
+                    for yy in 0..bn {
+                        let sr = (by + yy) * sp.stride + bx;
+                        let srow = &sp.data[sr..sr + bn];
+                        let prow = &bdata[yy * bn..(yy + 1) * bn];
+                        let rrow = &mut residual_buf[yy * bn..(yy + 1) * bn];
+                        for xx in 0..bn {
                             let d = i32::from(srow[xx]) - i32::from(prow[xx]);
                             rrow[xx] = d;
                             pred_sse += (d * d) as u64;
                         }
                     }
+                    if blocks.len() <= bi {
+                        blocks.push(ChromaBlock {
+                            x: bx,
+                            y: by,
+                            n: bn,
+                            levels: Vec::new(),
+                            recon: Vec::new(),
+                        });
+                    }
+                    let blk = &mut blocks[bi];
+                    blk.x = bx;
+                    blk.y = by;
+                    blk.n = bn;
+                    blk.levels.clear();
+                    blk.levels.resize(area, 0);
+                    blk.recon.clear();
+                    blk.recon.resize(area, 0);
                     let bsse = Self::quant_recon(
                         &residual_buf[..area],
-                        &bp.data,
-                        bp.n,
+                        bdata,
+                        bn,
                         self.qp_dequant_c,
                         self.bd_c,
                         c,
-                        bp.x,
-                        bp.y,
+                        bx,
+                        by,
                         TransformKind::Dct,
-                        &mut levels_buf[..area],
-                        &mut recon_buf[..area],
+                        &mut blk.levels[..area],
+                        &mut blk.recon[..area],
                     );
-                    total_abs += levels_buf[..area].iter().map(|&l| i64::from(l.abs())).sum::<i64>();
+                    total_abs += blk.levels.iter().map(|&l| i64::from(l.abs())).sum::<i64>();
                     sse += bsse;
-                    blocks.push(ChromaBlock {
-                        x: bp.x,
-                        y: bp.y,
-                        n: bp.n,
-                        levels: levels_buf[..area].to_vec(),
-                        recon: recon_buf[..area].to_vec(),
-                    });
                 }
-                comps.push(blocks);
             }
+        } else {
+            out.chroma.clear();
         }
-        let luma_zero = luma_levels.iter().all(|&l| l == 0);
-        let chroma_zero = comps.iter().flatten().all(|b| b.levels.iter().all(|&l| l == 0));
+        let luma_zero = out.luma_levels.iter().all(|&l| l == 0);
+        let chroma_zero = out.chroma.iter().flatten().all(|b| b.levels.iter().all(|&l| l == 0));
         if luma_zero && chroma_zero {
             // No residual at all: skip for merge, rqt_root_cbf = 0 for AMVP.
-            let chroma_blocks: Vec<Vec<ChromaBlock>> = if self.chroma {
-                let mut out = Vec::with_capacity(2);
+            out.luma_levels.clear();
+            out.luma_recon.clear();
+            out.luma_recon.extend_from_slice(&preds.luma);
+            if self.chroma {
+                if out.chroma.len() < 2 {
+                    out.chroma.resize_with(2, Vec::new);
+                }
                 for (ci, c) in (1..3usize).enumerate() {
                     let plist = if ci == 0 { &preds.cb } else { &preds.cr };
-                    out.push(
-                        plist
-                            .iter()
-                            .map(|bp| ChromaBlock {
-                                x: bp.x,
-                                y: bp.y,
-                                n: bp.n,
-                                levels: vec![0; bp.n * bp.n],
-                                recon: bp.data.clone(),
-                            })
-                            .collect(),
-                    );
+                    let blocks = &mut out.chroma[ci];
+                    blocks.clear();
+                    for bp in plist {
+                        let area = bp.2 * bp.2;
+                        blocks.push(ChromaBlock {
+                            x: bp.0,
+                            y: bp.1,
+                            n: bp.2,
+                            levels: vec![0; area],
+                            recon: bp.3.clone(),
+                        });
+                    }
                     let _ = c;
                 }
-                out
             } else {
-                vec![Vec::new(), Vec::new()]
-            };
-            let cost = lambda.mul_add(2.0 + motion_bits, pred_sse as f64);
-            return InterEval {
-                motion,
-                merge_idx,
-                skip: true,
-                luma_levels: Vec::new(),
-                luma_recon: preds.luma,
-                chroma: chroma_blocks,
-                cost,
-            };
+                out.chroma.clear();
+            }
+            out.motion = motion;
+            out.merge_idx = merge_idx;
+            out.skip = true;
+            out.cost = lambda.mul_add(2.0 + motion_bits, pred_sse as f64);
+            return;
         }
         // A chroma-only residual (`luma_zero && !chroma_zero`) is coded with
         // cbf_luma = 0 and no luma residual; the transform-tree writer below
@@ -1990,15 +2057,10 @@ impl Pic<'_> {
         // inferred-cbf_luma = 1 case with an all-zero luma block.)
         let cost = lambda.mul_add(4.0 + total_abs as f64 + motion_bits, sse as f64);
         let _ = (xb, nc, sy);
-        InterEval {
-            motion,
-            merge_idx,
-            skip: false,
-            luma_levels,
-            luma_recon,
-            chroma: comps,
-            cost,
-        }
+        out.motion = motion;
+        out.merge_idx = merge_idx;
+        out.skip = false;
+        out.cost = cost;
     }
 
     /// Multi-scale coordinate-descent integer motion search on luma SAD for
@@ -2011,7 +2073,7 @@ impl Pic<'_> {
     fn search_mv_steps(&self, l: usize, ref_idx: u8, x: usize, y: usize, n: usize, starts: &[[i32; 2]], steps: &[i32]) -> [i32; 2] {
         let mut best = (self.luma_sad_single(l, ref_idx, x, y, n, starts[0]), starts[0]);
         for &mv in starts.iter().skip(1) {
-            let sad = self.luma_sad_single(l, ref_idx, x, y, n, mv);
+            let sad = self.luma_sad_single_limit(l, ref_idx, x, y, n, mv, best.0);
             if sad < best.0 {
                 best = (sad, mv);
             }
@@ -2023,14 +2085,14 @@ impl Pic<'_> {
             // the centre is integer-pel, so every neighbour stays integer.
             let coarse = sub > 1 && step >= 8;
             let mut best_mv = if coarse { [best.1[0] & !3, best.1[1] & !3] } else { best.1 };
-            let sad_of = |this: &Self, mv: [i32; 2]| -> u32 {
+            let sad_of = |this: &Self, mv: [i32; 2], limit: u32| -> u32 {
                 if coarse {
-                    this.luma_sad_single_coarse(l, ref_idx, x, y, n, mv, sub)
+                    this.luma_sad_single_coarse(l, ref_idx, x, y, n, mv, sub, limit)
                 } else {
-                    this.luma_sad_single(l, ref_idx, x, y, n, mv)
+                    this.luma_sad_single_limit(l, ref_idx, x, y, n, mv, limit)
                 }
             };
-            let mut cur_sad = sad_of(self, best_mv);
+            let mut cur_sad = sad_of(self, best_mv, u32::MAX);
             let iterations = if step >= 8 { 6 } else { 4 };
             for _ in 0..iterations {
                 let cur = best_mv;
@@ -2040,7 +2102,7 @@ impl Pic<'_> {
                     if mv == cur {
                         continue;
                     }
-                    let sad = sad_of(self, mv);
+                    let sad = sad_of(self, mv, cur_sad);
                     if sad < cur_sad {
                         best_mv = mv;
                         cur_sad = sad;
@@ -2073,8 +2135,17 @@ impl Pic<'_> {
         // for every inter leaf, and the previous five heap `Vec`s per leaf
         // showed up in malloc/free profile samples.
         let mut ranked = [(0u32, 0usize); 5];
+        let mut top2 = [u32::MAX; 2];
         for (i, m) in merge[..merge_len].iter().enumerate() {
-            ranked[i] = (self.luma_sad_motion(x, y, n, m), i);
+            let limit = if i < 2 { u32::MAX } else { top2[1] };
+            let sad = self.luma_sad_motion_limit(x, y, n, m, limit);
+            ranked[i] = (sad, i);
+            if sad < top2[1] {
+                top2[1] = sad;
+                if top2[1] < top2[0] {
+                    top2.swap(0, 1);
+                }
+            }
         }
         let ranked = &mut ranked[..merge_len];
         ranked.sort_unstable();
@@ -2229,18 +2300,22 @@ impl Pic<'_> {
         // trial to close the gap to x265's exhaustive search. Gated on QP so
         // the QP26 speed operating point is unchanged.
         let top = if self.h.qp >= 30 { (top + 1).min(5) } else { top };
-        let mut best: Option<InterEval> = None;
+        let mut best = InterEval::empty();
+        let mut scratch = InterEval::empty();
+        let mut preds = PredSet::empty();
+        let mut have_best = false;
         for (_, motion, merge_idx, bits) in approx[..alen].iter().take(top) {
-            let ev = self.eval_inter(x, y, n, *motion, *merge_idx, *bits);
-            let is_skip = ev.skip;
-            if best.as_ref().is_none_or(|b| ev.cost < b.cost) {
-                best = Some(ev);
+            self.eval_inter_into(x, y, n, *motion, *merge_idx, *bits, &mut preds, &mut scratch);
+            let is_skip = scratch.skip;
+            if !have_best || scratch.cost < best.cost {
+                std::mem::swap(&mut best, &mut scratch);
+                have_best = true;
             }
             if is_skip {
                 break;
             }
         }
-        best
+        have_best.then_some(best)
     }
 
     /// Encode one leaf CU: try intra (and, in a P/B slice, inter candidates)
@@ -2906,7 +2981,7 @@ impl Pic<'_> {
                     let (merge, merge_len) = self.merge_candidates(x0, y0, size);
                     let mut best = u32::MAX;
                     for m in &merge[..merge_len] {
-                        best = best.min(self.luma_sad_motion(x0, y0, size, m));
+                        best = best.min(self.luma_sad_motion_limit(x0, y0, size, m, best));
                     }
                     if (best as f64) <= early_skip * (size * size) as f64 {
                         want = false;

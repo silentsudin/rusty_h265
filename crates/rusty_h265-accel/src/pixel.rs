@@ -2069,16 +2069,26 @@ mod tests {
 /// advance by their strides. Falls back to the scalar loop for widths below
 /// eight or slices that cannot hold the last row.
 pub fn sad_u16(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
+    sad_u16_limit(a, a_stride, b, b_stride, w, h, u32::MAX)
+}
+
+/// SAD with an early-out: once the accumulated sum exceeds `limit`, the exact
+/// value is irrelevant to callers that only compare against a known best, so
+/// a partial sum greater than `limit` is returned immediately.
+pub fn sad_u16_limit(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize, limit: u32) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     if w % 8 == 0 && h > 0 && a.len() >= (h - 1) * a_stride + w && b.len() >= (h - 1) * b_stride + w {
         // SAFETY: the length checks above cover every load; `sad_u16_neon`
         // only uses `vld1q_u16` on eight-sample chunks inside `0..w`.
-        return unsafe { sad_u16_neon(a, a_stride, b, b_stride, w, h) };
+        return unsafe { sad_u16_neon_limit(a, a_stride, b, b_stride, w, h, limit) };
     }
     let mut sum = 0u32;
     for y in 0..h {
         for x in 0..w {
             sum = sum.wrapping_add(u32::from(a[y * a_stride + x].abs_diff(b[y * b_stride + x])));
+        }
+        if sum > limit {
+            return sum;
         }
     }
     sum
@@ -2183,7 +2193,7 @@ unsafe fn split_grad_8bit_neon(src: &[u16], stride: usize, x0: usize, y0: usize,
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-unsafe fn sad_u16_neon(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
+unsafe fn sad_u16_neon_limit(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize, limit: u32) -> u32 {
     use std::arch::aarch64::*;
     let mut acc = vdupq_n_u32(0);
     let ap = a.as_ptr();
@@ -2201,6 +2211,14 @@ unsafe fn sad_u16_neon(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w
             // overflow u32 for any supported block (max 32x32).
             acc = vpadalq_u16(acc, d);
             x += 8;
+        }
+        // Four horizontal reductions per 32 rows keeps the early-out cheap
+        // while still abandoning hopeless candidates well before the end.
+        if y & 3 == 3 {
+            let partial = vaddvq_u32(acc);
+            if partial > limit {
+                return partial;
+            }
         }
     }
     vaddvq_u32(acc)

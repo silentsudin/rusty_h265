@@ -5,6 +5,9 @@
 //! per-sample arithmetic in the same raster order, so the resulting statistics
 //! (and therefore the chosen SAO syntax) are identical.
 
+/// One edge-class direction pair.
+pub type EdgeDir = ((i32, i32), (i32, i32));
+
 /// Per-category statistics in `edgeIdx` order: categories 1, 2, 3, 4.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EdgeStats {
@@ -53,6 +56,50 @@ pub fn edge_stats_8bit(
         }
     }
     edge_stats_scalar(src, src_stride, rec, rec_stride, x0, y0, x1, y1, da, db)
+}
+
+/// Statistics for up to four edge directions in one pass. The center and
+/// source samples are shared, so the reconstruction is read once per sample
+/// instead of once per direction.
+pub fn edge_stats_8bit4(
+    src: &[u16],
+    src_stride: usize,
+    rec: &[u16],
+    rec_stride: usize,
+    rec_width: usize,
+    rec_height: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    dirs: &[EdgeDir],
+) -> [EdgeStats; 4] {
+    assert!(dirs.len() <= 4);
+    assert!(x0 < x1 && y0 < y1, "edge stats rectangle must be non-empty");
+    assert!(x1 <= src_stride && y1 <= src.len() / src_stride.max(1), "source rectangle out of bounds");
+    assert!(rec_stride >= rec_width && rec.len() >= rec_stride * rec_height, "reconstruction plane too small");
+    for &(da, db) in dirs {
+        for (dx, dy) in [da, db] {
+            let nx0 = x0 as i64 + i64::from(dx);
+            let ny0 = y0 as i64 + i64::from(dy);
+            let nx1 = x1 as i64 + i64::from(dx);
+            let ny1 = y1 as i64 + i64::from(dy);
+            assert!(nx0 >= 0 && ny0 >= 0 && nx1 <= rec_width as i64 && ny1 <= rec_height as i64, "edge neighbour footprint out of bounds");
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if (x1 - x0) % 8 == 0 {
+            // SAFETY: rectangle and neighbour footprints were checked above;
+            // the NEON loop only loads eight-sample chunks inside them.
+            return unsafe { edge_stats_neon4(src, src_stride, rec, rec_stride, x0, y0, x1, y1, dirs) };
+        }
+    }
+    let mut out = [EdgeStats::default(); 4];
+    for (a, &(da, db)) in dirs.iter().enumerate() {
+        out[a] = edge_stats_scalar(src, src_stride, rec, rec_stride, x0, y0, x1, y1, da, db);
+    }
+    out
 }
 
 fn edge_stats_scalar(src: &[u16], src_stride: usize, rec: &[u16], rec_stride: usize, x0: usize, y0: usize, x1: usize, y1: usize, da: (i32, i32), db: (i32, i32)) -> EdgeStats {
@@ -143,6 +190,83 @@ unsafe fn edge_stats_neon(src: &[u16], src_stride: usize, rec: &[u16], rec_strid
             i64::from(vaddvq_s32(sumsq[3])),
         ],
     }
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn edge_stats_neon4(src: &[u16], src_stride: usize, rec: &[u16], rec_stride: usize, x0: usize, y0: usize, x1: usize, y1: usize, dirs: &[EdgeDir]) -> [EdgeStats; 4] {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut sums = [[zero; 4]; 4];
+    let mut sumsq = [[zero; 4]; 4];
+    let mut counts = [[vdupq_n_u32(0); 4]; 4];
+    let one16 = vdupq_n_u16(1);
+    let two16 = vdupq_n_u16(2);
+    let categories = [0u16, 1, 3, 4];
+    let sp = src.as_ptr();
+    let rp = rec.as_ptr();
+    let nd = dirs.len();
+    for y in y0..y1 {
+        let row = y * rec_stride;
+        let srow = y * src_stride;
+        let mut x = x0;
+        while x < x1 {
+            // SAFETY: caller proved the center footprint; x1-x0 is a
+            // multiple of eight, so these loads stay in bounds.
+            let v = unsafe { vld1q_u16(rp.add(row + x)) };
+            let s = unsafe { vld1q_u16(sp.add(srow + x)) };
+            let sv = vreinterpretq_s16_u16(s);
+            let vv = vreinterpretq_s16_u16(v);
+            let d16 = vsubq_s16(sv, vv);
+            let d_lo = vmovl_s16(vget_low_s16(d16));
+            let d_hi = vmovl_s16(vget_high_s16(d16));
+            let d2_lo = vmulq_s32(d_lo, d_lo);
+            let d2_hi = vmulq_s32(d_hi, d_hi);
+            for a in 0..nd {
+                let (da, db) = dirs[a];
+                let aoff = (y as i32 + da.1) as usize * rec_stride;
+                let boff = (y as i32 + db.1) as usize * rec_stride;
+                let av = unsafe { vld1q_u16(rp.add(aoff + (x as i32 + da.0) as usize)) };
+                let bv = unsafe { vld1q_u16(rp.add(boff + (x as i32 + db.0) as usize)) };
+                let gt_a = vandq_u16(vcgtq_u16(v, av), one16);
+                let lt_a = vandq_u16(vcltq_u16(v, av), one16);
+                let gt_b = vandq_u16(vcgtq_u16(v, bv), one16);
+                let lt_b = vandq_u16(vcltq_u16(v, bv), one16);
+                let e = vaddq_u16(vaddq_u16(vsubq_u16(gt_a, lt_a), vsubq_u16(gt_b, lt_b)), two16);
+                for k in 0..4 {
+                    let m16 = vceqq_u16(e, vdupq_n_u16(categories[k]));
+                    let m_lo = vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(m16)));
+                    let m_hi = vmovl_s16(vget_high_s16(vreinterpretq_s16_u16(m16)));
+                    sums[a][k] = vaddq_s32(sums[a][k], vandq_s32(d_lo, m_lo));
+                    sums[a][k] = vaddq_s32(sums[a][k], vandq_s32(d_hi, m_hi));
+                    sumsq[a][k] = vaddq_s32(sumsq[a][k], vandq_s32(d2_lo, m_lo));
+                    sumsq[a][k] = vaddq_s32(sumsq[a][k], vandq_s32(d2_hi, m_hi));
+                    counts[a][k] = vsubq_u32(counts[a][k], vreinterpretq_u32_s32(m_lo));
+                    counts[a][k] = vsubq_u32(counts[a][k], vreinterpretq_u32_s32(m_hi));
+                }
+            }
+            x += 8;
+        }
+    }
+    let mut out = [EdgeStats::default(); 4];
+    for a in 0..nd {
+        out[a] = EdgeStats {
+            count: [vaddvq_u32(counts[a][0]), vaddvq_u32(counts[a][1]), vaddvq_u32(counts[a][2]), vaddvq_u32(counts[a][3])],
+            sum: [
+                i64::from(vaddvq_s32(sums[a][0])),
+                i64::from(vaddvq_s32(sums[a][1])),
+                i64::from(vaddvq_s32(sums[a][2])),
+                i64::from(vaddvq_s32(sums[a][3])),
+            ],
+            sumsq: [
+                i64::from(vaddvq_s32(sumsq[a][0])),
+                i64::from(vaddvq_s32(sumsq[a][1])),
+                i64::from(vaddvq_s32(sumsq[a][2])),
+                i64::from(vaddvq_s32(sumsq[a][3])),
+            ],
+        };
+    }
+    out
 }
 
 #[cfg(test)]
