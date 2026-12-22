@@ -55,3 +55,24 @@ measured separately.
 600 frames of 1024x576 on an EPYC 7532 (32 cores, 64 threads) at `--qp 27`: 60 fps
 and 337 CPU-seconds, against 46 fps and 85 CPU-seconds for x265 medium. It is
 faster only because it uses more of the machine.
+
+### Shortcuts added for HD
+
+The figures above predate these. Measured on seven clips (four 1432x1070, three
+1024x576, 10-bit) at QP 22, 26, 30 and 35, two threads each: 2.2 times less CPU time
+for 1.3% more bits at equal PSNR (0.8% by SSIM, 1.2% by VMAF). The worst clip lost 3.8%.
+
+- Kernels sized at compile time, early exit from transformed-difference sums, and leaf
+  bits counted once. No effect on the stream.
+- Sub-pel search looks at a diagonal only next to a better horizontal or vertical one.
+- Blocks below 32x32 start their integer search at a step of 8.
+- 8x8 blocks are tried only when the 16x16 block is expensive, with a much higher bar in B
+  pictures. Applying the high bar to P and I pictures as well saves another 13% of the CPU
+  time but costs up to 2.3% on a clip, because other pictures predict from them.
+- Pictures nothing refers to use one reference per list for motion search, two fully coded
+  inter candidates and a stricter intra gate, and never use 8x8 blocks.
+- Intra coding is dropped early when four likely modes are far off or the luma error alone
+  costs more than the inter block.
+
+1000 frames of 1432x1070 at `--qp 23` and 64 threads went from 13.4 to 27.9 fps. Raising
+the limit on buffered GOPs from three to five or more gave nothing on 64 threads.

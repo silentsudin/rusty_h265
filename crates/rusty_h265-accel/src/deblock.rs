@@ -816,7 +816,7 @@ pub fn luma_edge(data: &mut [u16], stride: usize, x: usize, y: usize, dir: usize
         // SAFETY: `ok` above covers every load and store the kernel makes.
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            x86::luma_edge_sse2(data.as_mut_ptr(), stride, x, y, dir, beta, tc, no_p, no_q, max)
+            x86::luma_edge_sse2(data.as_mut_ptr(), stride, x, y, dir, beta, tc, no_p, no_q, max);
         };
         #[cfg(target_arch = "aarch64")]
         unsafe {

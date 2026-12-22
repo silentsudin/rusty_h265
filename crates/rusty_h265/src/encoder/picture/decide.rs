@@ -12,6 +12,8 @@ use super::*;
 
 /// Full rate-distortion trials per inter leaf (merge and searched motion).
 const INTER_TRIALS: usize = 3;
+/// The same in pictures nothing refers to.
+const INTER_TRIALS_DISPOSABLE: usize = 2;
 /// Search range around zero in quarter samples.
 const MV_LIMIT: i32 = 1024;
 
@@ -21,9 +23,22 @@ const MV_LIMIT: i32 = 1024;
 const SEARCH_WORTH: f64 = 1.5 / 64.0;
 const SPLIT_WORTH: f64 = 20.0 / 64.0;
 
+/// Bits per sample that a 16x16 block must cost, everything included, before
+/// 8x8 blocks are tried. B pictures gain next to nothing from them.
+const SMALL_WORTH: f64 = 20.0 / 64.0;
+const SMALL_WORTH_B: f64 = 200.0 / 64.0;
+
 /// Intra is tried in P and B pictures only when its best prediction costs at
 /// most this much more than the inter one.
 const INTRA_GATE: f64 = 1.2;
+/// The same in pictures nothing refers to.
+const INTRA_GATE_DISPOSABLE: f64 = 1.0;
+/// Distance to that gate at which the four most likely intra modes end the
+/// search for a better one.
+const INTRA_FAR: f64 = 1.3;
+/// Four 4x4 blocks are tried when the 8x8 intra block costs at most this much
+/// more than the inter one.
+const NXN_GATE: f64 = 1.1;
 
 const DIRS: [[i32; 2]; 8] = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
 
@@ -271,12 +286,11 @@ impl Pic<'_> {
             self.enter_group(x0, y0, size);
         }
         let lambda = self.lambda();
-        let (leaf, leaf_cost) = self.best_leaf(x0, y0, log2cb, depth);
+        let (leaf, leaf_cost, leaf_bits) = self.best_leaf(x0, y0, log2cb, depth);
         let mask = self.ref_mask;
         if let CachedLeaf::Inter(ev) = &leaf {
             self.ref_mask = [0, 1].map(|l| if ev.motion.flags & (1 << l) != 0 { 1 | (1 << ev.motion.ref_idx[l]) } else { 1 });
         }
-        let leaf_bits = self.leaf_bits(x0, y0, log2cb, depth, &leaf);
         let leaf_dist = lambda.mul_add(-leaf_bits, leaf_cost);
         if log2cb == MIN_CB_LOG2 {
             self.emit_leaf(x0, y0, log2cb, depth, &leaf);
@@ -290,7 +304,10 @@ impl Pic<'_> {
         let skipped = matches!(&leaf, CachedLeaf::Inter(ev) if ev.skip && ev.merge_idx.is_some());
         let mark = self.cache.len();
         let ctx = self.cab.ctx.clone();
-        if !(skipped && leaf_dist <= lambda * SPLIT_WORTH * (size * size) as f64) {
+        let area = (size * size) as f64;
+        let small_worth = if self.slice_kind == SliceKind::B { SMALL_WORTH_B } else { SMALL_WORTH };
+        let settled = (skipped && leaf_dist <= lambda * SPLIT_WORTH * area) || (log2cb == 4 && whole <= lambda * small_worth * area);
+        if !settled {
             let mut sum = (0.0, self.count(|p| flag(p, true)));
             flag(self, true);
             if log2cb > 4 {
@@ -322,19 +339,24 @@ impl Pic<'_> {
         (leaf_dist, whole_bits)
     }
 
-    fn best_leaf(&mut self, x: usize, y: usize, log2cb: usize, depth: u8) -> (CachedLeaf, f64) {
+    /// The best unsplit coding of one block, its cost and its bits.
+    fn best_leaf(&mut self, x: usize, y: usize, log2cb: usize, depth: u8) -> (CachedLeaf, f64, f64) {
         let inter = if self.slice_kind == SliceKind::I { None } else { Some(self.best_inter(x, y, log2cb, depth)) };
         if let Some((ev, cost)) = inter {
             if ev.skip {
-                return (CachedLeaf::Inter(ev), cost);
+                let bits = ev.bits;
+                return (CachedLeaf::Inter(ev), cost, bits);
             }
-            let gate = (f64::from(self.inter_satd) * INTRA_GATE) as u32;
-            return match self.best_intra(x, y, log2cb, depth, gate) {
-                Some((leaf, intra_cost)) if intra_cost < cost => (leaf, intra_cost),
-                _ => (CachedLeaf::Inter(ev), cost),
+            let gate = (f64::from(self.inter_satd) * if self.disposable { INTRA_GATE_DISPOSABLE } else { INTRA_GATE }) as u32;
+            return match self.best_intra(x, y, log2cb, depth, gate, cost) {
+                Some(intra) if intra.1 < cost => intra,
+                _ => {
+                    let bits = ev.bits;
+                    (CachedLeaf::Inter(ev), cost, bits)
+                }
             };
         }
-        self.best_intra(x, y, log2cb, depth, u32::MAX).expect("an ungated intra search always finds a mode")
+        self.best_intra(x, y, log2cb, depth, u32::MAX, f64::INFINITY).expect("an ungated intra search always finds a mode")
     }
 
     // ---- transform blocks ----
@@ -342,66 +364,83 @@ impl Pic<'_> {
     /// Transform, quantise and reconstruct one block. Returns the distortion
     /// and the number of non-zero levels.
     fn code_tu(&self, residual: &[i32], pred: &[u16], tu: TuSpec, levels: &mut [i32], recon: &mut [u16]) -> (u64, usize) {
+        match tu.n {
+            4 => self.code_tu_sized::<16>(residual, pred, tu, levels, recon),
+            8 => self.code_tu_sized::<64>(residual, pred, tu, levels, recon),
+            16 => self.code_tu_sized::<256>(residual, pred, tu, levels, recon),
+            _ => self.code_tu_sized::<1024>(residual, pred, tu, levels, recon),
+        }
+    }
+
+    /// [`code_tu`](Self::code_tu) for a block of `NN` samples, so that small
+    /// blocks do not clear buffers made for large ones.
+    fn code_tu_sized<const NN: usize>(&self, residual: &[i32], pred: &[u16], tu: TuSpec, levels: &mut [i32], recon: &mut [u16]) -> (u64, usize) {
         let n = tu.n;
-        let nn = n * n;
         let log2 = n.trailing_zeros() as usize;
+        let (residual, pred) = (&residual[..NN], &pred[..NN]);
+        let (levels, recon) = (&mut levels[..NN], &mut recon[..NN]);
         let (qp, bd) = if tu.c == 0 { (self.qp_dequant_y, self.bd_y) } else { (self.qp_dequant_c, self.bd_c) };
         let scale = i64::from(LEVEL_SCALE[qp.rem_euclid(6) as usize]) << (qp / 6);
-        let mut coef = [0i32; 1024];
-        forward(&residual[..nn], n, tu.kind, &mut coef[..nn]);
+        let mut coef = [0i32; NN];
+        forward(residual, n, tu.kind, &mut coef);
         // One level is `scale / 64` in an orthonormal transform domain, so in
         // units of levels squared errors shrink by its square.
         let step = scale as f32 / 64.0;
         let mult = (1u64 << (log2 + 18)) as f32 / scale as f32;
-        let mut q = [0f32; 1024];
-        let mut neg = [false; 1024];
+        let mut q = [0f32; NN];
         let dst_norms;
         let norms: &[f32] = if tu.kind == TransformKind::Dst {
             dst_norms = [0usize, 1, 2, 3].map(|k| 1.0 / DST4[k].iter().map(|&v| f32::from(v) * f32::from(v)).sum::<f32>());
             &dst_norms
         } else {
-            inverse_norms(log2)
+            &inverse_norms(log2)[..n]
         };
-        let mut biggest = 0f32;
-        for k in 0..n {
-            let row = mult * norms[k];
-            for l in 0..n {
-                let i = k * n + l;
-                let v = coef[i].unsigned_abs() as f32 * row * norms[l];
-                q[i] = v;
-                neg[i] = coef[i] < 0;
-                biggest = biggest.max(v);
+        let mut most = [0f32; 4];
+        for ((q, coef), norm) in q.chunks_exact_mut(n).zip(coef.chunks_exact(n)).zip(norms) {
+            let row = mult * norm;
+            for ((q, coef), norms) in q.chunks_exact_mut(4).zip(coef.chunks_exact(4)).zip(norms.chunks_exact(4)) {
+                for l in 0..4 {
+                    let v = coef[l].wrapping_abs() as f32 * row * norms[l];
+                    q[l] = v;
+                    most[l] = if v > most[l] { v } else { most[l] };
+                }
             }
         }
         let (mut nz, mut w, mut h) = (0, 0, 0);
-        if biggest >= 0.5 {
+        if most.iter().any(|&v| v >= 0.5) {
             let scan = scan_index(log2, tu.c, tu.mode, self.h.chroma_format_idc);
             let weight = if tu.c == 0 { 1.0 } else { self.chroma_weight };
             let lambda = (self.lambda() / weight) as f32 / (step * step);
             let cbf = [0u8, 1].map(|b| super::super::cabac_enc::ENTROPY_BITS[usize::from((self.cab.ctx.0[tu.cbf_ctx] ^ b) & 127)] as f32 / 32768.0);
-            (nz, w, h) = rdoq::quantise(&self.cab.ctx, &q[..nn], &neg[..nn], log2, tu.c, scan, lambda, cbf, levels);
+            (nz, w, h) = rdoq::quantise(&self.cab.ctx, &q, &coef, log2, tu.c, scan, lambda, cbf, levels);
         } else {
-            levels[..nn].fill(0);
+            levels.fill(0);
         }
+        // Residuals have at most `bd + 1` bits, so nothing below wraps: a row of
+        // 32 squares needs 29 bits at 12-bit depth.
         let mut sse = 0u64;
         if nz == 0 {
-            recon[..nn].copy_from_slice(&pred[..nn]);
-            for &r in &residual[..nn] {
-                sse += (r * r) as u64;
+            recon.copy_from_slice(pred);
+            for row in residual.chunks_exact(n) {
+                sse += u64::from(row.iter().fold(0u32, |sum, &r| sum.wrapping_add(r.wrapping_mul(r) as u32)));
             }
             return (sse, 0);
         }
         let max = (1i32 << bd) - 1;
-        coef[..nn].copy_from_slice(&levels[..nn]);
-        itx::dequant(&mut coef[..nn], n, w, h, qp, bd, None);
-        let mut tmp = [0i32; 1024];
-        itx::inverse_transform(&mut coef[..nn], &mut tmp[..nn], n, w, h, bd, tu.kind);
-        for i in 0..nn {
-            let p = i32::from(pred[i]);
-            let v = (p + coef[i]).clamp(0, max);
-            recon[i] = v as u16;
-            let d = residual[i] + p - v;
-            sse += (d * d) as u64;
+        coef.copy_from_slice(levels);
+        itx::dequant(&mut coef, n, w, h, qp, bd, None);
+        let mut tmp = [0i32; NN];
+        itx::inverse_transform(&mut coef, &mut tmp, n, w, h, bd, tu.kind);
+        for (((coef, residual), pred), recon) in coef.chunks_exact(n).zip(residual.chunks_exact(n)).zip(pred.chunks_exact(n)).zip(recon.chunks_exact_mut(n)) {
+            let mut row = 0u32;
+            for i in 0..n {
+                let p = i32::from(pred[i]);
+                let v = p.wrapping_add(coef[i]).clamp(0, max);
+                recon[i] = v as u16;
+                let d = residual[i].wrapping_add(p).wrapping_sub(v);
+                row = row.wrapping_add(d.wrapping_mul(d) as u32);
+            }
+            sse += u64::from(row);
         }
         (sse, nz)
     }
@@ -422,7 +461,7 @@ impl Pic<'_> {
             for xx in 0..n {
                 let d = i32::from(s[xx]) - i32::from(p[xx]);
                 o[xx] = d;
-                row = row.wrapping_add((d * d) as u32);
+                row = row.wrapping_add(d.wrapping_mul(d) as u32);
             }
             sse += u64::from(row);
         }
@@ -439,10 +478,32 @@ impl Pic<'_> {
     }
 
     fn satd_motion(&self, x: usize, y: usize, n: usize, motion: &MotionEnc) -> u32 {
-        let mut pred = [0u16; 1024];
-        self.predict_luma(x, y, n, motion, &mut pred[..n * n]);
+        self.satd_motion_limit(x, y, n, motion, u32::MAX)
+    }
+
+    /// SATD of a motion candidate, or any value of at least `limit` once it is
+    /// known to reach that.
+    fn satd_motion_limit(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, limit: u32) -> u32 {
+        match n {
+            8 => self.satd_motion_sized::<64>(x, y, n, motion, limit),
+            16 => self.satd_motion_sized::<256>(x, y, n, motion, limit),
+            _ => self.satd_motion_sized::<1024>(x, y, n, motion, limit),
+        }
+    }
+
+    fn satd_motion_sized<const NN: usize>(&self, x: usize, y: usize, n: usize, motion: &MotionEnc, limit: u32) -> u32 {
+        let mut pred = [0u16; NN];
+        self.predict_luma(x, y, n, motion, &mut pred);
         let src = &self.src[0];
-        satd(&src.data[y * src.stride + x..], src.stride, &pred[..n * n], n, self.bd_y)
+        let src_block = &src.data[y * src.stride + x..];
+        let mut total = 0;
+        for yy in (0..n).step_by(8) {
+            total += accel::pixel::satd8_u16(&src_block[yy * src.stride..], src.stride, &pred[yy * n..], n, n, 8, self.bd_y);
+            if total >= limit {
+                break;
+            }
+        }
+        total
     }
 
     /// Search one reference: integer positions by SAD, then half and quarter
@@ -473,7 +534,9 @@ impl Pic<'_> {
                 best = (c, mv);
             }
         }
-        for step in [32, 16, 8, 4] {
+        // Smaller blocks start from the vector of the block they are part of.
+        let steps: &[i32] = if n < 32 { &[8, 4] } else { &[32, 16, 8, 4] };
+        for &step in steps {
             for _ in 0..if step == 4 { 8 } else { 3 } {
                 let centre = best.1;
                 for d in DIRS {
@@ -495,13 +558,20 @@ impl Pic<'_> {
         best.0 = self.satd_motion(x, y, n, &uni(l, r, best.1)) + rate(best.1);
         for step in [2, 1] {
             let centre = best.1;
-            for d in DIRS {
+            for (i, d) in DIRS.into_iter().enumerate() {
+                if i >= 4 {
+                    // Diagonals only next to an axis neighbour that won.
+                    let moved = [best.1[0] - centre[0], best.1[1] - centre[1]];
+                    if moved == [0, 0] || (moved[0] != 0 && moved[0] != d[0] * step) || (moved[0] == 0 && moved[1] != d[1] * step) {
+                        continue;
+                    }
+                }
                 let mv = [centre[0] + d[0] * step, centre[1] + d[1] * step];
                 let rt = rate(mv);
                 if rt >= best.0 {
                     continue;
                 }
-                let c = self.satd_motion(x, y, n, &uni(l, r, mv)) + rt;
+                let c = self.satd_motion_limit(x, y, n, &uni(l, r, mv), best.0 - rt) + rt;
                 if c < best.0 {
                     best = (c, mv);
                 }
@@ -539,6 +609,9 @@ impl Pic<'_> {
         for l in 0..lists {
             let refs = if l == 0 { self.refs_l0.len() } else { self.refs_l1.len() };
             for r in 0..refs {
+                if r > 0 && self.disposable {
+                    continue;
+                }
                 if r > 0 && self.ref_mask[l] & (1 << r) == 0 && !merge[..merge_len].iter().any(|m| m.flags & (1 << l) != 0 && usize::from(m.ref_idx[l]) == r) {
                     continue;
                 }
@@ -581,7 +654,7 @@ impl Pic<'_> {
                     for d in &DIRS[..4] {
                         let mut t = m;
                         t.mv[l] = [centre[0] + d[0], centre[1] + d[1]];
-                        let ct = self.satd_motion(x, y, n, &t) + rate;
+                        let ct = self.satd_motion_limit(x, y, n, &t, c - rate) + rate;
                         if ct < c {
                             c = ct;
                             m = t;
@@ -593,8 +666,9 @@ impl Pic<'_> {
         }
         cands.sort_by_key(|c| c.0);
         let floor = cands[0].0;
+        let trials = if self.disposable { INTER_TRIALS_DISPOSABLE } else { INTER_TRIALS };
         self.inter_satd = floor;
-        for (i, &(c, motion, merge_idx)) in cands.iter().take(INTER_TRIALS).enumerate() {
+        for (i, &(c, motion, merge_idx)) in cands.iter().take(trials).enumerate() {
             if i > 0 && f64::from(c) > f64::from(floor) * 1.25 {
                 break;
             }
@@ -673,9 +747,11 @@ impl Pic<'_> {
             skip: true,
             ..InterEval::empty()
         };
-        let none_cost = lambda.mul_add(self.inter_bits(x, y, log2cb, depth, &none), plain);
+        none.bits = self.inter_bits(x, y, log2cb, depth, &none);
+        let none_cost = lambda.mul_add(none.bits, plain);
         if nz > 0 {
-            let cost = lambda.mul_add(self.inter_bits(x, y, log2cb, depth, &ev), coded);
+            ev.bits = self.inter_bits(x, y, log2cb, depth, &ev);
+            let cost = lambda.mul_add(ev.bits, coded);
             if cost < none_cost {
                 ev.cost = cost;
                 return (ev, cost, false);
@@ -711,12 +787,16 @@ impl Pic<'_> {
     // ---- intra ----
 
     /// Best intra coding of one block, or `None` when even its best prediction
-    /// costs more than `gate` in transformed differences.
-    fn best_intra(&mut self, x: usize, y: usize, log2cb: usize, depth: u8, gate: u32) -> Option<(CachedLeaf, f64)> {
+    /// costs more than `gate` in transformed differences, or it cannot cost
+    /// less than `beat`.
+    fn best_intra(&mut self, x: usize, y: usize, log2cb: usize, depth: u8, gate: u32, beat: f64) -> Option<(CachedLeaf, f64, f64)> {
         let n = 1usize << log2cb;
         let lambda = self.lambda();
         let mut refs = RefSamples::new();
         let (luma_mode, luma_levels, luma_recon, sse) = self.choose_luma(x, y, n, TransformKind::Dct, &mut refs, gate)?;
+        if sse as f64 > beat {
+            return None;
+        }
         let chroma = self.choose_chroma(x, y, n, luma_mode, &mut refs);
         let dist = sse as f64 + chroma.as_ref().map_or(0.0, |c| self.weigh_chroma(c.sse));
         let leaf = CachedLeaf::Intra {
@@ -725,16 +805,18 @@ impl Pic<'_> {
             luma_recon,
             chroma,
         };
-        let cost = lambda.mul_add(self.leaf_bits(x, y, log2cb, depth, &leaf), dist);
-        if log2cb == MIN_CB_LOG2 && self.h.chroma_format_idc <= 1 {
+        let bits = self.leaf_bits(x, y, log2cb, depth, &leaf);
+        let cost = lambda.mul_add(bits, dist);
+        if log2cb == MIN_CB_LOG2 && self.h.chroma_format_idc <= 1 && cost < beat * NXN_GATE {
             let (nxn, dist) = self.choose_intra_nxn(x, y, &mut refs);
             let nxn = CachedLeaf::NxN(nxn);
-            let nxn_cost = lambda.mul_add(self.leaf_bits(x, y, log2cb, depth, &nxn), dist);
+            let nxn_bits = self.leaf_bits(x, y, log2cb, depth, &nxn);
+            let nxn_cost = lambda.mul_add(nxn_bits, dist);
             if nxn_cost < cost {
-                return Some((nxn, nxn_cost));
+                return Some((nxn, nxn_cost, nxn_bits));
             }
         }
-        Some((leaf, cost))
+        Some((leaf, cost, bits))
     }
 
     /// Best luma mode of one prediction block: all modes by SATD plus mode
@@ -770,6 +852,14 @@ impl Pic<'_> {
             let d = satd(&src.data[y * src.stride + x..], src.stride, pred, n, self.bd_y);
             ranked.push((lambda_sad.mul_add(mode_bits(mode), f64::from(d)), mode));
         };
+        if gate != u32::MAX {
+            for mode in [0u8, 1, 10, 26] {
+                rank(mode, &mut ranked, pred);
+            }
+            if ranked.iter().all(|r| r.0 > INTRA_FAR * f64::from(gate)) {
+                return None;
+            }
+        }
         for mode in [0u8, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34] {
             rank(mode, &mut ranked, pred);
         }

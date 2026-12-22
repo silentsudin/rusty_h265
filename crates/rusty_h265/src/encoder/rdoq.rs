@@ -71,26 +71,37 @@ fn last_pos_bits(ctx: &Contexts, base: usize, log2: usize, c_idx: usize, out: &m
 }
 
 /// Quantise one block. `q` holds coefficient magnitudes in units of the
-/// quantiser step (raster order), `neg` their signs. `cbf_bits` is the rate of
+/// quantiser step (raster order), `coef` their signs. `cbf_bits` is the rate of
 /// coding the block's coded-block flag as 0 and as 1. Returns the number of
 /// non-zero levels and the bounding box `(columns, rows)` that holds them.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn quantise(ctx: &Contexts, q: &[f32], neg: &[bool], log2: usize, c_idx: usize, scan_idx: usize, lambda: f32, cbf_bits: [f32; 2], levels: &mut [i32]) -> (usize, usize, usize) {
+pub(super) fn quantise<const NN: usize>(
+    ctx: &Contexts,
+    q: &[f32; NN],
+    coef: &[i32; NN],
+    log2: usize,
+    c_idx: usize,
+    scan_idx: usize,
+    lambda: f32,
+    cbf_bits: [f32; 2],
+    levels: &mut [i32],
+) -> (usize, usize, usize) {
     let n = 1usize << log2;
+    debug_assert_eq!(n * n, NN);
     let log2sb = log2 - 2;
     let nsb = 1usize << log2sb;
     let sc = scan_set(log2sb, scan_idx);
     let sig_base = CTX_SIG + if c_idx == 0 { 0 } else { 27 };
     let gt1_base = CTX_GT1 + if c_idx == 0 { 0 } else { 16 };
     let gt2_base = CTX_GT2 + if c_idx == 0 { 0 } else { 4 };
-    levels[..n * n].fill(0);
+    levels[..NN].fill(0);
 
     // Per scan position: chosen level, its cost, the cost of its significance
     // flag, and the cost of having coded a zero there.
-    let mut lev = [0u16; 1024];
-    let mut cost_coef = [0f32; 1024];
-    let mut cost_sig = [0f32; 1024];
-    let mut cost_zero = [0f32; 1024];
+    let mut lev = [0u16; NN];
+    let mut cost_coef = [0f32; NN];
+    let mut cost_sig = [0f32; NN];
+    let mut cost_zero = [0f32; NN];
     let mut sb_flag = [0f32; 64];
     let mut coded = 0u64;
     let mut csbf = 0u64;
@@ -309,7 +320,7 @@ pub(super) fn quantise(ctx: &Contexts, q: &[f32], neg: &[bool], log2: usize, c_i
         let x = (xs << 2) + usize::from(sc.pos[at & 15].0);
         let y = (ys << 2) + usize::from(sc.pos[at & 15].1);
         let i = y * n + x;
-        levels[i] = if neg[i] { -i32::from(l) } else { i32::from(l) };
+        levels[i] = if coef[i] < 0 { -i32::from(l) } else { i32::from(l) };
         count += 1;
         w = w.max(x + 1);
         h = h.max(y + 1);

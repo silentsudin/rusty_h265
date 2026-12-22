@@ -1028,6 +1028,7 @@ impl FramePlan {
             collocated_ref_idx: 0,
             weights: None,
             qps: None,
+            disposable: !self.reference,
         }
     }
 }

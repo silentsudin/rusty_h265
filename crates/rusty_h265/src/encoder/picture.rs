@@ -259,6 +259,8 @@ struct Pic<'a> {
     skip4: Vec<bool>,
     /// Current slice's picture kind.
     slice_kind: SliceKind,
+    /// See [`SliceSpec::disposable`].
+    disposable: bool,
     /// Per-4x4 flag: this cell's CU is inter (inter or skip).
     pred4: Vec<u8>,
     /// Per-4x4 motion of inter CUs.
@@ -453,6 +455,8 @@ pub(crate) struct SliceSpec<'a> {
     pub weights: Option<&'a PredWeightTable>,
     /// Wanted luma QP per 16x16 block (raster order over the coded picture).
     pub qps: Option<&'a [u8]>,
+    /// No other picture refers to this one, so it may be decided faster.
+    pub disposable: bool,
 }
 
 impl SliceSpec<'_> {
@@ -467,6 +471,7 @@ impl SliceSpec<'_> {
             collocated_ref_idx: 0,
             weights: None,
             qps: None,
+            disposable: false,
         }
     }
 }
@@ -481,6 +486,8 @@ struct InterEval {
     luma_recon: Vec<u16>,
     chroma: Vec<Vec<ChromaBlock>>,
     cost: f64,
+    /// Bits of the complete leaf, part of `cost`.
+    bits: f64,
 }
 
 impl InterEval {
@@ -493,6 +500,7 @@ impl InterEval {
             luma_recon: Vec::new(),
             chroma: Vec::new(),
             cost: f64::INFINITY,
+            bits: 0.0,
         }
     }
 }
@@ -1981,6 +1989,7 @@ fn encode_tile_payload(
         mode4: vec![1u8; w4 * h4],
         skip4: vec![false; w4 * h4],
         slice_kind: kind,
+        disposable: spec.disposable,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
         nz4: vec![0u8; w4 * h4],
@@ -2477,6 +2486,7 @@ fn encode_wpp_pass(
         mode4: vec![1u8; w4 * h4],
         skip4: vec![false; w4 * h4],
         slice_kind: spec.kind,
+        disposable: spec.disposable,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
         nz4: vec![0u8; w4 * h4],
@@ -2922,6 +2932,7 @@ fn encode_wpp_row(common: &WppCommon<'_>, sync: &WppSync, row: usize, replay: Op
         mode4: std::mem::take(&mut buf.mode4),
         skip4: std::mem::take(&mut buf.skip4),
         slice_kind: common.spec.kind,
+        disposable: common.spec.disposable,
         pred4: std::mem::take(&mut buf.pred4),
         mv4: std::mem::take(&mut buf.mv4),
         nz4: std::mem::take(&mut buf.nz4),
@@ -3639,6 +3650,7 @@ fn encode_picture_pass(
         mode4: vec![1u8; w4 * h4],
         skip4: vec![false; w4 * h4],
         slice_kind: kind,
+        disposable: spec.disposable,
         pred4: vec![0u8; w4 * h4],
         mv4: vec![MotionEnc::default(); w4 * h4],
         nz4: vec![0u8; w4 * h4],
@@ -3981,7 +3993,7 @@ mod recon_tests {
             ..hdr(w, h0, fmt, bd, 26)
         };
         for (adaptive_qp, sao) in [(false, true), (true, true), (false, false), (true, false)] {
-            check_gop(&EncoderHeaders { adaptive_qp, sao, ..base.clone() }, bframes);
+            check_gop(&EncoderHeaders { sao, adaptive_qp, ..base.clone() }, bframes);
         }
         if tiles == 1 {
             check_gop(
@@ -4071,6 +4083,7 @@ mod recon_tests {
                     collocated_ref_idx: 0,
                     weights: None,
                     qps: h.adaptive_qp.then_some(&qps[job.display]),
+                    disposable: !job.reference,
                 },
                 &mut field,
             )

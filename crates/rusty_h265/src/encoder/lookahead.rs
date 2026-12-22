@@ -63,8 +63,8 @@ impl Half {
         let (w, h) = (self.w as i32, self.h as i32);
         if x >= 0 && y >= 0 && x + 8 < w && y + 8 < h {
             for (r, row) in out.chunks_exact_mut(B).enumerate() {
-                let a = &self.data[(y as usize + r) * self.w + x as usize..][..B + 1];
-                let b = &self.data[(y as usize + r + fy as usize) * self.w + x as usize..][..B + 1];
+                let a = &self.data[(y as usize + r) * self.w + x as usize..][..=B];
+                let b = &self.data[(y as usize + r + fy as usize) * self.w + x as usize..][..=B];
                 for i in 0..B {
                     let (i2, sum) = (i + fx as usize, u32::from(a[i]) + u32::from(b[i]));
                     row[i] = ((sum + u32::from(a[i2]) + u32::from(b[i2]) + 2) >> 2) as u16;
