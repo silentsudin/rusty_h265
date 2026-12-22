@@ -4046,6 +4046,64 @@ impl WppBuffers {
             skip4: vec![false; w4 * h4],
         }
     }
+
+    fn fits(&self, h: &EncoderHeaders) -> bool {
+        let n4 = (h.coded_width / 4) * (h.coded_height / 4);
+        let (sx, sy) = chroma_shift(h.chroma_format_idc);
+        let chroma = if h.chroma_format_idc == 0 { (0, 0) } else { (h.coded_width >> sx, h.coded_height >> sy) };
+        let dims = |p: &Plane| (p.width, p.height);
+        dims(&self.recon[0]) == (h.coded_width, h.coded_height) && dims(&self.recon[1]) == chroma && self.pred4.len() == n4
+    }
+
+    /// Return CTB row `row`, and the line above it that `copy_wpp_top` fills, to
+    /// the state `new` creates. A worker reads and writes nothing else, so a
+    /// recycled buffer behaves exactly like a fresh one without touching the
+    /// rest of the picture.
+    fn reset_row(&mut self, h: &EncoderHeaders, row: usize) {
+        let (_, sy) = chroma_shift(h.chroma_format_idc);
+        for (c, p) in self.recon.iter_mut().enumerate() {
+            let sy = if c == 0 { 0 } else { sy };
+            let y0 = ((row * CTU_SIZE) >> sy).saturating_sub(1).min(p.height);
+            let y1 = (((row + 1) * CTU_SIZE) >> sy).min(p.height);
+            p.data[y0 * p.stride..y1 * p.stride].fill(0);
+        }
+        let w4 = h.coded_width / 4;
+        let band = (row * 8).saturating_sub(1) * w4..((row + 1) * 8).min(h.coded_height / 4) * w4;
+        self.pred4[band.clone()].fill(0);
+        self.mv4[band.clone()].fill(MotionEnc::default());
+        self.nz4[band.clone()].fill(0);
+        self.cu_id4[band.clone()].fill(0);
+        self.depth4[band.clone()].fill(0);
+        self.mode4[band.clone()].fill(1);
+        self.skip4[band].fill(false);
+    }
+}
+
+/// Row-worker buffers kept for the next picture.
+///
+/// Each worker needs picture-sized planes and maps but only touches the rows it
+/// encodes. Allocating them per worker per picture made the kernel map, zero and
+/// unmap megabytes thousands of times; with dozens of threads sharing one address
+/// space, most CPU time went to page faults and TLB shootdowns. The pool holds at
+/// most as many entries as workers ever ran at once.
+#[derive(Default)]
+pub(crate) struct ScratchPool(Mutex<Vec<WppBuffers>>);
+
+impl std::fmt::Debug for ScratchPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScratchPool")
+    }
+}
+
+impl ScratchPool {
+    fn take(&self, h: &EncoderHeaders) -> WppBuffers {
+        let pooled = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+        pooled.filter(|b| b.fits(h)).unwrap_or_else(|| WppBuffers::new(h))
+    }
+
+    fn put(&self, buf: WppBuffers) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(buf);
+    }
 }
 
 struct WppRowResult {
@@ -4070,6 +4128,7 @@ fn encode_wpp_row(common: &WppCommon<'_>, sync: &WppSync, row: usize, replay: Op
     let w4 = w / 4;
     let h4 = hgt / 4;
     let ctb_w = w.div_ceil(CTU_SIZE);
+    buf.reset_row(h, row);
     let ctb_h = hgt.div_ceil(CTU_SIZE);
     let init_type = match common.spec.kind {
         SliceKind::I => 0,
@@ -4271,7 +4330,9 @@ fn encode_wpp_parallel(
         failed: AtomicBool::new(false),
     };
     let next = AtomicUsize::new(0);
-    let nworkers = (h.threads as usize).clamp(1, ctb_h);
+    // A row trails the one above by two CTBs, so at most half a picture width of
+    // rows can run at once; further workers would only wait.
+    let nworkers = (h.threads as usize).clamp(1, ctb_h.min(ctb_w.div_ceil(2)));
     let mut all: Vec<WppRowResult> = Vec::with_capacity(ctb_h);
     std::thread::scope(|scope| -> crate::Result<()> {
         let mut handles = Vec::with_capacity(nworkers);
@@ -4280,7 +4341,7 @@ fn encode_wpp_parallel(
             let sync = &sync;
             let next = &next;
             handles.push(scope.spawn(move || -> crate::Result<Vec<WppRowResult>> {
-                let mut buf = WppBuffers::new(h);
+                let mut buf = h.scratch.take(h);
                 let mut cache = Vec::new();
                 let mut out = Vec::new();
                 loop {
@@ -4297,6 +4358,7 @@ fn encode_wpp_parallel(
                         }
                     }
                 }
+                h.scratch.put(buf);
                 Ok(out)
             }));
         }
@@ -4996,7 +5058,48 @@ mod recon_tests {
             wpp: false,
             refs: 1,
             threads: 1,
+            scratch: std::sync::Arc::default(),
         }
+    }
+
+    /// A recycled row buffer must be indistinguishable from a new one over the
+    /// rows its worker uses, and must not be handed to another geometry.
+    #[test]
+    fn recycled_wpp_buffers_match_fresh_ones() {
+        for fmt in 0..=3u8 {
+            let h = hdr(72, 88, fmt, 8, 30);
+            let fresh = WppBuffers::new(&h);
+            for row in 0..h.coded_height.div_ceil(CTU_SIZE) {
+                let mut dirty = WppBuffers::new(&h);
+                for p in &mut dirty.recon {
+                    p.data.fill(77);
+                }
+                dirty.pred4.fill(1);
+                dirty.nz4.fill(1);
+                dirty.cu_id4.fill(9);
+                dirty.depth4.fill(3);
+                dirty.mode4.fill(26);
+                dirty.skip4.fill(true);
+                h.scratch.put(dirty);
+                let mut buf = h.scratch.take(&h);
+                assert_eq!(buf.cu_id4[0], 9, "the pool returned a new buffer");
+                buf.reset_row(&h, row);
+                let w4 = h.coded_width / 4;
+                let cells = (row * 8).saturating_sub(1) * w4..((row + 1) * 8).min(h.coded_height / 4) * w4;
+                assert_eq!(buf.pred4[cells.clone()], fresh.pred4[cells.clone()]);
+                assert_eq!(buf.nz4[cells.clone()], fresh.nz4[cells.clone()]);
+                assert_eq!(buf.cu_id4[cells.clone()], fresh.cu_id4[cells.clone()]);
+                assert_eq!(buf.depth4[cells.clone()], fresh.depth4[cells.clone()]);
+                assert_eq!(buf.mode4[cells.clone()], fresh.mode4[cells.clone()]);
+                assert_eq!(buf.skip4[cells.clone()], fresh.skip4[cells]);
+                let y0 = (row * CTU_SIZE).saturating_sub(1);
+                let y1 = ((row + 1) * CTU_SIZE).min(h.coded_height);
+                assert!(buf.recon[0].data[y0 * h.coded_width..y1 * h.coded_width].iter().all(|&v| v == 0));
+            }
+        }
+        let small = hdr(64, 64, 1, 8, 30);
+        small.scratch.put(WppBuffers::new(&hdr(128, 64, 1, 8, 30)));
+        assert_eq!(small.scratch.take(&small).recon[0].width, 64);
     }
 
     fn pattern(w: usize, h: usize, fmt: u8, bd: u8, seed: usize) -> [Plane; 3] {

@@ -3,7 +3,7 @@
 //! crate's own decoder (and, when available, ffmpeg), and check geometry,
 //! frame count, determinism and reconstruction quality.
 
-use rusty_h265::encoder::{encode_all, encode_slices, Encoder, EncoderConfig};
+use rusty_h265::encoder::{encode_all, encode_slices, Encoder, EncoderConfig, StreamEncoder};
 use rusty_h265::Decoder;
 use std::path::PathBuf;
 use std::process::Command;
@@ -516,6 +516,51 @@ fn incremental_encoder_matches_encode_all() {
     let d = decode_stream(&out);
     assert_eq!(d.frames.len(), 3);
     let _ = frames;
+}
+
+#[test]
+fn stream_encoder_matches_encode_all() {
+    let (w, h) = (64, 48);
+    for (depth, b_frames, threads, period, count) in [
+        (10u8, 2u32, 64u32, 6u32, 27u32),
+        (10, 2, 16, 6, 24),
+        (8, 0, 64, 5, 23),
+        (8, 2, 1, 6, 13),
+        (10, 0, 64, 1, 5),
+        (10, 2, 64, 6, 0),
+    ] {
+        let frames: Vec<Vec<u8>> = (0..count).map(|f| synth_frame(w, h, 1, depth, f as usize)).collect();
+        let mut c = cfg_inter(w, h, 1, depth, 27, period, b_frames);
+        c.threads = threads;
+        let mut enc = StreamEncoder::new(c).unwrap();
+        let mut out = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(enc.frame_bytes_len(), f.len());
+            enc.encode_frame(f, Some(i as i64), &mut out).unwrap();
+        }
+        enc.finish(&mut out).unwrap();
+        c.threads = 1;
+        let mut plain = Encoder::new(c).unwrap();
+        let mut expected = Vec::new();
+        for f in &frames {
+            plain.encode_frame(f, None, &mut expected).unwrap();
+        }
+        plain.finish(&mut expected).unwrap();
+        assert_eq!(out, expected, "depth {depth} b {b_frames} threads {threads} period {period}");
+    }
+}
+
+#[test]
+fn dropping_a_busy_stream_encoder_stops_it() {
+    let mut c = cfg_inter(64, 48, 1, 10, 27, 6, 2);
+    c.threads = 64;
+    let mut enc = StreamEncoder::new(c).unwrap();
+    let mut out = Vec::new();
+    for f in 0..20 {
+        enc.encode_frame(&synth_frame(64, 48, 1, 10, f), None, &mut out).unwrap();
+    }
+    assert!(enc.encode_frame(&[0u8; 10], None, &mut out).is_err());
+    drop(enc);
 }
 
 #[test]

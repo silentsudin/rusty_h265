@@ -3319,6 +3319,12 @@ pub fn try_fused_sad(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize, fx:
         // SAFETY: the two footprint checks cover every eight-lane load.
         return Some(unsafe { fused_sad_neon(src, ss, r, rs, n, fx, fy, limit) });
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if matches!(n, 8 | 16 | 32) && (fx | fy) != 0 && fx < 4 && fy < 4 && crate::fits(src.len(), ss, n, n) && crate::fits(r.len(), rs, n + 7, n + 7) && crate::isa() == crate::Isa::Avx2 {
+        let filter = |f: usize| (f != 0).then(|| &LUMA_FILTER[f]);
+        // SAFETY: AVX2 was detected and both footprints were checked.
+        return Some(unsafe { crate::enc_x86::fused_sad(src.as_ptr(), ss, r.as_ptr(), rs, n, filter(fx), filter(fy), limit) });
+    }
     let _ = (src, ss, r, rs, n, fx, fy, limit);
     None
 }
@@ -3398,10 +3404,15 @@ unsafe fn fused_sad_neon(src: &[u16], ss: usize, r: &[u16], rs: usize, n: usize,
     vaddvq_u32(acc)
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(test, feature = "simd"))]
 #[test]
 fn fused_sad_matches_unfused() {
-    if crate::isa() == crate::Isa::Scalar {
+    let fused = if cfg!(target_arch = "x86_64") {
+        crate::isa() == crate::Isa::Avx2
+    } else {
+        crate::isa() != crate::Isa::Scalar
+    };
+    if !fused {
         return;
     }
     let mut seed = 789u32;

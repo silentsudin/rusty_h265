@@ -3,7 +3,8 @@
 //! The scalar forward DCT in `picture.rs` is exact and heavily unrolled, but
 //! its 8x8 case is still the dominant arithmetic in inter RD trials. This
 //! kernel evaluates the same 8-point butterfly for four columns at a time
-//! with NEON, then transposes and repeats for the rows. The arithmetic is
+//! with NEON (eight with AVX2, `enc_x86.rs`), then transposes and repeats for
+//! the rows. The arithmetic is
 //! identical wrapping `i32`; results are byte-for-byte the scalar transform.
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -18,6 +19,14 @@ pub fn fdct8(res: &[i32], coef: &mut [i32]) -> bool {
             // SAFETY: both slices have at least 64 elements; the helper only
             // reads `res[0..64]` and writes `coef[0..64]`.
             unsafe { fdct8_neon(res, coef) };
+            return true;
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::isa() == crate::Isa::Avx2 {
+        if let (Some(res), Some(coef)) = (res.first_chunk::<64>(), coef.first_chunk_mut::<64>()) {
+            // SAFETY: AVX2 was detected; the array types carry the lengths.
+            unsafe { crate::enc_x86::fdct8(res, coef) };
             return true;
         }
     }
@@ -236,6 +245,14 @@ pub fn fdct16(res: &[i32], coef: &mut [i32]) -> bool {
         if res.len() >= 256 && coef.len() >= 256 {
             // SAFETY: both slices hold the full 16x16 block.
             unsafe { fdct16_neon(res, coef) };
+            return true;
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::isa() == crate::Isa::Avx2 {
+        if let (Some(res), Some(coef)) = (res.first_chunk::<256>(), coef.first_chunk_mut::<256>()) {
+            // SAFETY: AVX2 was detected; the array types carry the lengths.
+            unsafe { crate::enc_x86::fdct16(res, coef) };
             return true;
         }
     }

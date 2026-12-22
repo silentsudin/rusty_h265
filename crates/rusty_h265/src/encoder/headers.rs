@@ -702,6 +702,7 @@ mod tests {
             wpp: false,
             refs: 1,
             threads: 1,
+            scratch: std::sync::Arc::default(),
         }
     }
 

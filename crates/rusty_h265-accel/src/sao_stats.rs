@@ -1,7 +1,7 @@
 //! Encoder-side SAO edge-statistics kernels.
 //!
 //! SAO parameter search needs per-edge-category counts, error sums and squared
-//! error sums. The scalar path is the oracle; the NEON twin performs the same
+//! error sums. The scalar path is the oracle; the NEON and AVX2 twins perform the same
 //! per-sample arithmetic in the same raster order, so the resulting statistics
 //! (and therefore the chosen SAO syntax) are identical.
 
@@ -55,6 +55,14 @@ pub fn edge_stats_8bit(
             return unsafe { edge_stats_neon(src, src_stride, rec, rec_stride, x0, y0, x1, y1, da, db) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if (x1 - x0) % 8 == 0 && (x1 - x0).saturating_mul(y1 - y0) <= crate::enc_x86::EDGE_MAX_AREA && crate::isa() == crate::Isa::Avx2 {
+            // SAFETY: AVX2 was detected; rectangle and neighbour footprints were
+            // checked above.
+            return unsafe { crate::enc_x86::edge_stats(src, src_stride, rec, rec_stride, x0, y0, x1, y1, (da, db)) };
+        }
+    }
     edge_stats_scalar(src, src_stride, rec, rec_stride, x0, y0, x1, y1, da, db)
 }
 
@@ -96,6 +104,17 @@ pub fn edge_stats_8bit4(
         }
     }
     let mut out = [EdgeStats::default(); 4];
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if (x1 - x0) % 8 == 0 && (x1 - x0).saturating_mul(y1 - y0) <= crate::enc_x86::EDGE_MAX_AREA && crate::isa() == crate::Isa::Avx2 {
+            // SAFETY: AVX2 was detected; rectangle and neighbour footprints were
+            // checked above.
+            for (slot, &dir) in out.iter_mut().zip(dirs) {
+                *slot = unsafe { crate::enc_x86::edge_stats(src, src_stride, rec, rec_stride, x0, y0, x1, y1, dir) };
+            }
+            return out;
+        }
+    }
     for (a, &(da, db)) in dirs.iter().enumerate() {
         out[a] = edge_stats_scalar(src, src_stride, rec, rec_stride, x0, y0, x1, y1, da, db);
     }

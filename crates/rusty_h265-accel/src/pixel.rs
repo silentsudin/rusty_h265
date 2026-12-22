@@ -2082,6 +2082,11 @@ pub fn sad_u16_limit(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: 
         // only uses `vld1q_u16` on eight-sample chunks inside `0..w`.
         return unsafe { sad_u16_neon_limit(a, a_stride, b, b_stride, w, h, limit) };
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if w % 8 == 0 && crate::fits(a.len(), a_stride, h, w) && crate::fits(b.len(), b_stride, h, w) && crate::isa() == crate::Isa::Avx2 {
+        // SAFETY: AVX2 was detected and both footprints were checked.
+        return unsafe { crate::enc_x86::sad_limit(a.as_ptr(), a_stride, b.as_ptr(), b_stride, w, h, limit) };
+    }
     let mut sum = 0u32;
     for y in 0..h {
         for x in 0..w {
@@ -2108,6 +2113,15 @@ pub fn split_grad_8bit(src: &[u16], stride: usize, x0: usize, y0: usize, size: u
         // only loads inside that block (the horizontal vector chunks stop
         // before the last sample; the tail is scalar).
         return unsafe { split_grad_8bit_neon(src, stride, x0, y0, size, threshold) };
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if size >= 8 && size % 8 == 0 && crate::isa() == crate::Isa::Avx2 {
+        if let Some(block) = y0.checked_mul(stride).and_then(|o| o.checked_add(x0)).and_then(|o| src.get(o..)) {
+            if crate::fits(block.len(), stride, size, size) {
+                // SAFETY: AVX2 was detected and the block footprint was checked.
+                return unsafe { crate::enc_x86::split_grad(block.as_ptr(), stride, size, threshold) };
+            }
+        }
     }
     #[allow(unreachable_code)]
     {
@@ -2293,6 +2307,23 @@ mod split_grad_tests {
             }
         }
         (sum, (2 * size * (size - 1)) as u32, max, false)
+    }
+
+    #[test]
+    fn sad_matches_scalar_and_honours_limit() {
+        let mut st = 0x51ab_c0deu32;
+        for mask in [0xFF, 0x3FF, 0xFFFF] {
+            for (w, h) in [(4usize, 4usize), (8, 8), (16, 16), (24, 7), (32, 32), (20, 5)] {
+                let (sa, sb) = (w + 3, w + 9);
+                // Exactly the footprint: an over-read would leave the slice.
+                let a: Vec<u16> = (0..sa * (h - 1) + w).map(|_| (lcg(&mut st) >> 16) as u16 & mask).collect();
+                let b: Vec<u16> = (0..sb * (h - 1) + w).map(|_| (lcg(&mut st) >> 16) as u16 & mask).collect();
+                let want: u32 = (0..h).flat_map(|y| (0..w).map(move |x| (y, x))).map(|(y, x)| u32::from(a[y * sa + x].abs_diff(b[y * sb + x]))).sum();
+                assert_eq!(super::sad_u16(&a, sa, &b, sb, w, h), want, "{w}x{h}");
+                assert_eq!(super::sad_u16_limit(&a, sa, &b, sb, w, h, want), want, "{w}x{h} at the limit");
+                assert!(super::sad_u16_limit(&a, sa, &b, sb, w, h, want - 1) > want - 1, "{w}x{h} over the limit");
+            }
+        }
     }
 
     #[test]

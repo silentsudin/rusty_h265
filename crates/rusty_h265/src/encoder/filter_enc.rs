@@ -778,6 +778,11 @@ type SaoTileResult = (usize, usize, usize, usize, Vec<[SaoParams; 3]>);
 /// Per-CTB candidate chosen before the merge post-pass.
 type SaoLocal = ([SaoParams; 3], u64, u64, u64);
 
+/// Fewest CTBs worth a thread of their own in the local SAO search. One CTB takes
+/// on the order of 10 us, so a smaller share costs more to spawn than it saves:
+/// `--threads 64` used to start 64 threads per 720p picture for 15 CTBs each.
+const SAO_CTBS_PER_WORKER: usize = 96;
+
 pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8, threads: usize) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
@@ -864,8 +869,8 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
         }
         (chosen, y_sse, cb_sse, cr_sse)
     };
-    let local: Vec<SaoLocal> = if nthreads > 1 && nctb > 1 {
-        let nchunks = nthreads.min(nctb);
+    let local: Vec<SaoLocal> = if nthreads > 1 && nctb > SAO_CTBS_PER_WORKER {
+        let nchunks = nthreads.min(nctb.div_ceil(SAO_CTBS_PER_WORKER));
         let chunk = nctb.div_ceil(nchunks);
         let choose_ref = &choose_local;
         let ctbs: Vec<usize> = (0..nctb).collect();

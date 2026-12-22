@@ -23,6 +23,9 @@ mod mc_enc;
 mod picture;
 mod rate_control;
 mod residual_enc;
+mod stream;
+
+pub use stream::StreamEncoder;
 
 /// Rate-control / geometry parameters for one encoding session.
 #[derive(Clone, Debug, Copy)]
@@ -182,6 +185,8 @@ pub(crate) struct EncoderHeaders {
     pub refs: u32,
     /// Encoder worker budget (used for tile parallelism inside a picture).
     pub threads: u32,
+    /// Row-worker buffers recycled between pictures; clones share one pool.
+    pub scratch: std::sync::Arc<picture::ScratchPool>,
 }
 
 impl EncoderHeaders {
@@ -239,6 +244,7 @@ impl EncoderConfig {
             wpp: self.wpp,
             refs: if inter { self.refs.max(1) } else { 1 },
             threads: self.threads.max(1),
+            scratch: std::sync::Arc::default(),
         }
     }
 
@@ -527,6 +533,8 @@ pub struct Encoder {
     emitted_headers: bool,
     pending: Vec<Vec<u8>>,
     rc: RateControl,
+    /// Set by a [`StreamEncoder`] that is being dropped: stop at the next picture.
+    abandon: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Encoder {
@@ -538,6 +546,7 @@ impl Encoder {
             emitted_headers: false,
             pending: Vec::new(),
             rc: RateControl::new(rc_mode(&config), config.bitrate_kbps, config.fps_num, config.fps_den, config.qp, 0),
+            abandon: None,
         })
     }
 
@@ -559,6 +568,32 @@ impl Encoder {
             _ => 3 * h.width * h.height,
         };
         samples * if h.bit_depth_luma > 8 { 2 } else { 1 }
+    }
+
+    fn check_frame_len(&self, yuv: &[u8]) -> Result<()> {
+        let expect = self.frame_bytes_len();
+        if yuv.len() != expect {
+            return Err(crate::Error::invalid(if yuv.len() < expect {
+                "encoder: short input frame"
+            } else {
+                "encoder: trailing bytes after last plane"
+            }));
+        }
+        Ok(())
+    }
+
+    fn emit_headers_once(&mut self, out: &mut Vec<u8>) {
+        if !self.emitted_headers {
+            Self::write_headers(&self.headers, out);
+            self.emitted_headers = true;
+        }
+    }
+
+    fn check_abandoned(&self) -> Result<()> {
+        match &self.abandon {
+            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => Err(crate::Error::invalid("encoder: abandoned")),
+            _ => Ok(()),
+        }
     }
 
     /// Encode one planar picture. In the default all-intra single-threaded
@@ -583,14 +618,7 @@ impl Encoder {
             out.extend_from_slice(&nal);
             return Ok(());
         }
-        let expect = self.frame_bytes_len();
-        if yuv.len() != expect {
-            return Err(crate::Error::invalid(if yuv.len() < expect {
-                "encoder: short input frame"
-            } else {
-                "encoder: trailing bytes after last plane"
-            }));
-        }
+        self.check_frame_len(yuv)?;
         self.pending.push(yuv.to_vec());
         // Bound the buffer: inter chunks are one GOP; sequential ABR flushes
         // per picture; threaded all-intra batches two pictures per worker.
@@ -613,10 +641,7 @@ impl Encoder {
     /// sets have been written.
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
         self.flush_pending(out)?;
-        if !self.emitted_headers {
-            Self::write_headers(&self.headers, out);
-            self.emitted_headers = true;
-        }
+        self.emit_headers_once(out);
         Ok(())
     }
 
@@ -625,10 +650,7 @@ impl Encoder {
             return Ok(());
         }
         let frames = std::mem::take(&mut self.pending);
-        if !self.emitted_headers {
-            Self::write_headers(&self.headers, out);
-            self.emitted_headers = true;
-        }
+        self.emit_headers_once(out);
         let intra = self.config.intra_period == 1;
         let inter_frames: Vec<_> = if intra { Vec::new() } else { frames.iter().map(Vec::as_slice).collect() };
         if self.config.bitrate_kbps > 0 && self.config.two_pass {
@@ -752,7 +774,7 @@ impl Encoder {
         // Each active GOP has its own reference pool. Bound their combined
         // picture area to eight 720p pictures (at least one GOP always runs).
         let pixels = self.headers.coded_width * self.headers.coded_height;
-        let max_groups = if config.chroma_format_idc == 1 && config.bit_depth_luma == 8 && !config.wpp && config.tiles == 1 && self.headers.tile_rows_eff() == 1 {
+        let max_groups = if config.chroma_format_idc == 1 && !config.wpp && config.tiles == 1 && self.headers.tile_rows_eff() == 1 {
             // Bound concurrent picture area to eight 720p pictures. Do not
             // grow this allowance with the worker budget: at 64 workers on a
             // long clip, spreading the budget over more (thinner) GOPs
@@ -787,8 +809,10 @@ impl Encoder {
                 let mut handles = Vec::with_capacity(count);
                 for (i, group) in groups.by_ref().take(count).enumerate() {
                     let threads = (budget / count + usize::from(i < budget % count)) as u32;
+                    let scratch = std::sync::Arc::clone(&self.headers.scratch);
                     handles.push(scope.spawn(move || -> Result<Vec<u8>> {
                         let mut worker = Self::new(EncoderConfig { threads, ..config })?;
+                        worker.headers.scratch = scratch;
                         let mut bytes = Vec::new();
                         worker.encode_inter_chunk(group, &mut bytes, RcPhase::Single)?;
                         Ok(bytes)
@@ -811,6 +835,7 @@ impl Encoder {
         std::thread::scope(|scope| {
             let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>> = None;
             for (pos, job) in jobs.iter().enumerate() {
+                self.check_abandoned()?;
                 let qp = if job.kind == headers::SliceKind::I {
                     (self.headers.qp + I_QP_OFFSET).clamp(0, 51)
                 } else {
@@ -934,6 +959,7 @@ impl Encoder {
         let mut dpb: Vec<picture::RefPic> = Vec::new();
         let mut pos = 0usize;
         while pos < jobs.len() {
+            self.check_abandoned()?;
             let job = &jobs[pos];
             if job.kind == headers::SliceKind::B && parallel_b {
                 // A run of B pictures: all references are in the DPB already.

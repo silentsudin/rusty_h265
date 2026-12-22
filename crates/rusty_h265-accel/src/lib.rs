@@ -32,6 +32,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod deblock;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod enc_x86;
 pub mod fdct;
 pub mod intra;
 pub mod itx;
