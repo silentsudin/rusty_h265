@@ -10,6 +10,21 @@
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 use std::arch::aarch64::*;
 
+/// 32x32 forward DCT into `coef` (`coef[k*32+l]`). Returns `false` when no
+/// SIMD kernel applies and the scalar path should run.
+pub fn fdct32(res: &[i32], coef: &mut [i32]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::isa() == crate::Isa::Avx2 {
+        if let (Some(res), Some(coef)) = (res.first_chunk::<1024>(), coef.first_chunk_mut::<1024>()) {
+            // SAFETY: AVX2 was detected; the array types carry the lengths.
+            unsafe { crate::enc_x86::fdct32(res, coef) };
+            return true;
+        }
+    }
+    let _ = (res, coef);
+    false
+}
+
 /// 8x8 forward DCT (`kind == Dct`) in place into `coef` (`coef[k*8+l]`).
 /// Returns `false` when no SIMD kernel applies and the scalar path should run.
 pub fn fdct8(res: &[i32], coef: &mut [i32]) -> bool {
@@ -401,6 +416,18 @@ mod tests {
             let mut coef = [0i32; 256];
             if fdct16(&res, &mut coef) {
                 assert_eq!(coef.to_vec(), reference(&res, 16));
+            }
+        }
+    }
+
+    #[test]
+    fn fdct32_matches_reference() {
+        let mut st = 0x0bad_cafeu32;
+        for _ in 0..4 {
+            let res: Vec<i32> = (0..1024).map(|_| (lcg(&mut st) % 8191) as i32 - 4095).collect();
+            let mut coef = [0i32; 1024];
+            if fdct32(&res, &mut coef) {
+                assert_eq!(coef.to_vec(), reference(&res, 32));
             }
         }
     }

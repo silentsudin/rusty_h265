@@ -44,7 +44,7 @@ pub(crate) trait BinSink {
 /// Mirrors the decoder: mode-based scan selection applies to 4x4 blocks and to
 /// 8x8 luma blocks, and to 8x8 chroma blocks only in 4:4:4 (`chroma_array_type
 /// == 3`), where the decoder's range-extension instantiation is active.
-fn scan_index(log2: usize, c_idx: usize, pred_mode_intra: u8, chroma_format_idc: u8) -> usize {
+pub(super) fn scan_index(log2: usize, c_idx: usize, pred_mode_intra: u8, chroma_format_idc: u8) -> usize {
     let enabled = log2 == 2 || (log2 == 3 && (c_idx == 0 || chroma_format_idc == 3));
     if !enabled {
         return 0;

@@ -22,7 +22,7 @@ pub(crate) struct FilterCell {
     pub pred_mode: u8,
     /// Luma coded-block flag (`nz`).
     pub nz: u8,
-    /// Slice `QpY` (`0..=51`).
+    /// Actual `QpY` (`0..=51`).
     pub qp_y: i8,
     /// Unique leaf-CU id: an edge is a CU/TU boundary iff the ids differ.
     pub cu_id: u32,
@@ -44,8 +44,6 @@ pub(crate) struct EncFilterInfo<'a> {
     pub height: usize,
     /// Per-4×4 decisions, `w4 * h4`, row-major.
     pub cells: &'a [FilterCell],
-    /// Slice `QP_Y`.
-    pub qp: i32,
     /// Whether deblocking is enabled for the slice.
     pub deblock: bool,
     /// Whether `slice_sao_luma_flag` is set.
@@ -102,7 +100,6 @@ pub(crate) fn build_state(sps: &Sps, pps: &Pps, info: &EncFilterInfo<'_>) -> Pic
         for x4 in 0..w4 {
             let i = y4 * w4 + x4;
             let fc = &info.cells[i];
-            debug_assert_eq!(i32::from(fc.qp_y), info.qp, "FilterCell qp_y must be the slice QP");
             let pred_mode = if fc.pred_mode == 0 { PRED_INTRA } else { PRED_INTER };
             st.cell[i] = Cell {
                 pred_mode,
@@ -783,7 +780,17 @@ type SaoLocal = ([SaoParams; 3], u64, u64, u64);
 /// `--threads 64` used to start 64 threads per 720p picture for 15 CTBs each.
 const SAO_CTBS_PER_WORKER: usize = 96;
 
-pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pps: &Pps, lambda: f64, tile_id: &[u32], slice_addr: &[i32], edge_aux: u8, threads: usize) -> Vec<[SaoParams; 3]> {
+pub(crate) fn select_sao(
+    src: &[Plane; 3],
+    deblocked: &[Plane; 3],
+    sps: &Sps,
+    pps: &Pps,
+    lambda: &(dyn Fn(usize) -> f64 + Sync),
+    tile_id: &[u32],
+    slice_addr: &[i32],
+    edge_aux: u8,
+    threads: usize,
+) -> Vec<[SaoParams; 3]> {
     let ctb_size = 1usize << sps.log2_ctb_size;
     let ctb_w = sps.pic_width_in_ctbs as usize;
     let ctb_h = sps.pic_height_in_ctbs as usize;
@@ -803,6 +810,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
     // the SAO search (band histograms plus all edge classes), and it is
     // independent even for tile-free pictures (B streams).
     let choose_local = |rx: usize, ry: usize| -> SaoLocal {
+        let lambda = lambda(ry * ctb_w + rx);
         let mut chosen = [SaoParams::default(); 3];
         let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
             let (sx, sy) = if c == 0 {
@@ -901,6 +909,7 @@ pub(crate) fn select_sao(src: &[Plane; 3], deblocked: &[Plane; 3], sps: &Sps, pp
     // the locally selected parameters, the left CTB's final parameters
     // (merge_left: one bin) and the upper CTB's (merge_up: two bins).
     let merge = |rx: usize, ry: usize, left_nb: Option<[SaoParams; 3]>, up_nb: Option<[SaoParams; 3]>, (chosen, y_sse, cb_sse, cr_sse): SaoLocal| -> [SaoParams; 3] {
+        let lambda = lambda(ry * ctb_w + rx);
         let bounds = |c: usize| -> Option<(usize, usize, usize, usize)> {
             let (sx, sy) = if c == 0 {
                 (0usize, 0usize)
@@ -1295,7 +1304,6 @@ mod tests {
             width: w,
             height: h,
             cells: &cells,
-            qp: 26,
             deblock: true,
             sao_luma: false,
             sao_chroma: false,
@@ -1377,7 +1385,6 @@ mod tests {
                 width: w,
                 height: h,
                 cells: &cells,
-                qp: 26,
                 deblock: true,
                 sao_luma: false,
                 sao_chroma: false,
@@ -1477,7 +1484,6 @@ mod tests {
             width: w,
             height: h,
             cells: &cells,
-            qp: 26,
             deblock: true,
             sao_luma: true,
             sao_chroma: true,
@@ -1588,7 +1594,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, &|_| 0.0, &[], &[], 4, 1);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1607,7 +1613,6 @@ mod tests {
             width: w,
             height: h,
             cells: &cells,
-            qp: 26,
             deblock: false,
             sao_luma: true,
             sao_chroma: true,
@@ -1650,7 +1655,7 @@ mod tests {
                 }
             }
         }
-        let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
+        let sel = select_sao(&src, &deblocked, &sps, &pps, &|_| 0.0, &[], &[], 4, 1);
         assert_eq!(sel.len(), 2);
         for (rs, p) in sel.iter().enumerate() {
             assert_legal_sao(p, cf, bd, bd);
@@ -1669,7 +1674,6 @@ mod tests {
             width: w,
             height: h,
             cells: &cells,
-            qp: 26,
             deblock: false,
             sao_luma: true,
             sao_chroma: true,
@@ -1711,7 +1715,7 @@ mod tests {
                         }
                     }
                 }
-                let sel = select_sao(&src, &deblocked, &sps, &pps, 0.0, &[], &[], 4, 1);
+                let sel = select_sao(&src, &deblocked, &sps, &pps, &|_| 0.0, &[], &[], 4, 1);
                 assert_eq!(sel.len(), 2);
                 for p in &sel {
                     assert_legal_sao(p, cf, bd, bd);
@@ -1721,7 +1725,6 @@ mod tests {
                     width: w,
                     height: h,
                     cells: &cells,
-                    qp: 26,
                     deblock: true,
                     sao_luma: true,
                     sao_chroma: cf != 0,

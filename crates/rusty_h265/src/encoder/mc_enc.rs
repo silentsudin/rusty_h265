@@ -448,6 +448,15 @@ pub(crate) fn luma_predict_sad(src: &Plane, rp: [Option<&[Plane; 3]>; 2], motion
     })
 }
 
+/// Luma prediction of one block into a caller-owned `n * n` buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_luma_into(rp: [Option<&[Plane; 3]>; 2], motion: &McMotion, weights: Option<&McWeights<'_>>, x: usize, y: usize, n: usize, bit_depth_luma: u8, out: &mut [u16]) {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        predict_component(rp, 0, x, y, n, n, motion, weights, 0, 0, bit_depth_luma, false, &mut scratch, out);
+    });
+}
+
 pub(crate) fn luma_sad(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u32 {
     let mut sad = 0u32;
     for yy in 0..n {

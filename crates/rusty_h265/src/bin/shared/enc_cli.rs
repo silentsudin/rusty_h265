@@ -23,6 +23,7 @@ fn usage(prog: &str) {
     eprintln!("  --[no-]tmvp               temporal motion vector prediction (default on)");
     eprintln!("  --[no-]loop-filter        encoder deblocking filter (default on)");
     eprintln!("  --[no-]sao                encoder sample-adaptive offset (default on)");
+    eprintln!("  --[no-]adaptive-qp        finer quantiser for blocks later pictures reuse (default on)");
     eprintln!("  --tiles N                 tile columns, N=1 off (default 1); with --threads N tiles encode in parallel");
     eprintln!("  --tile-rows N             tile rows (default 0 = same as --tiles, a square grid)");
     eprintln!("  --wpp                     wavefront row substreams (requires --tiles 1)");
@@ -98,6 +99,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
     let mut wpp = false;
     let mut two_pass = false;
     let mut cbr = false;
+    let mut adaptive_qp = true;
     let mut help = false;
     let mut i = 1usize;
     // Skip the mode word / flag at position 1.
@@ -237,6 +239,8 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
             "--wpp" => wpp = true,
             "--two-pass" => two_pass = true,
             "--cbr" => cbr = true,
+            "--adaptive-qp" => adaptive_qp = true,
+            "--no-adaptive-qp" => adaptive_qp = false,
             "--isa" => {
                 let _ = take_value(&mut i, inline);
             }
@@ -308,6 +312,7 @@ fn run(args: &[String], prog: &str, invoke_mode: bool) {
         wpp,
         two_pass,
         cbr,
+        adaptive_qp,
     };
     if let Err(e) = cfg.validate() {
         eprintln!("{prog}: {e}");

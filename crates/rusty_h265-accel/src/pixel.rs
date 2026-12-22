@@ -2099,6 +2099,59 @@ pub fn sad_u16_limit(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: 
     sum
 }
 
+/// Sum of absolute Hadamard-transformed differences over the 8x8 blocks of a
+/// `w x h` area (multiples of eight), each block scaled to the size of a SAD.
+///
+/// # Panics
+/// When a slice does not cover its footprint.
+pub fn satd8_u16(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize, bit_depth: u8) -> u32 {
+    assert!(w % 8 == 0 && h % 8 == 0 && crate::fits(a.len(), a_stride, h, w) && crate::fits(b.len(), b_stride, h, w));
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if bit_depth <= 10 && crate::isa() == crate::Isa::Avx2 {
+        // SAFETY: AVX2 was detected, both footprints were checked, and samples
+        // have at most ten bits.
+        return unsafe { crate::enc_x86::satd8(a.as_ptr(), a_stride, b.as_ptr(), b_stride, w, h) };
+    }
+    let _ = bit_depth;
+    let mut total = 0u32;
+    for by in (0..h).step_by(8) {
+        for bx in (0..w).step_by(8) {
+            let mut m = [[0i32; 8]; 8];
+            for (y, row) in m.iter_mut().enumerate() {
+                let s = &a[(by + y) * a_stride + bx..][..8];
+                let p = &b[(by + y) * b_stride + bx..][..8];
+                for x in 0..8 {
+                    row[x] = i32::from(s[x]) - i32::from(p[x]);
+                }
+            }
+            hadamard8(&mut m);
+            let mut t = [[0i32; 8]; 8];
+            for (y, row) in m.iter().enumerate() {
+                for x in 0..8 {
+                    t[x][y] = row[x];
+                }
+            }
+            hadamard8(&mut t);
+            let sum: u32 = t.iter().flatten().map(|v| v.unsigned_abs()).sum();
+            total += (sum + 2) >> 2;
+        }
+    }
+    total
+}
+
+/// Hadamard transform down the columns, eight lanes at a time.
+fn hadamard8(m: &mut [[i32; 8]; 8]) {
+    for half in [4usize, 2, 1] {
+        for i in (0..8).filter(|i| i & half == 0) {
+            let (a, b) = (m[i], m[i + half]);
+            for x in 0..8 {
+                m[i][x] = a[x] + b[x];
+                m[i + half][x] = a[x] - b[x];
+            }
+        }
+    }
+}
+
 /// Sum, count and maximum of horizontal+vertical neighbour absolute
 /// differences for an 8-bit `size x size` luma block, used by the encoder's
 /// quadtree split test. `over` is true once a processed row's maximum exceeds
@@ -2324,6 +2377,28 @@ mod split_grad_tests {
                 assert!(super::sad_u16_limit(&a, sa, &b, sb, w, h, want - 1) > want - 1, "{w}x{h} over the limit");
             }
         }
+    }
+
+    #[test]
+    fn satd_matches_scalar() {
+        let mut st = 0x7711_0042u32;
+        for (depth, extreme) in [(8u8, false), (10, false), (10, true)] {
+            let max = (1u32 << depth) - 1;
+            for (w, h) in [(8usize, 8usize), (16, 16), (24, 8), (32, 32), (64, 64)] {
+                let (sa, sb) = (w + 3, w + 9);
+                let mut sample = || {
+                    let v = lcg(&mut st) >> 16;
+                    (if extreme { (v & 1) * max } else { v & max }) as u16
+                };
+                let a: Vec<u16> = (0..sa * (h - 1) + w).map(|_| sample()).collect();
+                let b: Vec<u16> = (0..sb * (h - 1) + w).map(|_| sample()).collect();
+                // Twelve bits always takes the scalar path.
+                assert_eq!(super::satd8_u16(&a, sa, &b, sb, w, h, depth), super::satd8_u16(&a, sa, &b, sb, w, h, 12), "{w}x{h}");
+            }
+        }
+        // The largest possible coefficient.
+        let (a, b) = ([1023u16; 64], [0u16; 64]);
+        assert_eq!(super::satd8_u16(&a, 8, &b, 8, 8, 8, 10), 1023 * 16);
     }
 
     #[test]

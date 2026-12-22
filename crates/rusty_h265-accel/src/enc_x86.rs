@@ -377,3 +377,150 @@ pub fn fdct16(res: &[i32; 256], coef: &mut [i32; 256]) {
     dct16_pass(res, &mut tmp);
     dct16_pass(&tmp, coef);
 }
+
+/// Eight 8-point Hadamard transforms down the columns, minus the last
+/// butterfly, whose two outputs `a + b` and `a - b` are left paired.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn hadamard_cols<const LAST: bool>(m: &mut [__m256i; 8]) {
+    for half in [4usize, 2, 1] {
+        if half == 1 && !LAST {
+            break;
+        }
+        for i in (0..8).filter(|i| i & half == 0) {
+            let (a, b) = (m[i], m[i + half]);
+            m[i] = _mm256_add_epi16(a, b);
+            m[i + half] = _mm256_sub_epi16(a, b);
+        }
+    }
+}
+
+/// SATD of 8x8 blocks, two at a time: `sum((sum(|H d H|) + 2) >> 2)`.
+///
+/// # Safety
+/// `w` and `h` are multiples of eight, both footprints are readable, and every
+/// difference fits eleven signed bits (samples of at most ten bits).
+#[target_feature(enable = "avx2")]
+pub unsafe fn satd8(a: *const u16, a_stride: usize, b: *const u16, b_stride: usize, w: usize, h: usize) -> u32 {
+    let one = _mm256_set1_epi16(1);
+    let mut total = 0u32;
+    for y in (0..h).step_by(8) {
+        let mut x = 0;
+        while x < w {
+            let wide = x + 16 <= w;
+            let mut m = [_mm256_setzero_si256(); 8];
+            for (i, r) in m.iter_mut().enumerate() {
+                // SAFETY: `y + i < h` and the chunk ends at or before `w`.
+                let (va, vb) = unsafe { (load(a.add((y + i) * a_stride + x), wide), load(b.add((y + i) * b_stride + x), wide)) };
+                *r = _mm256_sub_epi16(va, vb);
+            }
+            // 11 bits grow to 14 here, and to 16 over the next two stages.
+            hadamard_cols::<true>(&mut m);
+            let mut t = m;
+            for i in 0..4 {
+                t[i] = _mm256_unpacklo_epi16(m[2 * i], m[2 * i + 1]);
+                t[i + 4] = _mm256_unpackhi_epi16(m[2 * i], m[2 * i + 1]);
+            }
+            let mut u = t;
+            for g in [0, 4] {
+                u[g] = _mm256_unpacklo_epi32(t[g], t[g + 1]);
+                u[g + 1] = _mm256_unpackhi_epi32(t[g], t[g + 1]);
+                u[g + 2] = _mm256_unpacklo_epi32(t[g + 2], t[g + 3]);
+                u[g + 3] = _mm256_unpackhi_epi32(t[g + 2], t[g + 3]);
+            }
+            let mut v = [
+                _mm256_unpacklo_epi64(u[0], u[2]),
+                _mm256_unpackhi_epi64(u[0], u[2]),
+                _mm256_unpacklo_epi64(u[1], u[3]),
+                _mm256_unpackhi_epi64(u[1], u[3]),
+                _mm256_unpacklo_epi64(u[4], u[6]),
+                _mm256_unpackhi_epi64(u[4], u[6]),
+                _mm256_unpacklo_epi64(u[5], u[7]),
+                _mm256_unpackhi_epi64(u[5], u[7]),
+            ];
+            hadamard_cols::<false>(&mut v);
+            // |a + b| + |a - b| = 2 max(|a|, |b|).
+            let mut acc = _mm256_setzero_si256();
+            for i in [0, 2, 4, 6] {
+                let m = _mm256_max_epi16(_mm256_abs_epi16(v[i]), _mm256_abs_epi16(v[i + 1]));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(m, one));
+            }
+            let half = |v: __m128i| {
+                let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4e>(v));
+                _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32::<0xb1>(v))) as u32
+            };
+            total += (half(_mm256_castsi256_si128(acc)) + 1) >> 1;
+            total += (half(_mm256_extracti128_si256::<1>(acc)) + 1) >> 1;
+            x += if wide { 16 } else { 8 };
+        }
+    }
+    total
+}
+
+/// Odd rows of the 32-point DCT, first half of the columns.
+const ODD32: [[i32; 16]; 16] = {
+    const B: [i32; 33] = [
+        64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0,
+    ];
+    let mut m = [[0; 16]; 16];
+    let mut k = 0;
+    while k < 16 {
+        let mut n = 0;
+        while n < 16 {
+            let a = (2 * n + 1) * (2 * k + 1) % 128;
+            m[k][n] = if a <= 32 {
+                B[a]
+            } else if a <= 64 {
+                -B[64 - a]
+            } else if a <= 96 {
+                -B[a - 64]
+            } else {
+                B[128 - a]
+            };
+            n += 1;
+        }
+        k += 1;
+    }
+    m
+};
+
+/// Column transform of a 32x32 block, written out transposed.
+#[target_feature(enable = "avx2")]
+fn dct32_pass(src: &[i32; 1024], dst: &mut [i32; 1024]) {
+    for col in 0..4 {
+        let mut s = [_mm256_setzero_si256(); 16];
+        let mut a = s;
+        for i in 0..16 {
+            // SAFETY: `8 * col + 8 <= 32`: inside rows `i` and `31 - i`.
+            let (p, q) = unsafe {
+                (
+                    _mm256_loadu_si256(src.as_ptr().add(i * 32 + 8 * col).cast()),
+                    _mm256_loadu_si256(src.as_ptr().add((31 - i) * 32 + 8 * col).cast()),
+                )
+            };
+            s[i] = _mm256_add_epi32(p, q);
+            a[i] = _mm256_sub_epi32(p, q);
+        }
+        let even = dct16(&s);
+        let mut y = [_mm256_setzero_si256(); 32];
+        for i in 0..16 {
+            y[2 * i] = even[i];
+            y[2 * i + 1] = dot(&a, &ODD32[i]);
+        }
+        for part in 0..4 {
+            let mut q = [_mm256_setzero_si256(); 8];
+            q.copy_from_slice(&y[8 * part..8 * part + 8]);
+            for (v, row) in transpose8(&q).iter().zip(dst.chunks_exact_mut(32).skip(8 * col)) {
+                // SAFETY: `8 * part + 8 <= 32`, the row's length.
+                unsafe { _mm256_storeu_si256(row.as_mut_ptr().add(8 * part).cast(), *v) };
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub fn fdct32(res: &[i32; 1024], coef: &mut [i32; 1024]) {
+    let mut tmp = [0i32; 1024];
+    dct32_pass(res, &mut tmp);
+    dct32_pass(&tmp, coef);
+}

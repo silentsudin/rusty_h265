@@ -305,7 +305,7 @@ On the encoding side (see [Encoding](#encoding)):
   control. Rate-control feedback and P-picture references stay in coding order.
 - **Output:** Annex-B VPS/SPS/PPS, one slice NAL per picture (or one per tile
   when tiled) — IDR_W_RADL for I, TRAIL_R for P/B. Still out of scope in the
-  encoder: full RDO mode/partition search, transform skip/PCM, strict VBV
+  encoder: rectangular partitions, transform skip/PCM, strict VBV
   conformance and encoder-side long-term references.
 
 ## Install
@@ -422,24 +422,25 @@ on 16 cores versus ~490 fps for one decoder on the same content.
 Each picture is one slice (or, with `tiles > 1`, one independent slice segment
 per tile) with 32x32 CTUs and an adaptive 32/16/8 CU quadtree, 2Nx2N
 prediction, DCT up to 32x32, 4x4 `NxN` intra partitions with DST-VII, and
-CABAC-coded residuals. Intra pictures try all 35 luma / 5 chroma intra modes
-(SATD-ranked, RD-tried; 4x4 `NxN` trials per PU); P/B slices add merge and AMVP candidates,
-quarter-luma sub-pel motion compensation, up to four references per list,
-explicit weighted prediction, temporal MVP, uni- and bi-predictive B CUs, and
-skip mode. Motion search prunes AMVP work when merge is already good and skips
-intra trials on low-residual inter leaves; a sampled luma-gradient probe
-switches high-detail frames to the thorough profile (full search, all inter
-candidates, four references, no intra trials in inter leaves). Constant-QP
-inter encoding uses I-frame QP `-2` and B-frame QP `+2`, a 400-permille
-quantiser rounding offset and a `1.5x` intra lambda, all tuned against x265
-medium on the benchmark clips. In-loop deblocking and sample-adaptive offset
+CABAC-coded residuals. The quadtree and all modes are chosen by
+rate-distortion cost, with bits counted by the real syntax writers on live CABAC
+state and rate-distortion optimised quantisation. P/B slices add merge and AMVP
+candidates, quarter-luma sub-pel motion compensation, up to four references per
+list, explicit weighted prediction, temporal MVP, uni- and bi-predictive B CUs,
+and skip mode; B pictures form a pyramid. A lookahead over each GOP gives blocks
+that later pictures are predicted from a finer QP. Against stock x265 medium on
+ten natural clips the result is 23-29% smaller at equal PSNR, SSIM or VMAF
+([method and results](docs/experiments/encoder-compression.md)). Without the
+lookahead (`--no-adaptive-qp`), constant-QP
+inter encoding uses I-frame QP `-3` and B-frame QP `+2` to `+4` by pyramid level.
+In-loop deblocking and sample-adaptive offset
 (SAO) are applied to the reconstructed picture; SAO parameters are selected
 per CTU against the source in a first encoding pass and signalled in a second;
 the first pass's leaf decisions and reconstruction are cached and replayed for
 the SAO pass, and SAO parameters are RD-selected with left/up merge reuse. On
 multi-threaded tile-free encodes the first pass runs as a wavefront of row
 workers and the final CABAC syntax pass replays those decisions in raster
-order, preserving the exact single-threaded bitstream. `wpp` instead emits
+order, giving the same bitstream for every thread count. `wpp` instead emits
 actual wavefront row substreams for decoder-side parallelism. Rate control
 offers constant QP, feedback ABR, two-pass ABR and CBR/VBV. `tiles` splits a
 picture into a `tiles` x `tile_rows` grid (or N x N when `tile_rows = 0`) of
@@ -490,7 +491,7 @@ use rusty_h265::encoder::{encode_all, Encoder, EncoderConfig};
 let mut cfg = EncoderConfig { width: 640, height: 360, qp: 26, ..Default::default() };
 // Inter + rate control + threads + tiles:
 cfg.intra_period = 30;
-cfg.b_frames = 2;          // requires intra_period >= b_frames + 2
+cfg.b_frames = 7;          // B pyramid: 3 or 7 compress best; requires intra_period >= b_frames + 2
 cfg.refs = 2;              // references per list, 1..=4
 cfg.tiles = 2;             // 2x2 tile grid, one slice NAL per tile
 cfg.tile_rows = 0;         // 0 mirrors `tiles`; set e.g. 2 for a 4x2 grid
@@ -517,12 +518,10 @@ enc.finish(&mut out)?;
 true), `loop_filter` (default true), `sao` (default true), `tiles` (default 1,
 1..=8 columns), `tile_rows` (default 0 = mirror `tiles`, 1..=8 rows),
 `wpp` (default false, requires `tiles = 1` and `tile_rows = 0`),
-`two_pass` (default false) and `cbr` (default false). Every field is validated up front; `Encoder::frame_bytes_len()` returns
-the raw byte size of one input frame. On low-detail 8-bit 4:2:0 B streams the
-encoder internally caps the B reference lists (and their anchors) to one
-reference even when `refs` is larger; the benchmark harness passes `--refs 4`
-to match the high-detail profile's capability against x265 medium's three
-references.
+`two_pass` (default false), `cbr` (default false) and `adaptive_qp` (default
+true: per-block QP from the GOP lookahead, for inter GOPs at constant QP). Every
+field is validated up front; `Encoder::frame_bytes_len()` returns the raw byte
+size of one input frame.
 
 The encoder reconstructs each picture through the decoder's own prediction,
 dequantisation, inverse-transform and in-loop-filter code. The encoder's

@@ -28,11 +28,12 @@ fit together.
 | `tiles` | 1 | 1 = off; N=2..=4 = uniform N x N tile grid (one slice per tile) |
 | `two_pass` | false | two-pass rate-control analysis (needs `bitrate_kbps > 0`) |
 | `cbr` | false | CBR/VBV leaky-bucket rate control (needs `bitrate_kbps > 0`) |
+| `adaptive_qp` | true | per-block QP from the GOP lookahead (inter GOPs at constant QP) |
 
 `EncoderConfig::headers()` produces `EncoderHeaders`, the same shared config
 plus `coded_width/coded_height` (rounded up to multiples of 8), `inter_coding`,
-`max_num_reorder_pics = b_frames` and
-`max_dec_pic_buffering_minus1 = reorder ? b_frames + 1 : 1`.
+and the DPB size and reorder depth that `dpb_needs` finds by running the output
+process over the planned GOP.
 
 Raw input is planar YUV: 8-bit frames use `u8`; 10/12-bit frames use
 little-endian `u16`. `frame_bytes_len()` reports the size. The coded picture is
@@ -54,14 +55,17 @@ IDR_W_RADL (19) for I and TRAIL_R (1) for P/B; `slice_qp_delta = frame_qp - 26`.
 
 ## GOP scheduling and streaming (`mod.rs`)
 
-`plan_gop(len, b_frames)` returns pictures in coding order with their
-reference display positions: all-intra `I, I, ...`; `b_frames == 0` an I/P
-chain; `b_frames > 0` anchors with B runs and a trailing P chain. Local POC is
-the display offset inside the GOP. P/B slice headers code an in-slice
-short-term RPS; L0/L1 are the active past/future references and `refs`
-pictures per list are kept live through the RPS. `live_displays` lists every
-already-coded picture a later job in the chunk references so it stays marked
-in the DPB; the DPB is pruned after each job/run.
+`plan_gop(len, b_frames, refs)` returns pictures in coding order with their
+reference display positions. Anchors follow every `b_frames + 1` pictures; the
+B pictures between two anchors form a pyramid whose middle picture is coded
+first and referenced by both halves. Local POC is the display offset inside the
+GOP. P/B slice headers code an in-slice short-term RPS; `live_displays` lists
+every already-coded picture a later job references so it stays marked in the DPB.
+
+`lookahead.rs` estimates on half-size pictures how much of each 16x16 block is
+taken from its references, accumulates that backwards in coding order, and turns
+"how much later content depends on this block" plus local activity into a QP
+offset per block.
 
 `Encoder` buffers frames into GOP chunks of `intra_period`. All-intra output
 flushes in batches for threading (per picture under rate control); `finish`
@@ -77,14 +81,25 @@ Shared types: `Plane` from `crate::frame`; intra prediction from `crate::intra`;
 with 0/1/2 for I/P/B; residual syntax from `residual_enc`.
 
 Fixed tools: CTU 32, min CU 8, max CU 32, 2Nx2N partitions, one TU per CU,
-DCT up to 32x32. Quadtree split is an activity/edge heuristic; nodes crossing
-the coded edge split by inference. Syntax follows the decoder's
-`coding_quadtree`/`coding_unit` paths, including `split_cu_flag` and
+DCT up to 32x32, 16x16 quantisation groups when `adaptive_qp` is on. Syntax
+follows the decoder's `coding_quadtree`/`coding_unit` paths, including
+`split_cu_flag` and
 `CTX_CU_SKIP` neighbour contexts from per-4x4 maps.
+
+### Decisions (`picture/decide.rs`, `rdoq.rs`)
+
+Every comparison is distortion plus lambda times bits. The bits come from the
+real `emit_*` writers on a `CabacEncoder` in counting mode, which adapts its
+contexts but writes nothing. Leaves and split markers are cached in coding order
+and replayed by the pass that writes the stream. A single slice always decides in
+wavefront order, whatever the thread count, because decisions depend on context
+state. `QpTrack` mirrors the decoder's QP prediction; the QP of a CU without
+residual is only known in final coding order, so `actual_qps` derives the map the
+deblocking filter needs from the cached leaves.
 
 ### Intra
 
-- 35 luma modes (SAD preselection, residual RDO on the best four); five
+- 35 luma modes (coarse-to-fine by SATD, full trials of the best two or three); five
   chroma choices (DM, planar, DC, H, V with 4:2:2 mode mapping and filtered
   chroma prediction for 4:4:4).
 - 4:2:2 chroma is two stacked square blocks per CU; reconstruction and
@@ -98,8 +113,7 @@ the coded edge split by inference. Syntax follows the decoder's
   chroma interpolation (`mc_enc::predict_block`), clamped reference sampling
   covering the full picture. For tiles the source/residual coordinates are
   tile-local while MC samples the reference at global `gx0 + x`, `gy0 + y`.
-- Up to four references per list; up to two merge candidates (luma SAD
-  ranked), AMVP candidates from the decoder's neighbour rules, per-list MV
+- Up to four references per list; merge candidates ranked by SATD, AMVP candidates from the decoder's neighbour rules, per-list MV
   search starting from AMVP predictors, and uni-L0 / uni-L1 / bi-predictive B
   evaluation. Merge list mirrors the decoder (A1, B1, B0, A0, B2, temporal,
   combined bipred, zeros to five).
@@ -145,10 +159,9 @@ encoder keeps the first deblocked reconstruction and applies SAO once for
 the reference picture. The 4:4:4 path retains the original final deblock and
 SAO from replay. Parallel row reassembly rebuilds chroma at the format's
 width (full width in 4:4:4), so threaded 4:4:4 matches the sequential path.
-B pictures in the current GOP plan never become references, so after syntax
-selection their final filtered pixels can be discarded. The reconstruction
-test entry point still produces the complete filtered picture for comparison
-with decoder output.
+Pictures nobody refers to skip the final filter pass. The reconstruction test
+entry point still produces the complete filtered picture for comparison with
+decoder output.
 
 ### Rate control (`rate_control.rs`)
 
@@ -182,8 +195,7 @@ disables B-picture parallelism for determinism.
   long 250-frame GOP clips, spreading 64 workers over 10-32 groups measured
   6-13% slower than eight groups, because the machine is already saturated
   at eight groups and the thinner groups raise total CPU work and memory.
-  A B-mode GOP already has picture-level parallelism (its
-  B pictures run together and overlap the next anchor), so two workers per
+  A B-mode GOP already has picture-level parallelism, so two workers per
   GOP balance better than one worker per GOP; two workers or fewer still
   run one GOP at a time. The caller joins groups in input order, with one
   parameter-set prefix for the entire stream.
@@ -192,16 +204,11 @@ disables B-picture parallelism for determinism.
   over when there are fewer frames than workers. Frame workers do not
   inherit the full thread count again, so the budget does not multiply
   into frames x rows threads.
-- Within a GOP, B pictures can run alongside each other and the next
-  anchor when their references are ready; that overlap also applies to a
-  two-worker group, where the calling worker encodes the next anchor while
-  the B pictures run. Row and tile workers can nest inside picture workers,
-  so the thread setting is not an OS thread cap.
-- With at least three workers, unweighted single-tile 8-bit 4:2:0 P-only
-  constant-QP streams using SAO and no output WPP reserve a worker for
-  replay. The next picture can use the filtered reference and motion field
-  immediately. A scoped worker retains the references needed by the prior
-  picture until replay completes. Only one NAL is pending.
+- Within a constant-QP GOP (`encode_planned`) up to six workers take pictures in
+  coding order as soon as their references are ready. A picture is published to
+  its dependants once reconstructed; its bits are written afterwards by the same
+  worker. Row and tile workers nest inside picture workers, so the thread
+  setting is not an OS thread cap.
 - Rate control keeps the original feedback order. All-intra frames and
   independent tiles retain their existing parallel paths.
 
@@ -216,10 +223,4 @@ disables B-picture parallelism for determinism.
 - `cargo test -p rusty_h265 --test encoder --release`: end-to-end library/CLI
   round trips (4:2:2, P/B reordering, threading bit-identity, streaming vs
   `encode_all`, ABR target tracking, CLI inter/bitrate flags, ffmpeg decode).
-- On an M3 Max, a 1280x720 30-frame `testsrc2` clip at QP 26 with the current
-  defaults: all-intra 1 thread 5.23 s / 883,614 B / 50.18 dB, 4x4 tiles +
-  8 threads 0.57 s / 911,966 B; P-only 2.44 s / 636,706 B / 50.33 dB (8T tiles
-  1.19 s); B(2) 2.61 s / 648,585 B / 50.28 dB (8T tiles 0.96 s). See the root
-  README for the QP-sweep BD-rate comparison against stock x265 4.1 medium
-  (testsrc2 1T: -1.22% all-intra, -0.59% P, +1.71% B; 8T: +1.90/+3.84/+9.66%;
-  mandelbrot 1T inter remains +21-25% and is the main open compression gap).
+- Compression: `docs/experiments/encoder-compression.md`.

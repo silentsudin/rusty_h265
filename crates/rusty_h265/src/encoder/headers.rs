@@ -299,7 +299,10 @@ fn write_pps(h: &EncoderHeaders, w: &mut BitWriter) {
     w.write_se(0); // init_qp_minus26: pps.init_qp = 26
     w.write_bit(0); // constrained_intra_pred_flag
     w.write_bit(0); // transform_skip_enabled_flag
-    w.write_bit(0); // cu_qp_delta_enabled_flag
+    w.write_bit(u32::from(h.adaptive_qp)); // cu_qp_delta_enabled_flag
+    if h.adaptive_qp {
+        w.write_ue(1); // diff_cu_qp_delta_depth: 16x16 quantisation groups
+    }
     w.write_se(0); // pps_cb_qp_offset
     w.write_se(0); // pps_cr_qp_offset
     w.write_bit(0); // pps_slice_chroma_qp_offsets_present_flag
@@ -700,6 +703,7 @@ mod tests {
             tiles: 1,
             tile_rows: 0,
             wpp: false,
+            adaptive_qp: false,
             refs: 1,
             threads: 1,
             scratch: std::sync::Arc::default(),

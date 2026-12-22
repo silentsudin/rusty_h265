@@ -8,6 +8,14 @@ All notable changes to `rusty_h265` are documented here. The format follows
 
 ### Added
 
+- **Encoder compression: 23-29% smaller than stock x265 medium** at equal PSNR,
+  SSIM or VMAF on ten natural 10-bit clips (files used to be 3.4-3.9 times the size).
+  Rate-distortion quadtree and mode decisions with real CABAC bit counts,
+  rate-distortion optimised quantisation, SATD motion search with vector cost,
+  a B pyramid, and a per-block QP from a GOP lookahead
+  (`EncoderConfig::adaptive_qp`, CLI `--no-adaptive-qp`). Encoder bitstreams
+  change; a given QP keeps about its former quality. `b_frames` 7 is
+  recommended for storage. See `docs/experiments/encoder-compression.md`.
 - **Rectangular tiles and faster low-detail split decisions.**
   - `EncoderConfig::tile_rows` (CLI `--tile-rows N`) adds a rectangular
     `tiles` x `tile_rows` uniform grid; the default `0` mirrors `tiles`, so

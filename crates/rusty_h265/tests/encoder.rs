@@ -71,6 +71,7 @@ fn cfg(w: usize, h: usize, chroma: u8, bit_depth: u8, qp: i32) -> EncoderConfig 
         wpp: false,
         two_pass: false,
         cbr: false,
+        adaptive_qp: true,
     }
 }
 
@@ -217,13 +218,12 @@ fn roundtrip_inter_p_and_b() {
     // 4:2:0 8/10-bit with P-only and with B pictures (reordered output).
     let p = roundtrip_inter(64, 48, 1, 8, 26, 10, 0, 8, 33.0);
     let b = roundtrip_inter(64, 48, 1, 10, 26, 10, 2, 10, 33.0);
-    // Constant-QP inter encodes the IDR anchor at QP-2 (24 here), so compare
-    // the P stream against all-intra at that anchor quality. The P pictures
-    // themselves use QP 26; matching references still beat intra at QP 24.
-    let intra_anchor = encode_all(&cfg(64, 48, 1, 8, 24), &clip(64, 48, 1, 8, 8)).unwrap();
+    // Constant-QP inter encodes the IDR anchor at QP-4 (22 here), so compare
+    // the P stream against all-intra at that anchor quality.
+    let intra_anchor = encode_all(&cfg(64, 48, 1, 8, 22), &clip(64, 48, 1, 8, 8)).unwrap();
     assert!(
         p.len() < intra_anchor.len(),
-        "P-only stream {} should be smaller than all-intra at the QP24 anchor {}",
+        "P-only stream {} should be smaller than all-intra at the QP22 anchor {}",
         p.len(),
         intra_anchor.len()
     );
@@ -582,15 +582,17 @@ fn encoder_rejects_bad_configs_and_inputs() {
     let mut bad_fps = cfg(32, 32, 1, 8, 26);
     bad_fps.fps_den = 0;
     assert!(bad_fps.validate().is_err());
-    // DPB limit: `b_frames + 2` pictures must fit MaxDpbSize (<= 16) for the
-    // coded size and signalled level.
-    assert!(cfg_inter(32, 32, 1, 8, 26, 18, 14).validate().is_ok(), "tiny picture: 16-picture DPB allowed");
-    assert!(cfg_inter(32, 32, 1, 8, 26, 18, 15).validate().is_err(), "17-picture DPB exceeds the 16-picture cap");
-    assert!(cfg_inter(32, 32, 1, 8, 26, 18, 16).validate().is_err());
-    assert!(cfg_inter(1280, 720, 1, 8, 26, 15, 10).validate().is_ok(), "720p level 4.1 allows MaxDpbSize 12");
-    assert!(cfg_inter(1280, 720, 1, 8, 26, 15, 11).validate().is_err());
-    assert!(cfg_inter(1920, 1080, 1, 8, 26, 10, 4).validate().is_ok(), "1080p level 4.1 allows MaxDpbSize 6");
-    assert!(cfg_inter(1920, 1080, 1, 8, 26, 10, 5).validate().is_err());
+    // DPB limit: the references of the B pyramid must fit MaxDpbSize for the
+    // coded size and signalled level. Its depth grows with log2(b_frames).
+    let gop = |w, h, b_frames, refs| EncoderConfig {
+        refs,
+        ..cfg_inter(w, h, 1, 8, 26, 64, b_frames)
+    };
+    assert!(gop(32, 32, 31, 4).validate().is_ok(), "tiny picture: 16-picture DPB allowed");
+    assert!(gop(1280, 720, 7, 3).validate().is_ok(), "720p level 4.1 allows MaxDpbSize 12");
+    assert!(gop(1920, 1080, 7, 2).validate().is_ok(), "1080p level 4.1 allows MaxDpbSize 6");
+    assert!(gop(1920, 1080, 7, 4).validate().is_err());
+    assert!(gop(1920, 1080, 0, 4).validate().is_ok());
     // Mismatched bit depths / out-of-range QP.
     let mut bad = cfg(32, 32, 1, 8, 26);
     bad.bit_depth_chroma = 10;

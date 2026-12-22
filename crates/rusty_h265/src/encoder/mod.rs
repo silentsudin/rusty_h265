@@ -19,9 +19,11 @@ mod bitwriter;
 mod cabac_enc;
 mod filter_enc;
 mod headers;
+mod lookahead;
 mod mc_enc;
 mod picture;
 mod rate_control;
+mod rdoq;
 mod residual_enc;
 mod stream;
 
@@ -50,11 +52,12 @@ pub struct EncoderConfig {
     /// all-intra IDR, exactly as in the first encoder release. Larger values
     /// code one IDR followed by inter pictures (P, and B when `b_frames > 0`).
     pub intra_period: u32,
-    /// Number of B pictures between consecutive anchors (0 = P-only). Only
-    /// valid when `intra_period >= b_frames + 2` so a future anchor exists,
-    /// and when the resulting DPB (`b_frames + 2` pictures) fits both the
-    /// 16-picture limit and the signalled level's `MaxDpbSize` for the coded
-    /// picture size (e.g. up to 14 on tiny pictures, 10 on 720p, 4 on 1080p).
+    /// Number of B pictures between consecutive anchors (0 = P-only). They
+    /// form a pyramid: the middle one is coded first and the others refer to
+    /// it, so 3, 7 or 15 are the natural values and 7 compresses best on most
+    /// content. Only valid when `intra_period >= b_frames + 2` so a future
+    /// anchor exists, and when the pictures the pyramid keeps for reference
+    /// fit the signalled level's `MaxDpbSize` for the coded picture size.
     pub b_frames: u32,
     /// Average target bitrate in kbit/s for feedback rate control. 0 (the
     /// default) keeps constant-QP encoding at [`EncoderConfig::qp`].
@@ -66,8 +69,9 @@ pub struct EncoderConfig {
     pub threads: u32,
     /// Number of references used per list (1..=4; default 1). P pictures use
     /// up to this many preceding anchors in L0; B pictures use up to this many
-    /// past anchors in L0 and this many future anchors in L1. Values above 1
-    /// require enough DPB capacity for the signalled level.
+    /// past pictures in L0 and future pictures in L1. Values above 1 require
+    /// enough DPB capacity for the signalled level: with `b_frames` 7, 1080p
+    /// allows 2.
     pub refs: u32,
     /// Use explicit weighted prediction for P/B slices (default true). Weights
     /// and offsets are estimated per reference and signalled in the slice
@@ -100,6 +104,10 @@ pub struct EncoderConfig {
     pub two_pass: bool,
     /// CBR/VBV rate control when `bitrate_kbps > 0` (default false = ABR).
     pub cbr: bool,
+    /// Vary the quantiser inside each picture (default true): blocks that
+    /// later pictures are predicted from get more bits. Applies to inter GOPs
+    /// at constant QP.
+    pub adaptive_qp: bool,
 }
 
 impl Default for EncoderConfig {
@@ -127,20 +135,10 @@ impl Default for EncoderConfig {
             wpp: false,
             two_pass: false,
             cbr: false,
+            adaptive_qp: true,
         }
     }
 }
-
-/// Constant-QP offsets matched to the rate-distortion optimum against x265
-/// medium on the benchmark clips: I frames get a finer quantiser, B frames a
-/// coarser one (rate-control paths set their own per-picture QP).
-const I_QP_OFFSET: i32 = -2;
-const B_QP_OFFSET: i32 = 2;
-
-/// Sampled luma gradient above which a sequence selects the thorough
-/// high-detail inter profile (four references, full motion search, no intra
-/// trials in inter leaves). Must match `picture::HIGH_DETAIL_ACTIVITY`.
-const HIGH_DETAIL_ACTIVITY: f64 = 2.0;
 
 /// Internal header description passed to the bitstream writers and the
 /// picture encoder. Mirrors the fields `SPS`/`PPS`/slice header actually code.
@@ -183,6 +181,8 @@ pub(crate) struct EncoderHeaders {
     pub wpp: bool,
     /// References per list signalled as PPS defaults.
     pub refs: u32,
+    /// `cu_qp_delta_enabled_flag`: blocks carry their own QP.
+    pub adaptive_qp: bool,
     /// Encoder worker budget (used for tile parallelism inside a picture).
     pub threads: u32,
     /// Row-worker buffers recycled between pictures; clones share one pool.
@@ -201,25 +201,18 @@ impl EncoderHeaders {
 }
 
 impl EncoderConfig {
-    pub(crate) fn dpb_size(&self) -> u32 {
-        let reorder = if self.intra_period > 1 || self.b_frames > 0 { self.b_frames } else { 0 };
-        let refs = if self.intra_period > 1 || self.b_frames > 0 { self.refs.max(1) } else { 0 };
-        if reorder == 0 {
-            1 + refs
-        } else {
-            // L0 references + L1 references + the B reorder run.
-            refs * 2 + reorder
+    /// Pictures the decoder must hold, and how many it must reorder.
+    fn dpb_needs(&self) -> (u32, u32) {
+        if self.intra_period <= 1 && self.b_frames == 0 {
+            return (1, 0);
         }
+        // The plan repeats after a few mini-GOPs.
+        let len = (self.intra_period as usize).min((self.b_frames as usize + 1) * 8 + 1);
+        dpb_needs(&plan_gop(len, self.b_frames as usize, self.refs))
     }
 
     pub(crate) fn headers(&self) -> EncoderHeaders {
-        let reorder = if self.intra_period > 1 || self.b_frames > 0 { self.b_frames } else { 0 };
-        // With multi-reference B anchors the encoder emits `refs` lookahead
-        // anchors before the first B run. The decoder's DPB holds all of them
-        // as output-pending, so MaxNumReorderPics must cover the lookahead as
-        // well as the B run or anchors are emitted before the B pictures that
-        // precede them in output order.
-        let reorder = if self.b_frames > 0 { reorder.max(self.refs.max(1)) } else { reorder };
+        let (dpb, reorder) = self.dpb_needs();
         let inter = self.intra_period > 1 || self.b_frames > 0;
         EncoderHeaders {
             width: self.width,
@@ -234,7 +227,7 @@ impl EncoderConfig {
             fps_den: self.fps_den.max(1),
             inter_coding: inter,
             max_num_reorder_pics: reorder,
-            max_dec_pic_buffering_minus1: self.dpb_size() - 1,
+            max_dec_pic_buffering_minus1: dpb - 1,
             sao: self.sao,
             temporal_mvp: inter && self.temporal_mvp,
             weighted_pred: inter && self.weighted_pred,
@@ -243,6 +236,7 @@ impl EncoderConfig {
             tile_rows: self.tile_rows,
             wpp: self.wpp,
             refs: if inter { self.refs.max(1) } else { 1 },
+            adaptive_qp: self.adaptive_qp && inter && self.bitrate_kbps == 0,
             threads: self.threads.max(1),
             scratch: std::sync::Arc::default(),
         }
@@ -306,7 +300,7 @@ impl EncoderConfig {
             // L0 references + L1 references + B reorder run (or current +
             // references for a P-only chain). Must stay within both the
             // 16-picture hard limit and the level's MaxDpbSize.
-            let dpb = self.dpb_size();
+            let (dpb, _) = self.dpb_needs();
             let coded_w = self.width.div_ceil(8) * 8;
             let coded_h = self.height.div_ceil(8) * 8;
             let max_dpb = headers::max_dpb_size(coded_w, coded_h).min(16);
@@ -383,105 +377,83 @@ pub fn encode_slices(config: &EncoderConfig, frames: &[&[u8]]) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// Streaming HEVC encoder. Feed one complete planar picture per
-/// [`encode_frame`](Self::encode_frame); the compressed Annex-B bytes are
-/// appended to `out`.
-/// One scheduled picture in coding order. `display` is also the GOP-local
-/// POC; `l0`/`l1` are display indices of active references in list order
-/// (nearest POC first).
+/// One planned picture: its display index inside the GOP, how it is coded and
+/// which already-coded pictures it uses.
 #[derive(Clone, Debug)]
 struct FramePlan {
     display: usize,
     kind: headers::SliceKind,
+    /// Display indices of the L0 references, nearest first.
     l0: Vec<usize>,
+    /// Display indices of the L1 references, nearest first.
     l1: Vec<usize>,
+    /// Pyramid level: 0 for anchors, 1 for the first B split, and so on.
+    layer: u32,
+    /// Whether any later picture refers to this one.
+    reference: bool,
 }
 
-/// Scheduling plan for one GOP chunk. `bframes == 0`: I0, P1, P2, ... with
-/// each P referencing up to `refs` preceding pictures. With B pictures the
-/// anchor stride is `s = bframes + 1`; anchors at multiples of `s` are coded
-/// with `refs_p` lookahead anchors, then each B run between anchors k and k+1
-/// uses up to `refs_b` past anchors in L0 and up to `refs_b` future anchors in
-/// L1. P anchors use up to `refs_p` previous anchors.
-/// Trailing frames after the last anchor are coded as a P chain.
-fn plan_gop(len: usize, bframes: usize, refs_p: u32, refs_b: u32) -> Vec<FramePlan> {
-    let refs = refs_p.max(1) as usize;
-    let brefs = refs_b.max(1).min(refs as u32) as usize;
+/// Plan one GOP in coding order. Frame 0 is the IDR. Anchors follow every
+/// `bframes + 1` frames (the last frame is always an anchor); the B pictures
+/// between two anchors form a pyramid: the middle one is coded first and then
+/// serves as a reference for both halves.
+///
+/// Every picture predicts from up to `refs` past and (for B) future pictures.
+fn plan_gop(len: usize, bframes: usize, refs: u32) -> Vec<FramePlan> {
+    use headers::SliceKind;
+    fn pyramid(lo: usize, hi: usize, layer: u32, refs: usize, anchors: &[usize], chain: &mut Vec<usize>, jobs: &mut Vec<FramePlan>) {
+        if hi - lo < 2 {
+            return;
+        }
+        let mid = lo.midpoint(hi);
+        let near = |past: bool| {
+            let mut v: Vec<usize> = anchors.iter().chain(chain.iter()).copied().filter(|&d| if past { d < mid } else { d > mid }).collect();
+            v.sort_unstable_by_key(|&d| d.abs_diff(mid));
+            v.truncate(refs);
+            v
+        };
+        jobs.push(FramePlan {
+            display: mid,
+            kind: SliceKind::B,
+            l0: near(true),
+            l1: near(false),
+            layer,
+            reference: hi - lo > 2,
+        });
+        chain.push(mid);
+        pyramid(lo, mid, layer + 1, refs, anchors, chain, jobs);
+        pyramid(mid, hi, layer + 1, refs, anchors, chain, jobs);
+        chain.pop();
+    }
+    let refs = refs.max(1) as usize;
     let mut jobs = Vec::with_capacity(len);
     if len == 0 {
         return jobs;
     }
     jobs.push(FramePlan {
         display: 0,
-        kind: headers::SliceKind::I,
+        kind: SliceKind::I,
         l0: Vec::new(),
         l1: Vec::new(),
+        layer: 0,
+        reference: len > 1,
     });
-    if bframes == 0 {
-        for i in 1..len {
-            let l0: Vec<usize> = (1..=refs).filter_map(|k| i.checked_sub(k)).collect();
-            jobs.push(FramePlan {
-                display: i,
-                kind: headers::SliceKind::P,
-                l0,
-                l1: Vec::new(),
-            });
-        }
-        return jobs;
-    }
-    let stride = bframes + 1;
-    let num_anchors = (len - 1) / stride + 1;
-    let anchors: Vec<usize> = (0..num_anchors).map(|k| k * stride).collect();
-    // Initial anchor lookahead: I0 plus `refs` future anchors.
-    let init_end = refs.min(num_anchors - 1);
-    for j in 1..=init_end {
-        let l0: Vec<usize> = (0..j).rev().take(refs).map(|k| anchors[k]).collect();
+    let mut anchors = vec![0usize];
+    while let Some(&last) = anchors.last().filter(|&&l| l + 1 < len) {
+        let next = (last + bframes + 1).min(len - 1);
         jobs.push(FramePlan {
-            display: anchors[j],
-            kind: headers::SliceKind::P,
-            l0,
+            display: next,
+            kind: SliceKind::P,
+            l0: anchors.iter().rev().take(refs).copied().collect(),
             l1: Vec::new(),
+            layer: 0,
+            reference: next + 1 < len || next - last > 1,
         });
-    }
-    let mut next_anchor = init_end + 1;
-    for k in 0..num_anchors - 1 {
-        let past: Vec<usize> = (0..=k).rev().take(brefs).map(|j| anchors[j]).collect();
-        let future: Vec<usize> = (k + 1..num_anchors).take(brefs).map(|j| anchors[j]).collect();
-        for off in 1..stride {
-            let display = anchors[k] + off;
-            if display < len {
-                jobs.push(FramePlan {
-                    display,
-                    kind: headers::SliceKind::B,
-                    l0: past.clone(),
-                    l1: future.clone(),
-                });
-            }
-        }
-        if next_anchor < num_anchors {
-            let j = next_anchor;
-            let l0: Vec<usize> = (0..j).rev().take(refs).map(|k| anchors[k]).collect();
-            jobs.push(FramePlan {
-                display: anchors[j],
-                kind: headers::SliceKind::P,
-                l0,
-                l1: Vec::new(),
-            });
-            next_anchor += 1;
-        }
-    }
-    // P chain for trailing frames after the last full anchor.
-    let last_anchor = *anchors.last().unwrap();
-    let mut p_chain: Vec<usize> = anchors;
-    for i in last_anchor + 1..len {
-        let l0: Vec<usize> = p_chain.iter().rev().take(refs).copied().collect();
-        jobs.push(FramePlan {
-            display: i,
-            kind: headers::SliceKind::P,
-            l0,
-            l1: Vec::new(),
-        });
-        p_chain.push(i);
+        anchors.push(next);
+        // Pictures this pyramid may use: the new anchor and the `refs` before it.
+        let from = anchors.len().saturating_sub(refs + 1);
+        let recent = anchors[from..].to_vec();
+        pyramid(last, next, 1, refs, &recent, &mut Vec::new(), &mut jobs);
     }
     jobs
 }
@@ -500,6 +472,47 @@ fn live_displays(jobs: &[FramePlan], pos: usize) -> Vec<usize> {
     }
     set.sort_unstable();
     set
+}
+
+/// Pictures the decoder must hold (current one included) and the reorder depth
+/// for a coding order, by running the output process of Annex C.5.2.
+fn dpb_needs(jobs: &[FramePlan]) -> (u32, u32) {
+    let reorder = (0..jobs.len()).map(|i| jobs[..i].iter().filter(|j| j.display > jobs[i].display).count()).max().unwrap_or(0);
+    let mut waiting: Vec<usize> = Vec::new();
+    let mut held = 1;
+    for (i, job) in jobs.iter().enumerate() {
+        let live = live_displays(jobs, i);
+        let stored = jobs[..i].iter().filter(|j| live.contains(&j.display) || waiting.contains(&j.display)).count();
+        held = held.max(stored + 1);
+        waiting.push(job.display);
+        waiting.sort_unstable();
+        while waiting.len() > reorder {
+            waiting.remove(0);
+        }
+    }
+    (held as u32, reorder as u32)
+}
+
+/// QP offset of a planned picture on top of its per-block offsets, which are
+/// zero or negative on average and already favour referenced pictures. The
+/// common part keeps a given `qp` at about the quality it has without them.
+fn adaptive_offset(job: &FramePlan) -> i32 {
+    match job.kind {
+        headers::SliceKind::I => -4,
+        headers::SliceKind::P => -2,
+        headers::SliceKind::B => i32::from(!job.reference),
+    }
+}
+
+/// QP offset of a planned picture without per-block offsets: the more
+/// pictures build on it, the finer.
+fn qp_offset(job: &FramePlan) -> i32 {
+    match job.kind {
+        headers::SliceKind::I => -3,
+        headers::SliceKind::P => 0,
+        headers::SliceKind::B if job.reference => 1 + job.layer.min(2) as i32,
+        headers::SliceKind::B => 4,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -828,331 +841,194 @@ impl Encoder {
         Ok(())
     }
 
-    fn encode_p_pipeline(&self, frames: &[&[u8]], jobs: &[FramePlan], out: &mut Vec<u8>) -> Result<()> {
-        use std::sync::Arc;
-        let mut refs: Vec<Arc<picture::RefPic>> = Vec::new();
-        // The scope also drains an outstanding replay on an early error.
-        std::thread::scope(|scope| {
-            let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>> = None;
-            for (pos, job) in jobs.iter().enumerate() {
-                self.check_abandoned()?;
-                let qp = if job.kind == headers::SliceKind::I {
-                    (self.headers.qp + I_QP_OFFSET).clamp(0, 51)
-                } else {
-                    self.headers.qp
-                };
-                let h = EncoderHeaders {
-                    qp,
-                    threads: self.headers.threads.saturating_sub(1).max(2),
-                    ..self.headers.clone()
-                };
-                let src = build_planes(&h, frames[job.display])?;
-                let mut recon = alloc_recon(&h);
-                let mut field = picture::MotionField::default();
-                let mut deferred = None;
-                let find = |d: &usize| refs.iter().find(|r| r.poc == *d as i32).cloned().ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference"));
-                let l0: Vec<_> = job.l0.iter().map(find).collect::<Result<_>>()?;
-                let live: Vec<_> = live_displays(jobs, pos).iter().filter_map(|d| refs.iter().find(|r| r.poc == *d as i32).cloned()).collect();
-
-                let display = job.display;
-                let kind = job.kind;
-                let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
-                let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
-                let spec = picture::SliceSpec {
-                    kind,
-                    poc: display as i32,
-                    l0: &l,
-                    l1: &[],
-                    live: &v,
-                    collocated_from_l0: true,
-                    collocated_ref_idx: 0,
-                    weights: None,
-                };
-                picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, Some(&mut deferred), true)?;
-                if let Some(worker) = pending.take() {
-                    Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
-                }
-                pending = Some(scope.spawn(move || {
-                    let l: Vec<_> = l0.iter().map(Arc::as_ref).collect();
-                    let v: Vec<_> = live.iter().map(Arc::as_ref).collect();
-                    let spec = picture::SliceSpec {
-                        kind,
-                        poc: display as i32,
-                        l0: &l,
-                        l1: &[],
-                        live: &v,
-                        collocated_from_l0: true,
-                        collocated_ref_idx: 0,
-                        weights: None,
-                    };
-                    deferred.ok_or_else(|| crate::Error::invalid("encoder: replay missing"))?.replay(&h, &src, spec)
-                }));
-                let after = live_displays(jobs, pos + 1);
-                refs.retain(|r| after.contains(&(r.poc as usize)));
-                if after.contains(&display) {
-                    refs.push(Arc::new(picture::RefPic::new(recon, display as i32, field)));
-                }
-            }
-            if let Some(worker) = pending {
-                Self::append_nal(out, &worker.join().map_err(|_| crate::Error::invalid("encoder: replay worker panicked"))??);
-            }
-            Ok(())
-        })
-    }
-
-    /// Inter GOP chunk. Anchors (IDR/P) are encoded sequentially because each
-    /// depends on the previous anchor; B pictures between two already-coded
-    /// anchors are independent of each other and can be encoded in parallel
-    /// when threading is on and rate control is off.
+    /// Encode one GOP. With rate control pictures are coded strictly in order,
+    /// because each QP depends on the size of the previous picture. Otherwise
+    /// every picture whose references are finished may run.
     fn encode_inter_chunk(&mut self, frames: &[&[u8]], out: &mut Vec<u8>, phase: RcPhase) -> Result<()> {
-        let high_detail = self.config.bit_depth_luma == 8 && self.config.chroma_format_idc == 1 && !frames.is_empty() && {
-            let w = self.config.width;
-            let h = self.config.height;
-            let f = frames[0];
-            let mut sum = 0u64;
-            let mut n = 0u64;
-            let mut y = 0usize;
-            while y + 4 < h {
-                let row = y * w;
-                let mut x = 0usize;
-                while x + 6 < w {
-                    let a = i32::from(f[row + x]);
-                    let b = i32::from(f[row + x + 4]);
-                    let c = i32::from(f[row + x + 1]);
-                    let d = i32::from(f[row + x + 2]);
-                    sum += (a - b).unsigned_abs() as u64 + (c - d).unsigned_abs() as u64;
-                    n += 2;
-                    x += 4;
-                }
-                y += 4;
-            }
-            n > 0 && (sum as f64 / n as f64) > HIGH_DETAIL_ACTIVITY
-        };
-        let (refs_p, refs_b) = if high_detail {
-            (self.config.refs.max(1), self.config.refs.max(1))
-        } else if self.config.b_frames > 0 {
-            (1, 1)
-        } else {
-            (self.config.refs.max(1), 1)
-        };
-        let jobs = plan_gop(frames.len(), self.config.b_frames as usize, refs_p, refs_b);
-        type EncodedAnchor = (Vec<u8>, [Plane; 3], picture::MotionField, usize);
-        type AnchorOverlap = (Vec<Result<Vec<Vec<u8>>>>, Option<Result<EncodedAnchor>>);
-        let threads = self.config.threads.max(1) as usize;
-        let parallel_b = threads > 1 && self.config.bitrate_kbps == 0;
-        // Reserve one worker for ordered replay. Only fixed-QP, single-slice
-        // 8-bit 4:2:0 P runs can opt in here. All other jobs use the
-        // synchronous path or the existing parallel B scheduler.
-        if self.config.chroma_format_idc == 1
-            && self.config.bit_depth_luma == 8
-            && !self.config.weighted_pred
-            && self.config.b_frames == 0
-            && self.config.bitrate_kbps == 0
-            && threads > 2
-            && self.headers.sao
-            && !self.headers.wpp
-            && self.headers.tiles == 1
-            && self.headers.tile_rows_eff() == 1
-        {
-            return self.encode_p_pipeline(frames, &jobs, out);
+        let jobs = plan_gop(frames.len(), self.config.b_frames as usize, self.config.refs);
+        if self.config.bitrate_kbps == 0 {
+            return self.encode_planned(frames, &jobs, out);
         }
         let mut dpb: Vec<picture::RefPic> = Vec::new();
-        let mut pos = 0usize;
-        while pos < jobs.len() {
+        for (pos, job) in jobs.iter().enumerate() {
             self.check_abandoned()?;
-            let job = &jobs[pos];
-            if job.kind == headers::SliceKind::B && parallel_b {
-                // A run of B pictures: all references are in the DPB already.
-                let mut end = pos;
-                while end < jobs.len() && jobs[end].kind == headers::SliceKind::B {
-                    end += 1;
-                }
-                let run = &jobs[pos..end];
-                // Parallel B pictures use the same constant-QP B offset as
-                // the sequential path (rate control disables this path).
-                let bqp = (self.headers.qp + B_QP_OFFSET).clamp(0, 51);
-                let bh = EncoderHeaders { qp: bqp, ..self.headers.clone() };
-                let h = &bh;
-                let workers = threads.min(run.len()).max(1);
-                let chunk = run.len().div_ceil(workers);
-                let lives: Vec<Vec<usize>> = (pos..end).map(|i| live_displays(&jobs, i)).collect();
-                // Eight-thread streams have spare workers here: a run of
-                // B pictures is only two frames, while the next anchor only
-                // depends on already-decoded references. Encode that anchor
-                // on the calling thread while the B workers run, then emit
-                // it after the B run (the same decoding order as the
-                // sequential path, so the bitstream is unchanged).
-                let overlap = end < jobs.len() && jobs[end].kind != headers::SliceKind::B && threads > 1 && threads >= workers;
-                let (results, anchor_result): AnchorOverlap = std::thread::scope(|scope| {
-                    // Spawn all B-picture workers before joining any (see
-                    // encode_all_intra_chunk).
-                    #[allow(clippy::needless_collect)]
-                    let handles: Vec<_> = run
-                        .chunks(chunk)
-                        .enumerate()
-                        .map(|(ci, part)| {
-                            let part_lives = lives[ci * chunk..ci * chunk + part.len()].to_vec();
-                            let dpb_ref = &dpb;
-                            scope.spawn(move || -> Result<Vec<Vec<u8>>> {
-                                let mut nals = Vec::with_capacity(part.len());
-                                for (k, j) in part.iter().enumerate() {
-                                    let l0: Vec<&picture::RefPic> =
-                                        j.l0.iter()
-                                            .map(|d| dpb_ref.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference")))
-                                            .collect::<Result<_>>()?;
-                                    let l1: Vec<&picture::RefPic> =
-                                        j.l1.iter()
-                                            .map(|d| dpb_ref.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L1 reference")))
-                                            .collect::<Result<_>>()?;
-                                    let live: Vec<&picture::RefPic> = part_lives[k].iter().filter_map(|d| dpb_ref.iter().find(|r| r.poc == *d as i32)).collect();
-                                    let src = build_planes(h, frames[j.display])?;
-                                    let mut recon = alloc_recon(h);
-                                    let mut field = picture::MotionField::default();
-                                    let spec = picture::SliceSpec {
-                                        kind: headers::SliceKind::B,
-                                        poc: j.display as i32,
-                                        l0: &l0,
-                                        l1: &l1,
-                                        live: &live,
-                                        collocated_from_l0: true,
-                                        collocated_ref_idx: 0,
-                                        weights: None,
-                                    };
-                                    nals.push(picture::encode_tracked_inner(h, &src, &mut recon, spec, &mut field, None, false)?);
-                                }
-                                Ok(nals)
-                            })
-                        })
-                        .collect();
-                    let anchor_result = if overlap {
-                        let j = &jobs[end];
-                        let qp = match j.kind {
-                            headers::SliceKind::I => (self.headers.qp + I_QP_OFFSET).clamp(0, 51),
-                            headers::SliceKind::B => unreachable!("overlap waits for a non-B anchor"),
-                            headers::SliceKind::P => self.headers.qp,
-                        };
-                        let ah = EncoderHeaders { qp, ..self.headers.clone() };
-                        Some((|| -> Result<EncodedAnchor> {
-                            let src = build_planes(&ah, frames[j.display])?;
-                            let mut recon = alloc_recon(&ah);
-                            let l0: Vec<&picture::RefPic> =
-                                j.l0.iter()
-                                    .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference")))
-                                    .collect::<Result<_>>()?;
-                            let l1: Vec<&picture::RefPic> =
-                                j.l1.iter()
-                                    .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L1 reference")))
-                                    .collect::<Result<_>>()?;
-                            let live_disp = live_displays(&jobs, end);
-                            let live: Vec<&picture::RefPic> = live_disp.iter().filter_map(|d| dpb.iter().find(|r| r.poc == *d as i32)).collect();
-                            let spec = picture::SliceSpec {
-                                kind: j.kind,
-                                poc: j.display as i32,
-                                l0: &l0,
-                                l1: &l1,
-                                live: &live,
-                                collocated_from_l0: true,
-                                collocated_ref_idx: 0,
-                                weights: None,
-                            };
-                            let mut field = picture::MotionField::default();
-                            let nal = picture::encode_picture_tracked(&ah, &src, &mut recon, spec, &mut field)?;
-                            Ok((nal, recon, field, j.display))
-                        })())
-                    } else {
-                        None
-                    };
-                    let results = handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err(crate::Error::invalid("encoder worker panicked"))))
-                        .collect();
-                    (results, anchor_result)
-                });
-                for r in results {
-                    for nal in r? {
-                        Self::append_nal(out, &nal);
-                    }
-                }
-                if let Some(ares) = anchor_result {
-                    let (nal, recon, field, display) = ares?;
-                    Self::append_nal(out, &nal);
-                    let next_pos = end + 1;
-                    let after = live_displays(&jobs, next_pos);
-                    if after.contains(&display) {
-                        dpb.push(picture::RefPic::new(recon, display as i32, field));
-                    }
-                    dpb.retain(|r| after.contains(&(r.poc as usize)));
-                    pos = next_pos;
-                } else {
-                    let after = live_displays(&jobs, end);
-                    dpb.retain(|r| after.contains(&(r.poc as usize)));
-                    pos = end;
-                }
-                continue;
-            }
-            // Anchor or sequential B (rate control / single-threaded).
-            let qp = if self.config.bitrate_kbps > 0 {
-                match phase {
-                    RcPhase::Pass2 => self.rc.qp_for_pass2(pos),
-                    RcPhase::Single | RcPhase::Pass1 => self.rc.current_qp(),
-                }
-            } else {
-                match job.kind {
-                    headers::SliceKind::I => (self.headers.qp + I_QP_OFFSET).clamp(0, 51),
-                    headers::SliceKind::B => (self.headers.qp + B_QP_OFFSET).clamp(0, 51),
-                    headers::SliceKind::P => self.headers.qp,
-                }
+            let qp = match phase {
+                RcPhase::Pass2 => self.rc.qp_for_pass2(pos),
+                RcPhase::Single | RcPhase::Pass1 => self.rc.current_qp(),
             };
             let h = EncoderHeaders { qp, ..self.headers.clone() };
             let src = build_planes(&h, frames[job.display])?;
             let mut recon = alloc_recon(&h);
-            let l0: Vec<&picture::RefPic> = job
-                .l0
-                .iter()
-                .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L0 reference")))
-                .collect::<Result<_>>()?;
-            let l1: Vec<&picture::RefPic> = job
-                .l1
-                .iter()
-                .map(|d| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing L1 reference")))
-                .collect::<Result<_>>()?;
-            let live_disp = live_displays(&jobs, pos);
-            let live: Vec<&picture::RefPic> = live_disp.iter().filter_map(|d| dpb.iter().find(|r| r.poc == *d as i32)).collect();
-            let spec = picture::SliceSpec {
-                kind: job.kind,
-                poc: job.display as i32,
-                l0: &l0,
-                l1: &l1,
-                live: &live,
-                collocated_from_l0: true,
-                collocated_ref_idx: 0,
-                weights: None,
-            };
             let mut field = picture::MotionField::default();
-            // plan_gop only references anchors. A B picture's filtered pixels
-            // and motion field are never used after its syntax is emitted.
-            let nal = picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, None, job.kind != headers::SliceKind::B)?;
-            if self.config.bitrate_kbps > 0 {
-                let used = (nal.len() + 4) as f64 * 8.0;
-                let kind = frame_kind(job.kind);
-                match phase {
-                    RcPhase::Pass1 => self.rc.observe_pass1(used, qp, kind),
-                    RcPhase::Single | RcPhase::Pass2 => {
-                        let _ = self.rc.update(pos, used, kind);
-                    }
+            let find = |d: &usize| dpb.iter().find(|r| r.poc == *d as i32).ok_or_else(|| crate::Error::invalid("encoder: missing reference"));
+            let l0: Vec<_> = job.l0.iter().map(find).collect::<Result<_>>()?;
+            let l1: Vec<_> = job.l1.iter().map(find).collect::<Result<_>>()?;
+            let live: Vec<i32> = already_coded(&jobs, pos);
+            let nal = picture::encode_tracked_inner(&h, &src, &mut recon, job.spec(&l0, &l1, &live), &mut field, None, job.reference)?;
+            let used = (nal.len() + 4) as f64 * 8.0;
+            let kind = frame_kind(job.kind);
+            match phase {
+                RcPhase::Pass1 => self.rc.observe_pass1(used, qp, kind),
+                RcPhase::Single | RcPhase::Pass2 => {
+                    let _ = self.rc.update(pos, used, kind);
                 }
             }
             Self::append_nal(out, &nal);
-            // Pictures that later jobs reference stay in the DPB; every RPS
-            // carries them (used or held) so the decoder keeps them marked.
-            let after = live_displays(&jobs, pos + 1);
-            if after.contains(&job.display) {
+            if job.reference {
                 dpb.push(picture::RefPic::new(recon, job.display as i32, field));
             }
+            let after = live_displays(&jobs, pos + 1);
             dpb.retain(|r| after.contains(&(r.poc as usize)));
-            pos += 1;
         }
         Ok(())
+    }
+
+    /// Constant-QP GOP: workers take pictures in coding order as soon as their
+    /// references are ready. A picture is published to its dependants once it
+    /// is reconstructed; its bits are written afterwards.
+    fn encode_planned(&self, frames: &[&[u8]], jobs: &[FramePlan], out: &mut Vec<u8>) -> Result<()> {
+        struct State {
+            started: Vec<bool>,
+            refs: Vec<Option<std::sync::Arc<picture::RefPic>>>,
+            /// Pictures that still need the reference at each display index.
+            users: Vec<usize>,
+            nals: Vec<Option<Vec<u8>>>,
+            written: usize,
+            error: Option<crate::Error>,
+        }
+        let threads = self.config.threads.max(1) as usize;
+        let offsets = if self.headers.adaptive_qp {
+            lookahead::qp_offsets(&self.headers, frames, jobs)
+        } else {
+            Vec::new()
+        };
+        let workers = threads.min(6);
+        let mut users = vec![0usize; frames.len()];
+        for d in jobs.iter().flat_map(|j| j.l0.iter().chain(&j.l1)) {
+            users[*d] += 1;
+        }
+        let state = std::sync::Mutex::new(State {
+            started: vec![false; jobs.len()],
+            refs: vec![None; frames.len()],
+            users,
+            nals: vec![None; jobs.len()],
+            written: 0,
+            error: None,
+        });
+        let changed = std::sync::Condvar::new();
+        let lock = || state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Deferring the bits needs decision rows of a single slice, and a
+        // reference that does not depend on the replayed picture.
+        let h = &self.headers;
+        let can_defer = h.sao && !h.wpp && h.tiles == 1 && h.tile_rows_eff() == 1 && h.chroma_format_idc != 3;
+        let run = |pos: usize, l0: &[std::sync::Arc<picture::RefPic>], l1: &[std::sync::Arc<picture::RefPic>]| -> Result<Vec<u8>> {
+            self.check_abandoned()?;
+            let job = &jobs[pos];
+            let share = if job.layer == 0 { 2 } else { 4 };
+            let base = self.headers.qp + if offsets.is_empty() { qp_offset(job) } else { adaptive_offset(job) };
+            let qps: Option<Vec<u8>> = offsets.get(job.display).map(|o| o.iter().map(|v| (base + v.round() as i32).clamp(0, 51) as u8).collect());
+            let mean = qps.as_ref().map_or(base, |q| {
+                let sum: usize = q.iter().map(|&v| usize::from(v)).sum();
+                ((sum + q.len() / 2) / q.len()) as i32
+            });
+            let h = EncoderHeaders {
+                qp: mean.clamp(0, 51),
+                threads: threads.div_ceil(share) as u32,
+                ..self.headers.clone()
+            };
+            let src = build_planes(&h, frames[job.display])?;
+            let mut recon = alloc_recon(&h);
+            let mut field = picture::MotionField::default();
+            let l0: Vec<_> = l0.iter().map(std::sync::Arc::as_ref).collect();
+            let l1: Vec<_> = l1.iter().map(std::sync::Arc::as_ref).collect();
+            let live = already_coded(jobs, pos);
+            let spec = picture::SliceSpec {
+                qps: qps.as_deref(),
+                ..job.spec(&l0, &l1, &live)
+            };
+            let mut deferred = None;
+            let slot = (job.reference && can_defer).then_some(&mut deferred);
+            let nal = picture::encode_tracked_inner(&h, &src, &mut recon, spec, &mut field, slot, job.reference)?;
+            if job.reference {
+                lock().refs[job.display] = Some(std::sync::Arc::new(picture::RefPic::new(recon, job.display as i32, field)));
+                changed.notify_all();
+            }
+            match deferred {
+                Some(d) => d.replay(&h, &src, spec),
+                None => Ok(nal),
+            }
+        };
+        let work = || loop {
+            let (pos, l0, l1) = {
+                let mut st = lock();
+                loop {
+                    if st.error.is_some() || st.started.iter().all(|&s| s) {
+                        return;
+                    }
+                    let ready = (0..jobs.len()).find(|&i| !st.started[i] && jobs[i].l0.iter().chain(&jobs[i].l1).all(|&d| st.refs[d].is_some()));
+                    if let Some(i) = ready.filter(|&i| i < st.written + 4 * workers.max(4)) {
+                        st.started[i] = true;
+                        let take = |list: &[usize]| list.iter().filter_map(|&d| st.refs[d].clone()).collect::<Vec<_>>();
+                        break (i, take(&jobs[i].l0), take(&jobs[i].l1));
+                    }
+                    st = changed.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(pos, &l0, &l1))).unwrap_or_else(|_| Err(crate::Error::invalid("encoder worker panicked")));
+            drop((l0, l1));
+            let mut st = lock();
+            match result {
+                Ok(nal) => st.nals[pos] = Some(nal),
+                Err(e) => st.error = st.error.take().or(Some(e)),
+            }
+            while st.written < jobs.len() && st.nals[st.written].is_some() {
+                st.written += 1;
+            }
+            for &d in jobs[pos].l0.iter().chain(&jobs[pos].l1) {
+                st.users[d] -= 1;
+                if st.users[d] == 0 {
+                    st.refs[d] = None;
+                }
+            }
+            drop(st);
+            changed.notify_all();
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
+        });
+        let state = state.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(e) = state.error {
+            return Err(e);
+        }
+        for nal in state.nals.iter().flatten() {
+            Self::append_nal(out, nal);
+        }
+        Ok(())
+    }
+}
+
+/// POCs of the pictures coded before `pos` that it or a later one refers to.
+fn already_coded(jobs: &[FramePlan], pos: usize) -> Vec<i32> {
+    let live = live_displays(jobs, pos);
+    jobs[..pos].iter().map(|j| j.display).filter(|d| live.contains(d)).map(|d| d as i32).collect()
+}
+
+impl FramePlan {
+    fn spec<'a>(&self, l0: &'a [&'a picture::RefPic], l1: &'a [&'a picture::RefPic], live: &'a [i32]) -> picture::SliceSpec<'a> {
+        picture::SliceSpec {
+            kind: self.kind,
+            poc: self.display as i32,
+            l0,
+            l1,
+            live,
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            weights: None,
+            qps: None,
+        }
     }
 }
 
@@ -1235,4 +1111,41 @@ fn build_planes(h: &EncoderHeaders, yuv: &[u8]) -> Result<[Plane; 3]> {
         return Err(crate::Error::invalid("encoder: trailing bytes after last plane"));
     }
     Ok(src)
+}
+
+#[cfg(test)]
+mod gop_tests {
+    use super::*;
+
+    /// The SPS promises one DPB size and reorder depth for the whole stream.
+    /// They must cover GOPs of every length, and every picture must be coded
+    /// once, after its references.
+    #[test]
+    fn declared_dpb_covers_every_gop() {
+        for b_frames in 0..=16u32 {
+            for refs in 1..=4 {
+                let config = EncoderConfig {
+                    intra_period: 200,
+                    b_frames,
+                    refs,
+                    ..Default::default()
+                };
+                let (dpb, reorder) = config.dpb_needs();
+                for len in (1..=40).chain([97, 199, 200]) {
+                    let jobs = plan_gop(len, b_frames as usize, refs);
+                    let (need, depth) = dpb_needs(&jobs);
+                    assert!(need <= dpb && depth <= reorder, "b={b_frames} refs={refs} len={len}: {need}/{depth} exceed {dpb}/{reorder}");
+                    let mut shown: Vec<_> = jobs.iter().map(|j| j.display).collect();
+                    for (i, job) in jobs.iter().enumerate() {
+                        assert!(job.l0.iter().chain(&job.l1).all(|d| shown[..i].contains(d)));
+                        assert!(job.l0.iter().all(|&d| d < job.display) && job.l1.iter().all(|&d| d > job.display));
+                        let used = jobs[i + 1..].iter().any(|j| j.l0.iter().chain(&j.l1).any(|&d| d == job.display));
+                        assert_eq!(job.reference, used, "b={b_frames} refs={refs} len={len} picture {}", job.display);
+                    }
+                    shown.sort_unstable();
+                    assert!(shown.into_iter().eq(0..len));
+                }
+            }
+        }
+    }
 }

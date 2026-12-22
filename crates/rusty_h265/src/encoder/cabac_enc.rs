@@ -23,7 +23,24 @@ pub(crate) struct CabacEncoder {
     /// When false, every coding call is a cheap no-op. Used by the SAO
     /// analysis pass, whose bitstream is discarded.
     pub(crate) active: bool,
+    /// When true nothing is written: every call adds its cost to `bits` and
+    /// still adapts the contexts, so mode decisions see what the final pass
+    /// will really spend.
+    counting: bool,
+    /// Bits counted so far, in units of 1/32768 bit.
+    pub(crate) bits: u64,
 }
+
+/// Cost of one context-coded bin in 1/32768 bit, indexed by the context state
+/// byte `(pStateIdx << 1 | valMps) ^ bin`: even entries code the MPS, odd ones
+/// the LPS.
+pub(crate) const ENTROPY_BITS: [u32; 128] = [
+    32768, 32768, 30426, 35232, 28306, 37696, 26377, 40159, 24617, 42623, 23005, 45087, 21523, 47551, 20159, 50015, 18899, 52479, 17734, 54942, 16653, 57406, 15650, 59870, 14717, 62334, 13849, 64798,
+    13038, 67262, 12282, 69725, 11575, 72189, 10914, 74653, 10294, 77117, 9714, 79581, 9169, 82044, 8658, 84508, 8178, 86972, 7727, 89436, 7303, 91900, 6903, 94364, 6527, 96827, 6173, 99291, 5840,
+    101755, 5525, 104219, 5228, 106683, 4948, 109147, 4684, 111610, 4435, 114074, 4199, 116538, 3977, 119002, 3767, 121466, 3568, 123929, 3380, 126393, 3202, 128857, 3034, 131321, 2876, 133785, 2725,
+    136249, 2583, 138712, 2448, 141176, 2321, 143640, 2200, 146104, 2086, 148568, 1978, 151032, 1875, 153495, 1778, 155959, 1686, 158423, 1599, 160887, 1517, 163351, 1439, 165814, 1364, 168278, 1294,
+    170742, 1228, 173206, 1164, 175670, 1105, 178134, 1048, 180597, 994, 183061, 943, 185525, 895, 187989,
+];
 
 impl CabacEncoder {
     /// Start a slice segment. `ctx` must be initialised exactly as the
@@ -40,7 +57,23 @@ impl CabacEncoder {
             num_buffered_bytes: 0,
             out: Vec::new(),
             active: true,
+            counting: false,
+            bits: 0,
         }
+    }
+
+    /// An encoder that only counts bits, starting from `ctx`.
+    pub(crate) fn counter(ctx: Contexts) -> Self {
+        Self { counting: true, ..Self::new(ctx) }
+    }
+
+    pub(crate) fn is_counting(&self) -> bool {
+        self.counting
+    }
+
+    /// Switch between writing (`true`) and counting (`false`).
+    pub(crate) fn set_emit(&mut self, emit: bool) {
+        self.counting = !emit;
     }
 
     /// Put a leading 0xff-free byte into the output with the deferred-carry
@@ -81,6 +114,9 @@ impl CabacEncoder {
         let mstate = self.ctx.0[ctx_idx];
         let p = (mstate >> 1) as usize;
         let mps = mstate & 1;
+        if self.counting {
+            self.bits += u64::from(ENTROPY_BITS[usize::from((mstate ^ bin) & 127)]);
+        }
         // Context transition: MPS keeps its symbol, LPS flips MPS only in
         // state 0 (matching the decoder's FUSED table).
         self.ctx.0[ctx_idx] = if bin == mps {
@@ -89,6 +125,9 @@ impl CabacEncoder {
             let new_mps = if p == 0 { 1 - mps } else { mps };
             (STATE_TRANS[p][0] << 1) | new_mps
         };
+        if self.counting {
+            return;
+        }
         let lps = u32::from(RANGE_LPS[p][((self.range >> 6) & 3) as usize]);
         self.range -= lps;
         if bin != mps {
@@ -119,6 +158,10 @@ impl CabacEncoder {
         if !self.active {
             return;
         }
+        if self.counting {
+            self.bits += 1 << 15;
+            return;
+        }
         self.low <<= 1;
         if bin != 0 {
             self.low = self.low.wrapping_add(self.range);
@@ -133,6 +176,10 @@ impl CabacEncoder {
     #[inline]
     pub(crate) fn bypass_bits(&mut self, n: u32, value: u32) {
         if !self.active {
+            return;
+        }
+        if self.counting {
+            self.bits += u64::from(n) << 15;
             return;
         }
         let mut left = n;
@@ -158,7 +205,7 @@ impl CabacEncoder {
     /// Encode the terminate bin. `end == true` ends the slice segment; the
     /// picture encoder calls this once after the last CTU.
     pub(crate) fn terminate(&mut self) {
-        if !self.active {
+        if !self.active || self.counting {
             return;
         }
         self.range -= 2;
@@ -174,7 +221,7 @@ impl CabacEncoder {
     /// Encode a terminate bin of 0: the slice/CTU continues. The picture
     /// encoder emits one after every CTU except the last.
     pub(crate) fn terminate_zero(&mut self) {
-        if !self.active {
+        if !self.active || self.counting {
             return;
         }
         self.range -= 2;
@@ -204,7 +251,7 @@ impl CabacEncoder {
     }
 
     fn finish_inner(mut self, pad_natural: bool) -> Vec<u8> {
-        if !self.active {
+        if !self.active || self.counting {
             return Vec::new();
         }
         let natural_len = ((self.out.len() + self.num_buffered_bytes as usize) * 8 + (13 + self.bits_left) as usize + 1).div_ceil(8);
