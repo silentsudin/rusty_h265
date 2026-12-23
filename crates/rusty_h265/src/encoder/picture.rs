@@ -2558,7 +2558,7 @@ fn encode_wpp_pass(
             pic.cab.terminate();
         }
         let done = std::mem::replace(&mut pic.cab, CabacEncoder::new(Contexts::init(init_type, h.qp)));
-        let bytes = if row + 1 < ctb_h { done.finish_substream() } else { done.finish() };
+        let bytes = done.finish();
         row_bytes.push(bytes);
         row_caches.push(std::mem::take(&mut pic.cache));
     }
@@ -3001,7 +3001,7 @@ fn encode_wpp_row(common: &WppCommon<'_>, sync: &WppSync, row: usize, replay: Op
     if row + 1 < ctb_h {
         pic.cab.terminate();
     }
-    let cabac = if row + 1 < ctb_h { pic.cab.finish_substream() } else { pic.cab.finish() };
+    let cabac = pic.cab.finish();
     let pred4 = std::mem::take(&mut pic.pred4);
     let mv4 = std::mem::take(&mut pic.mv4);
     let nz4 = std::mem::take(&mut pic.nz4);

@@ -235,33 +235,18 @@ impl CabacEncoder {
         }
     }
 
-    /// Flush the arithmetic coder and return the CABAC bytes, including any
-    /// final partial byte and trailing zero bits. The byte stream starts at
-    /// the first byte after the byte-aligned slice header.
-    pub(crate) fn finish(self) -> Vec<u8> {
-        self.finish_inner(false)
-    }
-
-    /// Flush a WPP row substream to the decoder's natural byte alignment.
-    /// The decoder's consumed-bit position is one past the encoder's `base`
-    /// bit count, so a row can need one more byte than the plain arithmetic
-    /// flush produces; entry points must land exactly there.
-    pub(crate) fn finish_substream(self) -> Vec<u8> {
-        self.finish_inner(true)
-    }
-
-    fn finish_inner(mut self, pad_natural: bool) -> Vec<u8> {
+    /// Flush the arithmetic coder after [`Self::terminate`] and return the bytes, ending in a
+    /// one bit and zeros up to the byte boundary.
+    ///
+    /// At the end of a slice segment that one is `rbsp_slice_segment_trailing_bits` (§7.3.2.11),
+    /// at the end of a tile or WPP row `byte_alignment()` (§7.3.8.1). It is also part of the
+    /// code: the terminate bin leaves an interval of 256 at the scale of `low`, of which the
+    /// emitted `low >> 8` can miss the lower half, and the one bit makes up for that (§9.3.4.3.5).
+    /// Many decoders do without, but hardware takes the last one bit of the data for it, and
+    /// fails when that is a bit it still needed.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         if !self.active || self.counting {
             return Vec::new();
-        }
-        let natural_len = ((self.out.len() + self.num_buffered_bytes as usize) * 8 + (13 + self.bits_left) as usize + 1).div_ceil(8);
-        // Round the discarded low byte up before flushing: `low >> 8` is the
-        // code value we emit, and truncating instead of rounding can land the
-        // decode just below a terminate-bin threshold (the last interval is
-        // only 2/256 wide). Adding 0xff lets the normal carry check below
-        // propagate an overflow into the buffered byte.
-        if self.low & 0xff != 0 {
-            self.low = self.low.wrapping_add(0xff);
         }
         if self.low >> (21 + self.bits_left) != 0 {
             self.out.push(self.buffered_byte + 1);
@@ -279,22 +264,15 @@ impl CabacEncoder {
                 self.num_buffered_bytes -= 1;
             }
         }
-        let nbits = 13 + self.bits_left;
-        debug_assert!(nbits >= 0);
-        let mut v = (self.low >> 8) as u64;
-        let mut left = nbits;
+        let mut left = 13 + self.bits_left + 1;
+        debug_assert!(left >= 1);
+        let v = u64::from(self.low >> 8) << 1 | 1;
         while left >= 8 {
             left -= 8;
-            self.out.push(((v >> left) & 0xff) as u8);
+            self.out.push((v >> left) as u8);
         }
         if left > 0 {
-            // Pad the final byte with zeros, as the bitstream writer does.
-            let rem = (v & ((1u64 << left) - 1)) as u8;
-            self.out.push(rem << (8 - left));
-        }
-        let _ = &mut v;
-        if pad_natural && self.out.len() < natural_len {
-            self.out.resize(natural_len, 0);
+            self.out.push((v << (8 - left)) as u8);
         }
         self.out
     }
@@ -473,7 +451,7 @@ mod tests {
             }
             enc.terminate_zero();
             enc.terminate();
-            let bytes = enc.finish_substream();
+            let bytes = enc.finish();
             let mut dec = Cabac::new(&bytes, 0, Contexts::init(0, 26));
             for &(is_ctx, ctx, want) in &expect {
                 let got = if is_ctx { dec.decode(ctx) as u8 } else { dec.bypass() as u8 };
@@ -484,6 +462,80 @@ mod tests {
                 assert!(dec.terminate(), "seed={seed}: end_of_subset_one_bit should be 1");
             }
             assert!(dec.aligned_byte_pos() <= bytes.len(), "seed={seed}");
+        }
+    }
+
+    /// §9.3.4.3.5 and §9.3.2.5: after a terminate bin of 1 the arithmetic decoder has read
+    /// exactly up to the stop bit. Follows the standard's decoder bit by bit, since the
+    /// crate's own reads ahead and does not care how the data ends.
+    #[test]
+    fn data_ends_in_a_stop_bit_right_after_the_code() {
+        for seed in 1..=4000u64 {
+            let mut rng = Rng(seed * 0x9e37_79b9);
+            let mut enc = CabacEncoder::new(Contexts::init(0, 26));
+            let bins: Vec<(u8, u8)> = (0..rng.next() % 60).map(|_| ((rng.next() % 3) as u8, (rng.next() & 1) as u8)).collect();
+            for &(kind, bin) in &bins {
+                match kind {
+                    0 => enc.bin(usize::from(bin) + 3, bin),
+                    1 => enc.bypass(bin),
+                    _ => enc.terminate_zero(),
+                }
+            }
+            enc.terminate();
+            let bytes = enc.finish();
+
+            let mut pos = 0usize;
+            let mut bit = || {
+                let b = bytes.get(pos / 8).map_or(0, |v| u32::from(v >> (7 - pos % 8) & 1));
+                pos += 1;
+                b
+            };
+            let mut ctx = Contexts::init(0, 26);
+            let mut range = 510u32;
+            let mut offset = (0..9).fold(0, |v, _| v << 1 | bit());
+            let terminate = |range: &mut u32, offset: &mut u32| {
+                *range -= 2;
+                *offset >= *range
+            };
+            for &(kind, bin) in &bins {
+                match kind {
+                    0 => {
+                        let c = &mut ctx.0[usize::from(bin) + 3];
+                        let (p, mps) = ((*c >> 1) as usize, *c & 1);
+                        let lps = u32::from(RANGE_LPS[p][((range >> 6) & 3) as usize]);
+                        range -= lps;
+                        let got = if offset >= range {
+                            offset -= range;
+                            range = lps;
+                            *c = (STATE_TRANS[p][0] << 1) | if p == 0 { 1 - mps } else { mps };
+                            1 - mps
+                        } else {
+                            *c = (STATE_TRANS[p][1] << 1) | mps;
+                            mps
+                        };
+                        assert_eq!(got, bin, "seed {seed}");
+                    }
+                    1 => {
+                        offset = offset << 1 | bit();
+                        let got = u8::from(offset >= range);
+                        offset -= range * u32::from(got);
+                        assert_eq!(got, bin, "seed {seed}");
+                    }
+                    _ => assert!(!terminate(&mut range, &mut offset), "seed {seed}"),
+                }
+                while range < 256 {
+                    range <<= 1;
+                    offset = offset << 1 | bit();
+                }
+            }
+            assert!(terminate(&mut range, &mut offset), "seed {seed}");
+            // The stop bit is the last bit read so far: a terminate bin of 1 is not followed by
+            // a renormalisation. Only zeros up to the byte boundary are left.
+            let last = bytes[(pos - 1) / 8] >> (7 - (pos - 1) % 8) & 1;
+            assert_eq!(last, 1, "seed {seed}: stop bit");
+            assert_eq!(bytes.len(), pos.div_ceil(8), "seed {seed}: length");
+            let tail = bytes[bytes.len() - 1] & ((1u32 << (bytes.len() * 8 - pos)) - 1) as u8;
+            assert_eq!(tail, 0, "seed {seed}: padding");
         }
     }
 }
